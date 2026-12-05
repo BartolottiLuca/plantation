@@ -6,6 +6,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/openai/openai-go/v3 v3.111.0
+	github.com/openai/openai-go/v4 v4.1.0
 )
 
 require (
