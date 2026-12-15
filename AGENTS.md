@@ -1,7 +1,8 @@
 # Agent instructions
 
 Conventions for anyone — human or agent — implementing a card from [tasks/](tasks/).
-The behavioural contract is [SPEC.md](SPEC.md); the order of work is [PLAN.md](PLAN.md).
+The behavioural contract is [SPEC.md](SPEC.md). The order of work is
+[ROADMAP.md](ROADMAP.md) from C20 on, and [PLAN.md](PLAN.md) for the cards before it.
 
 ## Before you start
 

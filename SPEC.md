@@ -1,29 +1,56 @@
-# Plantation — specification
+# Sillgrove — specification
 
 The behavioural contract for the app. Every task card in [tasks/](tasks/) assumes this
 document and nothing else. If something here is ambiguous, fix this file first, then the
 code.
 
-Companion documents: [PLAN.md](PLAN.md) (phases and card index),
-[AGENTS.md](AGENTS.md) (working conventions), [README.md](README.md) (how to run it).
+Companion documents: [ROADMAP.md](ROADMAP.md) (where the product is going, and the cards
+from C20 on), [PLAN.md](PLAN.md) (how C01–C19 were assembled), [AGENTS.md](AGENTS.md)
+(working conventions), [README.md](README.md) (how to run it).
 
 ## 1. Purpose
 
-A single-user app that tracks household plants, indoor and outdoor, and says what needs
-watering, pruning, fertilizing or repotting today. Reminders go to Discord. Outdoor
-watering is driven by real weather, so the app can say "wait, it rains Thursday". Indoor
-watering is driven by room temperature and humidity from a Tado X thermostat.
+Sillgrove tracks a household's plants, indoor and outdoor, and says what needs watering,
+pruning, fertilizing or repotting today. Reminders go to Discord. Outdoor watering is
+driven by real weather, so the app can say "wait, it rains Thursday". Indoor watering is
+driven by room temperature and humidity from a Tado X thermostat.
+
+It is becoming a hosted service: many households on one deployment, each seeing only its
+own plants, with a web client and an Android app over a JSON API. ROADMAP.md orders that
+work into phases. **A phase is contract only once this document describes it.** Today
+that is phase 1, households (§17): data is scoped to a household, and a deployment still
+serves exactly one — the default household — with no sign-in of its own (§14).
+
+### Name
+
+The product is **Sillgrove**: the name in every page title, heading and notification,
+and in the documents that describe it as it is — this one, ROADMAP.md, README.md and
+`deploy/README.md`. Code identifiers keep the old name until the repository is
+restructured for the client split (ROADMAP phase 6): the Go module path,
+`cmd/plantation`, the `PLANTATION_` environment prefix, the image, the chart and the
+namespace. Documents that record past work keep the name they were written under.
 
 ### Non-goals
 
-- Multiple users, accounts, or roles.
 - More than one replica.
 - Plant photos.
 - AI anywhere but species drafting (§16). No care advice on demand, no diagnosis, no
   model in the digest.
 - Interactive Discord buttons (plain incoming webhooks cannot carry components; acting on
   a reminder means following a link back to the UI).
-- A mobile app. The web UI must simply work at phone width.
+
+### Not yet
+
+Planned in ROADMAP.md and absent from this contract until their phase is carded. A card
+builds one of these only when the card names it.
+
+- Per-household timezone, digest hour, location and notification target (phase 2). Until
+  then §12's variables apply to every household on the deployment.
+- Accounts, sign-in and roles (phase 3).
+- Row-level security as a second line behind §17's scoping (phase 3).
+- A JSON API (phase 4) and the clients built on it (phases 6 and 7). Until then the web
+  UI in §11 is the only client and must work at phone width.
+- Household-private species (phase 5). Until then the catalog is shared (§17).
 
 ## 2. Module, layout, package ownership
 
@@ -33,7 +60,7 @@ Module path: `github.com/OWNER/plantation`. `OWNER` is substituted once, in C01,
 ```
 cmd/plantation/main.go        wiring, subcommands, graceful shutdown
 internal/config               env → typed Config, validated at boot
-internal/domain               Plant, Species, CareEvent, TaskKind, Location, Date
+internal/domain               Household, Plant, Species, CareEvent, TaskKind, Location, Date
 internal/care                 the scheduling engine — pure, stdlib only
 internal/catalog              what a valid species is: ranges, task vocabulary, physics check
 internal/store                pgxpool, embedded migrations, repositories
@@ -101,6 +128,22 @@ func (d Date) AddDays(n int) Date
 func (d Date) Sub(o Date) int      // whole days, d - o
 func (d Date) Before(o Date) bool
 func (d Date) String() string      // "2026-09-11"
+
+// HouseholdID is its own type so a plant id cannot be passed where a household
+// is meant: scope (§17) is checked by the compiler at every call site.
+type HouseholdID uuid.UUID
+
+func (h HouseholdID) String() string
+
+// DefaultHouseholdID is the household migration 0006 creates and gives every
+// existing row to. Until sign-in exists, every request acts as it (§17).
+var DefaultHouseholdID = HouseholdID(uuid.MustParse("00000000-0000-0000-0000-000000000001"))
+
+type Household struct {
+    ID        HouseholdID
+    Name      string
+    CreatedAt time.Time
+}
 
 type Species struct {
     Slug             string          // stable identity, e.g. "monstera-deliciosa"
@@ -205,16 +248,19 @@ type WeatherProvider interface {
 
 // internal/climate
 type IndoorClimateProvider interface {
-    // Rooms returns one current reading per room, or an empty slice when unavailable.
-    Rooms(ctx context.Context) ([]RoomClimate, error)
-    // Status reports link state for the diagnostics page; never returns an error.
-    Status(ctx context.Context) LinkStatus
+    // Rooms returns one current reading per room of the household's linked home,
+    // or an empty slice when unavailable.
+    Rooms(ctx context.Context, hh domain.HouseholdID) ([]RoomClimate, error)
+    // Status reports the household's link state for the diagnostics page; never
+    // returns an error.
+    Status(ctx context.Context, hh domain.HouseholdID) LinkStatus
 }
 
 // internal/notify
 type Notifier interface {
-    // SendOnce is idempotent on dedupeKey: a key already claimed is a no-op.
-    SendOnce(ctx context.Context, dedupeKey, kind string, msg Message) error
+    // SendOnce is idempotent on (hh, dedupeKey): a key that household already
+    // claimed is a no-op.
+    SendOnce(ctx context.Context, hh domain.HouseholdID, dedupeKey, kind string, msg Message) error
 }
 
 // internal/care (and used by scheduler)
@@ -278,6 +324,12 @@ an absent database: retry connecting with backoff rather than exiting, because A
 brings the Deployment up independently of the CNPG cluster being ready.
 
 ```sql
+CREATE TABLE households (
+  id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name       text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE TABLE species (
   slug                text PRIMARY KEY,
   common_name         text NOT NULL,
@@ -315,6 +367,7 @@ CREATE TABLE species_tasks (
 
 CREATE TABLE plants (
   id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  household_id     uuid NOT NULL REFERENCES households(id),
   name             text NOT NULL,
   species_slug     text NOT NULL REFERENCES species(slug),
   location         text NOT NULL CHECK (location IN ('indoor','outdoor')),
@@ -338,27 +391,29 @@ CREATE TABLE plants (
   created_at       timestamptz NOT NULL DEFAULT now(),
   updated_at       timestamptz NOT NULL DEFAULT now()
 );
+CREATE INDEX ON plants (household_id);
 
 CREATE TABLE care_tasks (
   id                    bigserial PRIMARY KEY,
   plant_id              uuid NOT NULL REFERENCES plants(id) ON DELETE CASCADE,
-  kind                  text NOT NULL,
+  task_slug             text NOT NULL,
   enabled               boolean NOT NULL DEFAULT true,
   interval_days_override int,
   snoozed_until         date,
-  UNIQUE (plant_id, kind)
+  UNIQUE (plant_id, task_slug)
 );
 
 CREATE TABLE care_events (
   id        bigserial PRIMARY KEY,
   plant_id  uuid NOT NULL REFERENCES plants(id) ON DELETE CASCADE,
   kind      text NOT NULL,
+  task_slug text,                      -- NULL on rows logged before tasks had identity
   done_at   timestamptz NOT NULL,
   note      text NOT NULL DEFAULT '',
   source    text NOT NULL DEFAULT 'web',
   voided_at timestamptz
 );
-CREATE INDEX ON care_events (plant_id, kind, done_at DESC);
+CREATE INDEX ON care_events (plant_id, kind, task_slug, done_at DESC);
 
 CREATE TABLE weather_daily (
   location_key text NOT NULL,          -- "lat,lon" rounded to 3 decimals
@@ -374,15 +429,16 @@ CREATE TABLE weather_daily (
 );
 
 CREATE TABLE room_climate_samples (
-  tado_room_id text NOT NULL,
+  household_id uuid NOT NULL REFERENCES households(id),
+  tado_room_id text NOT NULL,          -- unique within one Tado home, not across homes
   observed_at  timestamptz NOT NULL,
   temp_c       double precision NOT NULL,
   humidity_pct double precision NOT NULL,
-  PRIMARY KEY (tado_room_id, observed_at)
+  PRIMARY KEY (household_id, tado_room_id, observed_at)
 );
 
 CREATE TABLE tado_token (
-  id                     int PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  household_id           uuid PRIMARY KEY REFERENCES households(id),
   access_token           text,
   access_expires_at      timestamptz,
   refresh_token          text,
@@ -395,20 +451,28 @@ CREATE TABLE tado_token (
 );
 
 CREATE TABLE notifications (
-  id         bigserial PRIMARY KEY,
-  dedupe_key text NOT NULL UNIQUE,
-  kind       text NOT NULL,
-  status     text NOT NULL CHECK (status IN ('claimed','sent','skipped','failed')),
-  claimed_at timestamptz NOT NULL DEFAULT now(),
-  sent_at    timestamptz,
-  attempts   int NOT NULL DEFAULT 0,
-  body       text NOT NULL DEFAULT '',
-  last_error text NOT NULL DEFAULT ''
+  id           bigserial PRIMARY KEY,
+  household_id uuid NOT NULL REFERENCES households(id),
+  dedupe_key   text NOT NULL,
+  kind         text NOT NULL,
+  status       text NOT NULL CHECK (status IN ('claimed','sent','skipped','failed')),
+  claimed_at   timestamptz NOT NULL DEFAULT now(),
+  sent_at      timestamptz,
+  attempts     int NOT NULL DEFAULT 0,
+  body         text NOT NULL DEFAULT '',
+  last_error   text NOT NULL DEFAULT '',
+  UNIQUE (household_id, dedupe_key)
 );
 ```
 
 Rules that the schema alone does not express:
 
+- Which tables are scoped to a household and which are shared, and how every query is
+  held to that, is §17. `care_tasks` and `care_events` have no `household_id` on purpose:
+  they belong to whichever household owns their plant.
+- Nothing deletes a household yet, so no foreign key to `households` cascades.
+- `tado_token` holds at most one row per household. A household with no row is
+  `unlinked`; the row is created the first time that household's link is written.
 - `species` is **the catalog, and the only copy of it**. Nothing is seeded: a fresh
   database starts with an empty catalog, and every species is created and edited through
   the UI. Nothing is loaded at boot and nothing rewrites a row behind a person's back.
@@ -713,9 +777,10 @@ plant indoors or outdoors changes which of its species' tasks it owes, and nothi
 
 ## 8. Notifications
 
-One Discord incoming webhook. Every send goes through the outbox:
+One Discord incoming webhook. Every send goes through the outbox, on behalf of one
+household (§17):
 
-1. Compute the actionable set for today's civil date.
+1. Compute that household's actionable set for today's civil date.
 2. Empty → `INSERT (status='skipped') ON CONFLICT DO NOTHING`, and stop. Recording the
    skip keeps the model from being re-evaluated sixty times an hour and leaves an audit
    trail proving "nothing was due" rather than "the digest broke".
@@ -728,7 +793,8 @@ better than double-notifying. Recover cheaply: at startup and hourly, sweep `cla
 older than 10 minutes and retry them while `attempts < 3`.
 
 Dedupe keys encode the **event**, not the send, so re-polling the forecast twelve times
-cannot re-alert:
+cannot re-alert. A key is unique within its household, so every household has its own
+`digest:2026-09-11`:
 
 | Kind | Key |
 |---|---|
@@ -777,6 +843,12 @@ of them re-derivable from the database, so a pod restart loses nothing:
 | digest + alerts | local wall clock at or past `DIGEST_HOUR` today **and** no `digest:<today>` row |
 | outbox sweep | hourly |
 | purge telemetry | `weather_daily` / `room_climate_samples` / `notifications` older than 6 months |
+
+Weather refresh, the outbox sweep and the purge are shared (§17) and run once per tick.
+Tado sampling, Tado token refresh, and digest + alerts are scoped: each tick runs them
+once for every household, oldest household first, each run under its own timeout. A
+household whose run fails is logged with its `household_id` and the tick moves to the
+next household — one broken Tado link must never cost another household its digest.
 
 Expressing the digest that way — rather than a timer aimed at 09:00 — is DST-proof (no
 offset arithmetic), restart-proof (a pod booting at 09:07 sends immediately), and has no
@@ -838,10 +910,14 @@ undocumented and unversioned, so budget for it breaking.
 
 Rules:
 
-- Tokens live in Postgres (`tado_token`), never a file or a Secret.
-- Serialize every refresh with `SELECT … FOR UPDATE` inside a transaction. A Go mutex is
-  not enough: the scheduler and an HTTP handler are both live, and spending the same
-  rotating refresh token twice breaks the chain.
+- Tokens live in Postgres (`tado_token`), one row per household, never a file or a
+  Secret. Every rule below applies to each household's link independently.
+- Serialize every refresh with `SELECT … FOR UPDATE` on that household's row inside a
+  transaction. A Go mutex is not enough: the scheduler and an HTTP handler are both
+  live, and spending the same rotating refresh token twice breaks the chain.
+- Whatever the integration keeps in memory is keyed by household: the device-flow state
+  behind `/settings/tado`, and the ring of recent raw responses kept for debugging. A raw
+  Tado response describes somebody's home.
 - Call the token endpoint, **commit the new refresh token, then use the access token**.
   Keep `previous_refresh_token` for one generation of recovery. If the call succeeds and
   the commit fails, log at error and raise an ops alert — a human is now required.
@@ -890,6 +966,10 @@ be usable at phone width.
 Every mutation is POST-only and returns an HTMX fragment. Responses carry
 `X-Robots-Tag: noindex`. If `PLANTATION_WRITE_TOKEN` is set, POST routes require it as a
 bearer token.
+
+Every route in the table except the two health checks acts for one household (§17). A
+plant, event or draft id belonging to another household gets the same 404 as an id that
+does not exist.
 
 ## 12. Configuration
 
@@ -972,7 +1052,9 @@ unsealed from a SealedSecret in the cluster overlay). Coordinates may live in th
   only an override.
 - **Security prerequisite:** the app has no authentication. Cloudflare Access in front of
   the tunnel is required, not optional — without it every mutation is one misconfiguration
-  away from being world-writable, with no audit trail.
+  away from being world-writable, with no audit trail. Households (§17) do not change
+  this: until sign-in exists, every request that reaches the app acts as the default
+  household.
 
 ## 15. Testing requirements
 
@@ -987,6 +1069,7 @@ unsealed from a SealedSecret in the cluster overlay). Coordinates may live in th
 | image | `/healthz` returns 200 with no database present while `/readyz` returns 503; the built image contains a non-empty `/etc/ssl/certs/ca-certificates.crt` |
 | species drafting | against `httptest`: a clean draft; a draft corrected on its one retry; a draft that fails twice, returned with its problems and never retried a third time; a 429; a refusal; a truncated response. The request carries no `tools`/`tool_choice`, and the output schema uses no keyword structured outputs reject. The API key never reaches a log line. Computing the interval fields from kc/mad/substrate yields a species `catalog.Validate` accepts across the whole parameter grid, except a modelled base interval of 1 day, which must surface as a `min_interval_days` error |
 | catalog | a freshly migrated database has an empty catalog; migration 0005 over a database that already holds species keeps every species, task, plant and care event, and drops only `species.placement` |
+| households | with two households holding the same plant name, Tado room id and dedupe key, every scoped store method returns and changes only its own household's rows; the scope guard fails when a store method is neither scoped nor on §17's shared list; migration 0006 over a seeded database keeps every plant, care event, care task, notification, climate sample and the Tado link, all under the default household; one household's failing scheduler run leaves the other's digest intact; a route given another household's id answers 404 |
 | CI | a push to `main` publishes the next `X.Y.Z` (from the tagging strategy) and `sha-<short>`, writes `image.tag` once, pushes git tag `vX.Y.Z`, and that write-back does not retrigger the workflow |
 
 `go test ./... -race` is the gate. Integration tests that need Postgres read
@@ -1042,11 +1125,12 @@ filled in.
 **Asynchronous.** Drafting can outlast the ~100 s a Cloudflare tunnel waits on a silent
 request, so `POST /species/draft` returns at once and `/drafts/{id}` is polled. Jobs live in
 memory (§14: one replica) and are dropped after 30 minutes; a restart loses only in-flight
-drafts.
+drafts. A job belongs to the household that started it (§17); the species it saves goes
+into the shared catalog.
 
-**Cost control.** An in-process token bucket allows 10 drafts an hour. An exhausted
-account (OpenAI's `insufficient_quota`, which arrives as a 429) is reported as such rather
-than as a rate limit, because waiting does not fix it.
+**Cost control.** An in-process token bucket allows each household 10 drafts an hour. An
+exhausted account (OpenAI's `insufficient_quota`, which arrives as a 429) is reported as
+such rather than as a rate limit, because waiting does not fix it.
 
 **Request shape.** One call to the Responses API with the frozen prompt as `instructions`,
 the form's fields as the user input, and a strict `json_schema` text format. `store` is
@@ -1061,3 +1145,67 @@ fixed message per failure class, never the underlying error.
 **Known gap.** A modelled base interval of 1 day (gritty cactus mix with kc ≥ 0.9 and
 mad ≤ 0.3 — a moisture-lover in succulent mix) cannot satisfy `1 ≤ min < base`. It is
 reported as a `min_interval_days` error rather than stored.
+
+## 17. Households
+
+A **household** is the unit of isolation: the people who share one set of plants. Every
+plant belongs to exactly one, and everything a person sees or changes is reached through
+it. This section is where the rule lives; other sections point here.
+
+Everything the app holds is either **scoped** — it belongs to one household and is only
+read or written on that household's behalf — or **shared** — one copy serves the whole
+deployment.
+
+| | Scoped | Shared |
+|---|---|---|
+| Tables | `plants`, and through `plant_id` `care_tasks` and `care_events`; `tado_token`; `room_climate_samples`; `notifications` | `households`; `species` and `species_tasks`; `weather_daily` |
+| In-memory state | species draft jobs and the draft rate limit (§16); Tado device-flow state and the raw-response ring (§10.2); the scheduler's lost-token flag | the scheduler lock and last-tick time |
+| Configuration | — | every variable in §12 |
+
+**Scope is an argument.** Every `internal/store` repository method takes a
+`domain.HouseholdID` as its second parameter, directly after the context, and every
+statement it runs is held to that household. The shared methods are a closed list, kept by
+the **scope guard**, a test in `internal/store` that fails when a method is neither
+scoped nor listed:
+
+- every method of `HouseholdRepo`, `SpeciesRepo` and `WeatherRepo`;
+- `NotificationRepo.StaleClaims` and `RetentionRepo.PurgeOlderThan`, which are
+  deployment-wide maintenance.
+
+Adding to that list is an amendment to this section. The same argument runs through §4's
+interfaces and every consumer-defined interface in `web`, `scheduler`, `notify` and
+`climate/tado`. The household is never carried in a `context.Context` value: a missing
+argument fails the build, while a missing context value fails a request in production.
+
+**Ownership runs through the plant.** `care_tasks` and `care_events` carry no household
+column. They belong to whichever household owns their plant, and every statement touching
+them joins `plants` on `household_id`. That leaves one column to get right, and
+`care_events` — the only irreplaceable table (§5) — is never rewritten for tenancy.
+
+**Absent, not forbidden.** To a caller, a row in another household does not exist: the
+store returns `ErrNotFound` and the UI answers 404. A 403 would confirm the id is real.
+Batch reads drop ids from other households without an error.
+
+**Where a request's household comes from.** `web.Server` holds one resolver,
+`Household func(*http.Request) (domain.HouseholdID, error)`, called once per request
+before any handler logic. `cmd` wires it to return `domain.DefaultHouseholdID`. Sign-in
+(ROADMAP phase 3) replaces that one function and nothing else.
+
+**The default household.** Migration `0006` creates it with the id
+`domain.DefaultHouseholdID` and the name `Home`, and gives it every existing plant,
+notification and climate sample, and the Tado link. A fresh database gets it too, so a
+self-hosted deployment is the hosted service with one household.
+
+**The scheduler serves every household** on each tick (§9).
+
+**Logging.** `household_id` is a random identifier, not personal data. It may be logged,
+and every log line about scoped work carries it.
+
+**Safe only while one household exists.** Two shared things would leak between
+households, and sign-up (ROADMAP phase 3) is blocked until both are closed:
+
+- every household's notifications go to the one configured Discord webhook — closed by
+  per-household notification targets (phase 2);
+- any household can edit the shared species catalog, and an edit changes every
+  household's schedules — phase 3 must restrict catalog writes to the operator until
+  households have private species (phase 5).

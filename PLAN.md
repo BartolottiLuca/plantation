@@ -3,6 +3,9 @@
 Phases, task cards, and the order to run them in. The contract every card works against
 is [SPEC.md](SPEC.md); the working conventions are [AGENTS.md](AGENTS.md).
 
+This document covers C01–C19 and is a record of work done. Cards from C20 on are indexed
+in [ROADMAP.md](ROADMAP.md).
+
 ## How to use this
 
 Each card in [tasks/](tasks/) is sized for one agent holding only `SPEC.md`, `AGENTS.md`

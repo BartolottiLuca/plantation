@@ -71,6 +71,21 @@ considered and accepted for a single-user service behind Cloudflare Access.
 Listed so the choice stays explicit rather than becoming an accident. Renovate
 understands SHA-pinned actions if that changes.
 
+## The failed-digest banner and the notification history are never wired
+
+SPEC §8 says a digest that fails three times surfaces a banner in the web UI, and §11's
+diagnostics page reports the last digest. `web.Server` has the seams for both —
+`LastDigestFailed` and `LastNotifications` — and `digestFailed` in
+[internal/web/server.go](internal/web/server.go) returns false when the first is nil.
+`startRuntime` in [cmd/plantation/main.go](cmd/plantation/main.go) sets neither:
+`grep -rn 'LastDigestFailed\|LastNotifications' cmd` prints nothing. So the banner
+cannot appear, and the diagnostics page reports the history as unknown.
+
+Closing it needs a read the store does not have: `NotificationRepo` has no "latest row
+of a kind" query. Found on 2026-12-15 while mapping the code for the households phase,
+and left out of C20–C26 because it is a gap in P2, not part of tenancy. C24 gives both
+seams a household parameter, so whoever wires them wires them scoped.
+
 ---
 
 # Addressed

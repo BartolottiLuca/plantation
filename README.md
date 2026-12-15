@@ -19,6 +19,9 @@ is now a record of how it was assembled rather than a plan. The behavioural cont
 spec wins and the code is wrong. Open findings live in
 [investigation.md](investigation.md).
 
+Where it is going — a hosted service for many households, renamed Sillgrove, with an
+Android app — is in [ROADMAP.md](ROADMAP.md).
+
 ## How it decides
 
 A reservoir measured in millimetres, because evapotranspiration and rainfall are both

@@ -1,0 +1,90 @@
+# Sillgrove — roadmap
+
+Where the product goes after P5, and the index of cards from C20 on.
+[SPEC.md](SPEC.md) is still the contract, [AGENTS.md](AGENTS.md) still governs how a card
+is done, and [PLAN.md](PLAN.md) records how C01–C19 were assembled.
+
+## Decisions
+
+Made on 2026-12-15. Each one is settled until someone amends this section.
+
+- **Hosted service first.** Many households on one deployment. Self-hosting stays
+  possible as the same code with one household and sign-up closed.
+- **Go server, TypeScript clients.** This server becomes a JSON API. One React Native
+  (Expo) codebase is built for web and Android; the HTML templates are deleted when the
+  web build reaches parity with them.
+- **Sign-in is Google or an email magic link.** No passwords.
+- **The name is Sillgrove** (SPEC §1). On 2026-12-15 no app, company or trade mark of
+  that name was found in the App Store, Google Play, the USPTO register, TMview or
+  Companies House. That is a search, not legal clearance, and no domain is registered.
+
+## Phases
+
+| # | Phase | What changes | Done when |
+|---|---|---|---|
+| 1 | Households | Data is scoped to a household; the scheduler serves every household | The live data sits in the default household and the app behaves as before |
+| 2 | Settings in the database | Timezone, digest hour, location and notification target move from §12's variables to per-household rows | Two households in different timezones each get a correct digest in their own channel |
+| 3 | Sign-in | Google and magic-link sign-in, sessions, sign-up, inviting a partner; catalog writes restricted to the operator; row-level security behind the store's scoping | A stranger signs up and sees only their own data |
+| 4 | API v1 | Schedule, plants, species, care events, task controls and settings as JSON under an OpenAPI spec; care events take a client-generated id so retries are safe | The current UI could be rebuilt from the API alone |
+| 5 | Usable without Tado | Manual room presets as the default indoor climate; a curated seed catalog; household-private species; a drafting quota per household | A new household adds its first plant in two minutes with no Tado and no drafting |
+| 6 | Web client | The Expo app built for web, to parity with the templates, which are then deleted; the repository is restructured and code identifiers take the new name | The web build is the one in daily use |
+| 7 | Android | Push notifications with a "Watered" action, an offline queue for care events, a due-today widget | A closed test is running on Google Play |
+| 8 | Launch | Production hosting, off-site backups with point-in-time recovery, privacy policy and terms, account deletion and export, sign-up rate limits | Public sign-up is open |
+
+Phases 1 to 4 are server-only, and each ships to the cluster on its own. A phase gets its
+cards and its SPEC amendment when it is next, so that both are written against the code
+as it then stands.
+
+## Phase 1 — households
+
+The contract is SPEC §17, with the edits it caused in §3, §4, §5, §8, §9, §10.2, §11,
+§15 and §16.
+
+| Card | Scope | Deps |
+|---|---|---|
+| [C20](tasks/C20-households-store.md) | household nouns, migration `0006`, every repository scoped | — |
+| [C21](tasks/C21-households-tado.md) | Tado link, sampling and in-memory state per household | C20 |
+| [C22](tasks/C22-households-notify.md) | outbox and notifier per household | C20 |
+| [C23](tasks/C23-households-scheduler.md) | the tick serves every household, with failure isolation | C20, C21, C22 |
+| [C24](tasks/C24-households-web.md) | every request resolves a household; cross-household ids are 404 | C20, C21, C22 |
+| [C25](tasks/C25-households-wiring.md) | `cmd` wiring, subcommands, rehearsal against live data | C23, C24 |
+| [C26](tasks/C26-name.md) | the name a person reads becomes Sillgrove | C22, C24 |
+
+### Waves
+
+Run cards in parallel within a wave; merge the wave before starting the next.
+
+1. **C20 alone.** It changes every store signature and breaks every consumer at once, as
+   C15 did for the care vocabulary.
+2. **C21 and C22.** One owns `internal/climate`, the other `internal/notify`.
+3. **C23 and C24.** One owns `internal/scheduler`, the other the Go files in
+   `internal/web`. Both read the signatures C21 and C22 merged.
+4. **C25 and C26.** C25 turns the tree green; C26 touches only strings and documents.
+
+**All four waves land on a `households` branch.** The tree is red from the end of wave 1
+until C25, and every push to `main` is a release (SPEC §14). Merge the branch to `main`
+once, after C25's definition of done holds.
+
+### Where the risk is
+
+- **C20** migrates the tables that say who owns what. It leaves `care_events` alone by
+  design (SPEC §17), which is what keeps the irreplaceable table out of the blast radius.
+  Its seeded-database test proves the shape; C25's rehearsal against a copy of the live
+  database proves the data.
+- **C21** is where a mistake costs a manual re-link. The rotating-token rules in SPEC
+  §10.2 now hold per household, and the concurrency test must show two households
+  refreshing at once without either spending the other's token.
+- **C23** decides whether one household's failure stays its own. A missed
+  `continue` there turns one broken Tado link into nobody getting a digest.
+
+## Open decisions
+
+- **Where production runs.** Not the homelab cluster, which stays as staging. Needed by
+  phase 8.
+- **Tado for other households.** The integration uses Tado's public device-flow client
+  id and an undocumented endpoint (SPEC §10.2). Decide before phase 3 whether linking is
+  offered beyond the default household.
+- **Licence.** The repository is public and has no licence file. Needed before anyone
+  else is invited to run or contribute to it.
+- **What drafting costs.** Every draft spends the operator's OpenAI budget. Phase 5 adds
+  a per-household quota; whether there is a paid tier is undecided.
