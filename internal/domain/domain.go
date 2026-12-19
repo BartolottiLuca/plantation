@@ -9,6 +9,24 @@ import (
 	"github.com/google/uuid"
 )
 
+// HouseholdID is its own type so a plant id cannot be passed where a household
+// is meant: scope (SPEC §17) is checked by the compiler at every call site.
+type HouseholdID uuid.UUID
+
+func (h HouseholdID) String() string {
+	return uuid.UUID(h).String()
+}
+
+// DefaultHouseholdID is the household migration 0006 creates and gives every
+// existing row to. Until sign-in exists, every request acts as it (SPEC §17).
+var DefaultHouseholdID = HouseholdID(uuid.MustParse("00000000-0000-0000-0000-000000000001"))
+
+type Household struct {
+	ID        HouseholdID
+	Name      string
+	CreatedAt time.Time
+}
+
 type Location string
 
 const (

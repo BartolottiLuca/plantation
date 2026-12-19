@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"html/template"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -17,11 +18,11 @@ import (
 
 // PlantRepo is the plant persistence the UI needs. *store.PlantRepo satisfies it.
 type PlantRepo interface {
-	Create(ctx context.Context, p domain.Plant) (domain.Plant, error)
-	Get(ctx context.Context, id uuid.UUID) (domain.Plant, error)
-	Update(ctx context.Context, p domain.Plant) error
-	Delete(ctx context.Context, id uuid.UUID) error
-	List(ctx context.Context) ([]store.PlantWithSpecies, error)
+	Create(ctx context.Context, hh domain.HouseholdID, p domain.Plant) (domain.Plant, error)
+	Get(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) (domain.Plant, error)
+	Update(ctx context.Context, hh domain.HouseholdID, p domain.Plant) error
+	Delete(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) error
+	List(ctx context.Context, hh domain.HouseholdID) ([]store.PlantWithSpecies, error)
 }
 
 // SpeciesRepo is the catalog the UI reads and edits. *store.SpeciesRepo satisfies it.
@@ -34,29 +35,29 @@ type SpeciesRepo interface {
 
 // CareEventRepo is the append-only care log. *store.CareEventRepo satisfies it.
 type CareEventRepo interface {
-	Add(ctx context.Context, e domain.CareEvent) (domain.CareEvent, error)
-	Void(ctx context.Context, id int64) error
-	LatestByKind(ctx context.Context, plantID uuid.UUID) ([]domain.CareEvent, error)
-	LatestByKindForPlants(ctx context.Context, plantIDs []uuid.UUID) (map[uuid.UUID][]domain.CareEvent, error)
-	SinceDate(ctx context.Context, plantID uuid.UUID, kind domain.TaskKind, from domain.Date) ([]domain.CareEvent, error)
+	Add(ctx context.Context, hh domain.HouseholdID, e domain.CareEvent) (domain.CareEvent, error)
+	Void(ctx context.Context, hh domain.HouseholdID, id int64) error
+	LatestByKind(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID) ([]domain.CareEvent, error)
+	LatestByKindForPlants(ctx context.Context, hh domain.HouseholdID, plantIDs []uuid.UUID) (map[uuid.UUID][]domain.CareEvent, error)
+	SinceDate(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID, kind domain.TaskKind, from domain.Date) ([]domain.CareEvent, error)
 }
 
 // CareTaskRepo is the per-plant task control: enable, snooze, interval
 // override. *store.CareTaskRepo satisfies it. Nil leaves every catalog task
 // enabled, which is what a boot without the repo wired used to do implicitly.
 type CareTaskRepo interface {
-	List(ctx context.Context, plantID uuid.UUID) ([]store.CareTask, error)
-	ListForPlants(ctx context.Context, plantIDs []uuid.UUID) (map[uuid.UUID][]store.CareTask, error)
-	Upsert(ctx context.Context, t store.CareTask) (store.CareTask, error)
+	List(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID) ([]store.CareTask, error)
+	ListForPlants(ctx context.Context, hh domain.HouseholdID, plantIDs []uuid.UUID) (map[uuid.UUID][]store.CareTask, error)
+	Upsert(ctx context.Context, hh domain.HouseholdID, t store.CareTask) (store.CareTask, error)
 }
 
 // RoomLister is the optional Tado room picker. climate.IndoorClimateProvider satisfies it.
 type RoomLister interface {
-	Rooms(ctx context.Context) ([]climate.RoomClimate, error)
+	Rooms(ctx context.Context, hh domain.HouseholdID) ([]climate.RoomClimate, error)
 }
 
 // EnvFunc builds the environment series for a plant. Nil means empty EnvSeries.
-type EnvFunc func(ctx context.Context, plant domain.Plant, species domain.Species) care.EnvSeries
+type EnvFunc func(ctx context.Context, hh domain.HouseholdID, plant domain.Plant, species domain.Species) care.EnvSeries
 
 var (
 	_ PlantRepo     = (*store.PlantRepo)(nil)
@@ -68,6 +69,9 @@ var (
 
 // Server is the plant tracker UI. Health routes stay on RegisterHealth.
 type Server struct {
+	// Household names the household a request acts for (SPEC §17).
+	Household func(*http.Request) (domain.HouseholdID, error)
+
 	Plants   PlantRepo
 	Species  SpeciesRepo
 	Events   CareEventRepo
@@ -79,7 +83,7 @@ type Server struct {
 	Rooms      RoomLister
 	// LastDigestFailed, when non-nil, drives the failed-digest banner.
 	// NotificationRepo has no "last digest" query; cmd injects this.
-	LastDigestFailed func(context.Context) bool
+	LastDigestFailed func(context.Context, domain.HouseholdID) bool
 	Env              EnvFunc
 	// Drafter drafts new species with a model. Nil, or a species.NoopDrafter,
 	// disables drafting and leaves the manual form as the only way in.
@@ -93,52 +97,55 @@ type Server struct {
 	Weather           WeatherSeries
 	LocationKey       string
 	Scheduler         SchedulerStat
-	LastNotifications func(context.Context) (NotificationSnapshot, error)
+	LastNotifications func(context.Context, domain.HouseholdID) (NotificationSnapshot, error)
 
 	pages      map[string]*template.Template
-	tadoFlow   *tadoFlowState
+	tadoFlows  *tadoFlows
 	drafts     *draftStore
-	draftLimit *rateLimiter
+	draftLimit *draftLimits
 }
 
 // NewServer copies opts, parses embedded templates, and defaults a nil Location to UTC.
-// Clock must be non-nil; cmd passes a wall clock.
+// Clock and Household must be non-nil; cmd passes a wall clock and its resolver.
 func NewServer(opts Server) *Server {
 	if opts.Clock == nil {
 		panic("web.NewServer: Clock is required")
+	}
+	if opts.Household == nil {
+		panic("web.NewServer: Household is required")
 	}
 	s := opts
 	if s.Location == nil {
 		s.Location = time.UTC
 	}
 	s.pages = parsePages()
-	s.tadoFlow = &tadoFlowState{}
+	s.tadoFlows = newTadoFlows()
 	s.drafts = newDraftStore()
-	s.draftLimit = newRateLimiter(draftsPerHour)
+	s.draftLimit = newDraftLimits(draftsPerHour)
 	return &s
 }
 
 // Register mounts UI routes only. cmd already calls RegisterHealth.
 func (s *Server) Register(mux *http.ServeMux) {
-	mux.HandleFunc("GET /{$}", noIndex(s.dashboard))
-	mux.HandleFunc("GET /plants", noIndex(s.listPlants))
-	mux.HandleFunc("GET /plants/new", noIndex(s.newPlantGET))
-	mux.HandleFunc("POST /plants/new", s.requireWrite(s.newPlantPOST))
-	mux.HandleFunc("GET /plants/{id}", noIndex(s.plantDetail))
-	mux.HandleFunc("GET /plants/{id}/edit", noIndex(s.editPlantGET))
-	mux.HandleFunc("POST /plants/{id}/edit", s.requireWrite(s.editPlantPOST))
-	mux.HandleFunc("POST /plants/{id}/delete", s.requireWrite(s.deletePlant))
-	mux.HandleFunc("POST /plants/{id}/care/{slug}", s.requireWrite(s.logCare))
-	mux.HandleFunc("POST /plants/{id}/tasks/{slug}", s.requireWrite(s.updateTask))
-	mux.HandleFunc("POST /events/{id}/void", s.requireWrite(s.voidEvent))
+	mux.HandleFunc("GET /{$}", s.read(s.dashboard))
+	mux.HandleFunc("GET /plants", s.read(s.listPlants))
+	mux.HandleFunc("GET /plants/new", s.read(s.newPlantGET))
+	mux.HandleFunc("POST /plants/new", s.write(s.newPlantPOST))
+	mux.HandleFunc("GET /plants/{id}", s.read(s.plantDetail))
+	mux.HandleFunc("GET /plants/{id}/edit", s.read(s.editPlantGET))
+	mux.HandleFunc("POST /plants/{id}/edit", s.write(s.editPlantPOST))
+	mux.HandleFunc("POST /plants/{id}/delete", s.write(s.deletePlant))
+	mux.HandleFunc("POST /plants/{id}/care/{slug}", s.write(s.logCare))
+	mux.HandleFunc("POST /plants/{id}/tasks/{slug}", s.write(s.updateTask))
+	mux.HandleFunc("POST /events/{id}/void", s.write(s.voidEvent))
 
-	mux.HandleFunc("GET /species", noIndex(s.speciesList))
-	mux.HandleFunc("GET /species/new", noIndex(s.newSpeciesGET))
-	mux.HandleFunc("POST /species/new", s.requireWrite(s.createSpeciesPOST))
-	mux.HandleFunc("POST /species/draft", s.requireWrite(s.draftPOST))
-	mux.HandleFunc("GET /drafts/{id}", noIndex(s.draftGET))
-	mux.HandleFunc("GET /species/{slug}/edit", noIndex(s.editSpeciesGET))
-	mux.HandleFunc("POST /species/{slug}/edit", s.requireWrite(s.editSpeciesPOST))
+	mux.HandleFunc("GET /species", s.read(s.speciesList))
+	mux.HandleFunc("GET /species/new", s.read(s.newSpeciesGET))
+	mux.HandleFunc("POST /species/new", s.write(s.createSpeciesPOST))
+	mux.HandleFunc("POST /species/draft", s.write(s.draftPOST))
+	mux.HandleFunc("GET /drafts/{id}", s.read(s.draftGET))
+	mux.HandleFunc("GET /species/{slug}/edit", s.read(s.editSpeciesGET))
+	mux.HandleFunc("POST /species/{slug}/edit", s.write(s.editSpeciesPOST))
 	s.registerSettings(mux)
 	mux.Handle("GET /static/", noIndex(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
@@ -146,16 +153,30 @@ func (s *Server) Register(mux *http.ServeMux) {
 	}))
 }
 
-func (s *Server) requireWrite(next http.HandlerFunc) http.HandlerFunc {
+// scopedHandler is a route that acts for one household.
+type scopedHandler func(http.ResponseWriter, *http.Request, domain.HouseholdID)
+
+func (s *Server) read(next scopedHandler) http.HandlerFunc {
+	return s.scoped(false, next)
+}
+
+func (s *Server) write(next scopedHandler) http.HandlerFunc {
+	return s.scoped(true, next)
+}
+
+func (s *Server) scoped(requireWrite bool, next scopedHandler) http.HandlerFunc {
 	return noIndex(func(w http.ResponseWriter, r *http.Request) {
-		if s.WriteToken != "" {
-			want := "Bearer " + s.WriteToken
-			if r.Header.Get("Authorization") != want {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
+		hh, err := s.Household(r)
+		if err != nil {
+			slog.Error("resolving household", "err", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
 		}
-		next(w, r)
+		if requireWrite && s.WriteToken != "" && r.Header.Get("Authorization") != "Bearer "+s.WriteToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r, hh)
 	})
 }
 
@@ -170,18 +191,18 @@ func (s *Server) today() domain.Date {
 	return domain.TodayIn(s.Clock.Now(), s.loc())
 }
 
-func (s *Server) digestFailed(ctx context.Context) bool {
+func (s *Server) digestFailed(ctx context.Context, hh domain.HouseholdID) bool {
 	if s.LastDigestFailed == nil {
 		return false
 	}
-	return s.LastDigestFailed(ctx)
+	return s.LastDigestFailed(ctx, hh)
 }
 
-func (s *Server) envFor(ctx context.Context, p domain.Plant, sp domain.Species) care.EnvSeries {
+func (s *Server) envFor(ctx context.Context, hh domain.HouseholdID, p domain.Plant, sp domain.Species) care.EnvSeries {
 	if s.Env == nil {
 		return care.EnvSeries{}
 	}
-	return s.Env(ctx, p, sp)
+	return s.Env(ctx, hh, p, sp)
 }
 
 func isHTMX(r *http.Request) bool {

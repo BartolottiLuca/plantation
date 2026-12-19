@@ -21,7 +21,7 @@ func TestWithLockSerialisesConcurrentCallers(t *testing.T) {
 	run := func(state string) {
 		defer wg.Done()
 		<-start
-		err := repo.WithLock(ctx, func(ctx context.Context, current TadoToken, w TadoTokenWriter) error {
+		err := repo.WithLock(ctx, home, func(ctx context.Context, current TadoToken, w TadoTokenWriter) error {
 			n := atomic.AddInt32(&inCrit, 1)
 			for {
 				old := atomic.LoadInt32(&maxIn)
@@ -52,7 +52,7 @@ func TestWithLockSerialisesConcurrentCallers(t *testing.T) {
 		t.Fatalf("concurrent holders = %d, want 1", maxIn)
 	}
 
-	got, err := repo.Load(ctx)
+	got, err := repo.Load(ctx, home)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}

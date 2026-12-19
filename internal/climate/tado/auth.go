@@ -1,7 +1,8 @@
 // Package tado implements the Tado X device-code OAuth flow and the rotating
 // refresh-token lifecycle described in SPEC.md §10.2.
 //
-// State machine (persisted in tado_token.state via internal/store):
+// State machine, one per household (persisted in that household's
+// tado_token.state via internal/store):
 //
 //	unlinked --successful device flow (StartDeviceFlow + WaitForLink)--> linked
 //	linked --refresh or poll response invalid_grant--> needs_reauth
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	"github.com/BartolottiLuca/plantation/internal/climate"
+	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/BartolottiLuca/plantation/internal/store"
 )
 
@@ -96,12 +98,14 @@ func ctxSleep(ctx context.Context, d time.Duration) error {
 
 // TokenRepo is the persistence seam this package depends on. Its method set
 // matches *store.TadoTokenRepo exactly, so the concrete repo satisfies it
-// with no adapter; tests fake it with an in-memory row and a real mutex to
-// model Postgres's SELECT ... FOR UPDATE.
+// with no adapter; tests fake it with an in-memory row per household and a
+// real mutex on each to model Postgres's SELECT ... FOR UPDATE.
 type TokenRepo interface {
-	Load(ctx context.Context) (store.TadoToken, error)
-	WithLock(ctx context.Context, fn func(ctx context.Context, current store.TadoToken, w store.TadoTokenWriter) error) error
+	Load(ctx context.Context, hh domain.HouseholdID) (store.TadoToken, error)
+	WithLock(ctx context.Context, hh domain.HouseholdID, fn func(ctx context.Context, current store.TadoToken, w store.TadoTokenWriter) error) error
 }
+
+var _ TokenRepo = (*store.TadoTokenRepo)(nil)
 
 // Client is the Tado OAuth client. Construct with NewClient; the zero value
 // is not usable.
@@ -178,6 +182,10 @@ type tokenResponse struct {
 // StartDeviceFlow begins the Tado device-code flow by requesting a fresh
 // device/user code pair. It does not block waiting for the user.
 //
+// The returned code belongs to no household until it is handed to WaitForLink:
+// whoever holds it decides whose link it completes, so a caller must keep it
+// keyed by the household that asked for it (SPEC.md §10.2).
+//
 // Contract for C11: render DeviceCode.UserCode and DeviceCode.VerificationURI
 // to the user immediately, then pass the returned DeviceCode to WaitForLink
 // (from a goroutine or a follow-up request — WaitForLink blocks for up to
@@ -219,17 +227,18 @@ func (c *Client) StartDeviceFlow(ctx context.Context) (DeviceCode, error) {
 
 // WaitForLink polls Tado's token endpoint with the device code from
 // StartDeviceFlow until the user authorizes the app, the code expires, the
-// user denies access, or ctx is cancelled.
+// user denies access, or ctx is cancelled. The tokens it obtains become hh's
+// link and touch no other household's row.
 //
 // Contract for C11: call this once, after StartDeviceFlow, from a background
 // goroutine or a request that can afford to block — it does not return until
 // one of those four outcomes occurs. On success the token is already
-// committed (state=linked) by the time this returns nil; the caller only
+// committed (hh's state=linked) by the time this returns nil; the caller only
 // needs to tell the user "linked" and stop rendering the code.
 //
 // Returned errors: ErrDeviceCodeExpired, ErrAccessDenied, ctx.Err(), or a
 // wrapped ErrTokenLost if the exchange succeeded but the commit did not.
-func (c *Client) WaitForLink(ctx context.Context, dc DeviceCode) error {
+func (c *Client) WaitForLink(ctx context.Context, hh domain.HouseholdID, dc DeviceCode) error {
 	interval := dc.interval
 	if interval <= 0 {
 		interval = defaultPollInterval
@@ -262,10 +271,13 @@ func (c *Client) WaitForLink(ctx context.Context, dc DeviceCode) error {
 			// returned nil — means the exchange succeeded but the rotation
 			// did not land, which is exactly ErrTokenLost regardless of
 			// which half failed.
-			if err := c.repo.WithLock(ctx, func(ctx context.Context, current store.TadoToken, w store.TadoTokenWriter) error {
+			if err := c.repo.WithLock(ctx, hh, func(ctx context.Context, current store.TadoToken, w store.TadoTokenWriter) error {
 				return c.writeNewToken(ctx, w, current, tr)
 			}); err != nil {
-				slog.Error("tado token commit failed after successful device-flow exchange", "op", "tado_device_flow_commit")
+				slog.Error("tado token commit failed after successful device-flow exchange",
+					"op", "tado_device_flow_commit",
+					"household_id", hh.String(),
+				)
 				return fmt.Errorf("%w: %w", ErrTokenLost, err)
 			}
 			return nil
@@ -295,13 +307,15 @@ func (c *Client) NeedsRefresh(current store.TadoToken, now time.Time) bool {
 	return expiringSoon || stale
 }
 
-// Refresh rotates the stored refresh token via Tado's token endpoint. It is
+// Refresh rotates hh's stored refresh token via Tado's token endpoint. It is
 // safe to call concurrently — including from a scheduler tick and an HTTP
 // handler at the same moment — because the whole exchange-then-commit
 // sequence runs inside TokenRepo.WithLock, which holds Postgres's
-// SELECT ... FOR UPDATE for its duration; a second caller blocks until the
-// first has committed and then rotates from the token the first one just
-// wrote, so a given refresh token is spent at most once.
+// SELECT ... FOR UPDATE on hh's row for its duration; a second caller for the
+// same household blocks until the first has committed and then rotates from
+// the token the first one just wrote, so a given refresh token is spent at
+// most once. Other households' rows are neither locked nor read, so their
+// refreshes run alongside this one.
 //
 // The access token committed by a successful call is not usable by anyone
 // until this function returns nil: the token endpoint is called first, but
@@ -311,7 +325,7 @@ func (c *Client) NeedsRefresh(current store.TadoToken, now time.Time) bool {
 // needs_reauth), a wrapped ErrTokenLost (exchange succeeded, commit did
 // not — the old token is still the one on record), or a plain error for any
 // other failure, in which case nothing was committed.
-func (c *Client) Refresh(ctx context.Context) error {
+func (c *Client) Refresh(ctx context.Context, hh domain.HouseholdID) error {
 	var needsReauth bool
 	// tokenExchanged is set once the token endpoint has handed back a fresh,
 	// usable token. From that point on, any error out of WithLock — whether
@@ -320,7 +334,7 @@ func (c *Client) Refresh(ctx context.Context) error {
 	// not land, which is ErrTokenLost regardless of which half failed.
 	var tokenExchanged bool
 
-	err := c.repo.WithLock(ctx, func(ctx context.Context, current store.TadoToken, w store.TadoTokenWriter) error {
+	err := c.repo.WithLock(ctx, hh, func(ctx context.Context, current store.TadoToken, w store.TadoTokenWriter) error {
 		if current.RefreshToken == nil || *current.RefreshToken == "" {
 			return fmt.Errorf("tado: cannot refresh: no refresh token on record (state=%s)", current.State)
 		}
@@ -355,7 +369,10 @@ func (c *Client) Refresh(ctx context.Context) error {
 	})
 
 	if tokenExchanged && err != nil {
-		slog.Error("tado token commit failed after successful refresh exchange", "op", "tado_refresh_commit")
+		slog.Error("tado token commit failed after successful refresh exchange",
+			"op", "tado_refresh_commit",
+			"household_id", hh.String(),
+		)
 		return fmt.Errorf("%w: %w", ErrTokenLost, err)
 	}
 	if err != nil {
@@ -392,13 +409,13 @@ func (c *Client) writeNewToken(ctx context.Context, w store.TadoTokenWriter, cur
 	return w.Write(ctx, newTok)
 }
 
-// Status reports link state for the diagnostics page. It never returns an
-// error and never includes token material: on a load failure it logs (no
+// Status reports hh's link state for the diagnostics page. It never returns
+// an error and never includes token material: on a load failure it logs (no
 // token, no error detail that could contain one) and reports unlinked.
-func (c *Client) Status(ctx context.Context) climate.LinkStatus {
-	tok, err := c.repo.Load(ctx)
+func (c *Client) Status(ctx context.Context, hh domain.HouseholdID) climate.LinkStatus {
+	tok, err := c.repo.Load(ctx, hh)
 	if err != nil {
-		slog.Error("loading tado token status failed", "op", "tado_status")
+		slog.Error("loading tado token status failed", "op", "tado_status", "household_id", hh.String())
 		return climate.LinkStatus{State: climate.StateUnlinked}
 	}
 

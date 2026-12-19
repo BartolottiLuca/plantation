@@ -9,6 +9,7 @@ import (
 
 var (
 	_ Locker         = PoolLocker{}
+	_ Households     = (*store.HouseholdRepo)(nil)
 	_ WeatherSource  = (*weather.Service)(nil)
 	_ WeatherAge     = (*store.WeatherRepo)(nil)
 	_ Sampler        = (*tado.Sampler)(nil)

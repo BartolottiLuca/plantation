@@ -13,6 +13,7 @@ import (
 
 	"github.com/BartolottiLuca/plantation/internal/care"
 	"github.com/BartolottiLuca/plantation/internal/domain"
+	"github.com/BartolottiLuca/plantation/internal/species"
 	"github.com/google/uuid"
 )
 
@@ -44,11 +45,12 @@ func testUI(t *testing.T, extra func(*memDB, *Server)) (*Server, *memDB, *http.S
 	db := newMem(clock)
 	db.addSpecies(fixtureSpecies())
 	s := NewServer(Server{
-		Plants:   db,
-		Species:  memSpecies{db},
-		Events:   db,
-		Clock:    clock,
-		Location: time.UTC,
+		Household: headerHousehold,
+		Plants:    db,
+		Species:   memSpecies{db},
+		Events:    db,
+		Clock:     clock,
+		Location:  time.UTC,
 	})
 	if extra != nil {
 		extra(db, s)
@@ -73,6 +75,20 @@ func validPlantForm(name string) url.Values {
 func doPOST(t *testing.T, h http.Handler, path string, form url.Values) *httptest.ResponseRecorder {
 	t.Helper()
 	return doPOSTHdr(t, h, path, form, nil)
+}
+
+func doGETAs(t *testing.T, h http.Handler, hh domain.HouseholdID, path string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set(householdHeader, hh.String())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func doPOSTAs(t *testing.T, h http.Handler, hh domain.HouseholdID, path string, form url.Values) *httptest.ResponseRecorder {
+	t.Helper()
+	return doPOSTHdr(t, h, path, form, as(hh))
 }
 
 func doPOSTHdr(t *testing.T, h http.Handler, path string, form url.Values, hdr http.Header) *httptest.ResponseRecorder {
@@ -138,7 +154,12 @@ func assertNoExternalAssets(t *testing.T, rec *httptest.ResponseRecorder) {
 
 func mustCreate(t *testing.T, db *memDB, p domain.Plant) domain.Plant {
 	t.Helper()
-	got, err := db.Create(context.Background(), p)
+	return mustCreateIn(t, db, hhA, p)
+}
+
+func mustCreateIn(t *testing.T, db *memDB, hh domain.HouseholdID, p domain.Plant) domain.Plant {
+	t.Helper()
+	got, err := db.Create(context.Background(), hh, p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,12 +190,12 @@ func TestDashboardGroupsOverdueTodayUpcoming(t *testing.T) {
 		Name: "Upcoming Fig", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true,
 	})
-	if _, err := db.Add(context.Background(), domain.CareEvent{
+	if _, err := db.Add(context.Background(), hhA, domain.CareEvent{
 		PlantID: due.ID, Kind: domain.Water, DoneAt: time.Date(2026, time.September, 9, 9, 0, 0, 0, time.UTC), Source: "web",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Add(context.Background(), domain.CareEvent{
+	if _, err := db.Add(context.Background(), hhA, domain.CareEvent{
 		PlantID: up.ID, Kind: domain.Water, DoneAt: time.Date(2026, time.September, 14, 9, 0, 0, 0, time.UTC), Source: "web",
 	}); err != nil {
 		t.Fatal(err)
@@ -301,7 +322,7 @@ func TestCreateOutdoorInGroundPlant(t *testing.T) {
 	form.Set("f_exposure", "1.3")
 	created := doPOST(t, mux, "/plants/new", form)
 	assertStatus(t, created, http.StatusSeeOther)
-	rows, err := db.List(context.Background())
+	rows, err := db.List(context.Background(), hhA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +374,7 @@ func TestCarePostHTMXFragmentAndVoid(t *testing.T) {
 		t.Fatalf("HTMX care POST should return an empty fragment, got %q", html(hx))
 	}
 
-	events, err := db.SinceDate(context.Background(), p.ID, domain.Water, historyFrom)
+	events, err := db.SinceDate(context.Background(), hhA, p.ID, domain.Water, historyFrom)
 	if err != nil || len(events) < 2 {
 		t.Fatalf("events = %+v err=%v", events, err)
 	}
@@ -377,7 +398,7 @@ func TestMutationsArePOSTOnly(t *testing.T) {
 		Name: "Stay", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true,
 	})
-	ev, err := db.Add(context.Background(), domain.CareEvent{
+	ev, err := db.Add(context.Background(), hhA, domain.CareEvent{
 		PlantID: p.ID, Kind: domain.Water, DoneAt: testNow, Source: "web",
 	})
 	if err != nil {
@@ -394,11 +415,11 @@ func TestMutationsArePOSTOnly(t *testing.T) {
 			t.Fatalf("GET %s mutated or rendered success, status %d", path, rec.Code)
 		}
 	}
-	got, err := db.Get(context.Background(), p.ID)
+	got, err := db.Get(context.Background(), hhA, p.ID)
 	if err != nil || !got.Active {
 		t.Fatalf("GET delete must not deactivate plant: %+v %v", got, err)
 	}
-	latest, err := db.LatestByKind(context.Background(), p.ID)
+	latest, err := db.LatestByKind(context.Background(), hhA, p.ID)
 	if err != nil || len(latest) != 1 {
 		t.Fatalf("GET care/void must not change events: %+v %v", latest, err)
 	}
@@ -409,6 +430,7 @@ func TestWriteTokenRequiredOnPOST(t *testing.T) {
 	db := newMem(clock)
 	db.addSpecies(fixtureSpecies())
 	s := NewServer(Server{
+		Household:  headerHousehold,
 		Plants:     db,
 		Species:    memSpecies{db},
 		Events:     db,
@@ -432,7 +454,7 @@ func TestWriteTokenRequiredOnPOST(t *testing.T) {
 
 func TestDigestFailedBanner(t *testing.T) {
 	_, _, mux := testUI(t, func(_ *memDB, s *Server) {
-		s.LastDigestFailed = func(context.Context) bool { return true }
+		s.LastDigestFailed = func(context.Context, domain.HouseholdID) bool { return true }
 	})
 	rec := doGET(t, mux, "/")
 	assertStatus(t, rec, http.StatusOK)
@@ -441,7 +463,7 @@ func TestDigestFailedBanner(t *testing.T) {
 
 func TestRoomPickerHiddenWhenOnlyOneRoom(t *testing.T) {
 	_, _, mux := testUI(t, func(_ *memDB, s *Server) {
-		s.Rooms = roomList{{RoomID: "living", Name: "Living room", TempC: 21, HumidityPct: 50, ObservedAt: testNow}}
+		s.Rooms = roomsByHousehold{hhA: {{RoomID: "living", Name: "Living room", TempC: 21, HumidityPct: 50, ObservedAt: testNow}}}
 	})
 	rec := doGET(t, mux, "/plants/new")
 	assertStatus(t, rec, http.StatusOK)
@@ -451,10 +473,10 @@ func TestRoomPickerHiddenWhenOnlyOneRoom(t *testing.T) {
 
 func TestRoomPickerWhenMultipleRooms(t *testing.T) {
 	_, _, mux := testUI(t, func(_ *memDB, s *Server) {
-		s.Rooms = roomList{
+		s.Rooms = roomsByHousehold{hhA: {
 			{RoomID: "living", Name: "Living room", TempC: 21, HumidityPct: 50, ObservedAt: testNow},
 			{RoomID: "hall", Name: "Hall", TempC: 19, HumidityPct: 48, ObservedAt: testNow},
-		}
+		}}
 	})
 	rec := doGET(t, mux, "/plants/new")
 	assertStatus(t, rec, http.StatusOK)
@@ -463,11 +485,11 @@ func TestRoomPickerWhenMultipleRooms(t *testing.T) {
 
 func TestCreateAssignsSoleTadoRoom(t *testing.T) {
 	_, db, mux := testUI(t, func(_ *memDB, s *Server) {
-		s.Rooms = roomList{{RoomID: "living", Name: "Living room", TempC: 21, HumidityPct: 50, ObservedAt: testNow}}
+		s.Rooms = roomsByHousehold{hhA: {{RoomID: "living", Name: "Living room", TempC: 21, HumidityPct: 50, ObservedAt: testNow}}}
 	})
 	created := doPOST(t, mux, "/plants/new", validPlantForm("Basil"))
 	assertStatus(t, created, http.StatusSeeOther)
-	rows, err := db.List(context.Background())
+	rows, err := db.List(context.Background(), hhA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,6 +523,40 @@ func TestStaticAssetsAreLocalAndNoIndex(t *testing.T) {
 	page := doGET(t, mux, "/plants/new")
 	assertContains(t, page, `src="/static/htmx.min.js?v=dev"`, `href="/static/style.css?v=dev"`, `name="color-scheme"`, "In the ground")
 	assertNoExternalAssets(t, page)
+}
+
+func TestEveryPageIsTitledSillgrove(t *testing.T) {
+	d := &fakeDrafter{gate: make(chan struct{}), res: draftedResult(species.ConfidenceHigh)}
+	t.Cleanup(func() { close(d.gate) })
+	_, db, mux := speciesUI(t, d)
+	plant := "/plants/" + thirstyPlant(t, db).ID.String()
+	pendingDraft := location(t, startDraft(t, mux, askForm()))
+
+	for _, path := range []string{
+		"/",
+		"/plants",
+		"/plants/new",
+		plant,
+		plant + "/edit",
+		"/species",
+		"/species/new",
+		"/species/new?manual=1",
+		pendingDraft,
+		"/species/monstera-deliciosa/edit",
+		"/settings/tado",
+		"/settings/diagnostics",
+	} {
+		t.Run(path, func(t *testing.T) {
+			rec := doGET(t, mux, path)
+			assertStatus(t, rec, http.StatusOK)
+			_, rest, _ := strings.Cut(html(rec), "<title>")
+			title, _, _ := strings.Cut(rest, "</title>")
+			if !strings.HasSuffix(title, " · Sillgrove") {
+				t.Errorf("title = %q, want it to end in \" · Sillgrove\"", title)
+			}
+			assertContains(t, rec, `<p class="brand">Sillgrove</p>`)
+		})
+	}
 }
 
 func TestRegisterDoesNotShadowHealth(t *testing.T) {

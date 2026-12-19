@@ -18,17 +18,20 @@ func NewCareEventRepo(pool *pgxpool.Pool) *CareEventRepo {
 	return &CareEventRepo{pool: pool}
 }
 
-func (r *CareEventRepo) Add(ctx context.Context, e domain.CareEvent) (domain.CareEvent, error) {
+// The insert itself proves hh owns the plant: a separate check would leave a window before the write.
+func (r *CareEventRepo) Add(ctx context.Context, hh domain.HouseholdID, e domain.CareEvent) (domain.CareEvent, error) {
 	var out domain.CareEvent
 	err := Retry(ctx, func(ctx context.Context) error {
 		row := r.pool.QueryRow(ctx, `
 			INSERT INTO care_events (plant_id, kind, task_slug, done_at, note, source)
-			VALUES ($1, $2, $3, $4, $5, $6)
-			RETURNING id, plant_id, kind, task_slug, done_at, note, source, voided_at`,
-			e.PlantID, string(e.Kind), e.TaskSlug, e.DoneAt, e.Note, e.Source)
+			SELECT p.id, $3::text, $4::text, $5::timestamptz, $6::text, $7::text
+			FROM plants p
+			WHERE p.id = $1 AND p.household_id = $2
+			RETURNING `+careEventColumns,
+			e.PlantID, uuid.UUID(hh), string(e.Kind), e.TaskSlug, e.DoneAt, e.Note, e.Source)
 		got, err := scanCareEvent(row)
 		if err != nil {
-			return fmt.Errorf("adding care event: %w", err)
+			return fmt.Errorf("adding care event: %w", mapNoRows(err))
 		}
 		out = got
 		return nil
@@ -36,11 +39,13 @@ func (r *CareEventRepo) Add(ctx context.Context, e domain.CareEvent) (domain.Car
 	return out, err
 }
 
-func (r *CareEventRepo) Void(ctx context.Context, id int64) error {
+func (r *CareEventRepo) Void(ctx context.Context, hh domain.HouseholdID, id int64) error {
 	return Retry(ctx, func(ctx context.Context) error {
 		tag, err := r.pool.Exec(ctx, `
-			UPDATE care_events SET voided_at = now()
-			WHERE id = $1 AND voided_at IS NULL`, id)
+			UPDATE care_events e SET voided_at = now()
+			FROM plants p
+			WHERE e.id = $1 AND e.voided_at IS NULL
+				AND p.id = e.plant_id AND p.household_id = $2`, id, uuid.UUID(hh))
 		if err != nil {
 			return fmt.Errorf("voiding care event: %w", err)
 		}
@@ -57,15 +62,15 @@ func (r *CareEventRepo) Void(ctx context.Context, id int64) error {
 // its own group regardless of kind, since a slug belongs to exactly one
 // species task. Two tasks sharing a kind — lavender's two prunings — therefore
 // keep independent "last done" dates instead of one collapsing onto the other.
-func (r *CareEventRepo) LatestByKind(ctx context.Context, plantID uuid.UUID) ([]domain.CareEvent, error) {
+func (r *CareEventRepo) LatestByKind(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID) ([]domain.CareEvent, error) {
 	var out []domain.CareEvent
 	err := Retry(ctx, func(ctx context.Context) error {
 		rows, err := r.pool.Query(ctx, `
-			SELECT DISTINCT ON (kind, task_slug)
-				id, plant_id, kind, task_slug, done_at, note, source, voided_at
-			FROM care_events
-			WHERE plant_id = $1 AND voided_at IS NULL
-			ORDER BY kind, task_slug, done_at DESC, id DESC`, plantID)
+			SELECT DISTINCT ON (e.kind, e.task_slug) `+careEventColumnsPrefixed+`
+			FROM care_events e
+			JOIN plants p ON p.id = e.plant_id
+			WHERE e.plant_id = $1 AND p.household_id = $2 AND e.voided_at IS NULL
+			ORDER BY e.kind, e.task_slug, e.done_at DESC, e.id DESC`, plantID, uuid.UUID(hh))
 		if err != nil {
 			return fmt.Errorf("latest care events: %w", err)
 		}
@@ -92,15 +97,16 @@ func (r *CareEventRepo) LatestByKind(ctx context.Context, plantID uuid.UUID) ([]
 	return out, nil
 }
 
-func (r *CareEventRepo) SinceDate(ctx context.Context, plantID uuid.UUID, kind domain.TaskKind, from domain.Date) ([]domain.CareEvent, error) {
+func (r *CareEventRepo) SinceDate(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID, kind domain.TaskKind, from domain.Date) ([]domain.CareEvent, error) {
 	var out []domain.CareEvent
 	err := Retry(ctx, func(ctx context.Context) error {
 		rows, err := r.pool.Query(ctx, `
-			SELECT id, plant_id, kind, task_slug, done_at, note, source, voided_at
-			FROM care_events
-			WHERE plant_id = $1 AND kind = $2 AND done_at >= $3
-			ORDER BY done_at ASC, id ASC`,
-			plantID, string(kind), civilDate(from))
+			SELECT `+careEventColumnsPrefixed+`
+			FROM care_events e
+			JOIN plants p ON p.id = e.plant_id
+			WHERE e.plant_id = $1 AND p.household_id = $2 AND e.kind = $3 AND e.done_at >= $4
+			ORDER BY e.done_at ASC, e.id ASC`,
+			plantID, uuid.UUID(hh), string(kind), civilDate(from))
 		if err != nil {
 			return fmt.Errorf("listing care events: %w", err)
 		}
@@ -127,6 +133,10 @@ func (r *CareEventRepo) SinceDate(ctx context.Context, plantID uuid.UUID, kind d
 	return out, nil
 }
 
+const careEventColumns = `id, plant_id, kind, task_slug, done_at, note, source, voided_at`
+
+const careEventColumnsPrefixed = `e.id, e.plant_id, e.kind, e.task_slug, e.done_at, e.note, e.source, e.voided_at`
+
 func scanCareEvent(row speciesScanner) (domain.CareEvent, error) {
 	var (
 		e        domain.CareEvent
@@ -144,19 +154,20 @@ func scanCareEvent(row speciesScanner) (domain.CareEvent, error) {
 }
 
 // LatestByKindForPlants is the batch form of LatestByKind: the newest
-// non-voided event per (plant, kind, task_slug) for every plant named.
-func (r *CareEventRepo) LatestByKindForPlants(ctx context.Context, plantIDs []uuid.UUID) (map[uuid.UUID][]domain.CareEvent, error) {
+// non-voided event per (plant, kind, task_slug) for every plant named. Ids of
+// plants outside hh are dropped without an error.
+func (r *CareEventRepo) LatestByKindForPlants(ctx context.Context, hh domain.HouseholdID, plantIDs []uuid.UUID) (map[uuid.UUID][]domain.CareEvent, error) {
 	out := map[uuid.UUID][]domain.CareEvent{}
 	if len(plantIDs) == 0 {
 		return out, nil
 	}
 	err := Retry(ctx, func(ctx context.Context) error {
 		rows, err := r.pool.Query(ctx, `
-			SELECT DISTINCT ON (plant_id, kind, task_slug)
-				id, plant_id, kind, task_slug, done_at, note, source, voided_at
-			FROM care_events
-			WHERE plant_id = ANY($1) AND voided_at IS NULL
-			ORDER BY plant_id, kind, task_slug, done_at DESC, id DESC`, plantIDs)
+			SELECT DISTINCT ON (e.plant_id, e.kind, e.task_slug) `+careEventColumnsPrefixed+`
+			FROM care_events e
+			JOIN plants p ON p.id = e.plant_id
+			WHERE e.plant_id = ANY($1) AND p.household_id = $2 AND e.voided_at IS NULL
+			ORDER BY e.plant_id, e.kind, e.task_slug, e.done_at DESC, e.id DESC`, plantIDs, uuid.UUID(hh))
 		if err != nil {
 			return fmt.Errorf("latest care events: %w", err)
 		}

@@ -133,8 +133,8 @@ func TestFormatOps(t *testing.T) {
 	if isEmptyMessage(msg) {
 		t.Fatal("FormatOps produced an empty message")
 	}
-	if !strings.Contains(msg.Title, "weather_stale") {
-		t.Errorf("Title = %q, missing reason", msg.Title)
+	if want := "Sillgrove ops alert: weather_stale"; msg.Title != want {
+		t.Errorf("Title = %q, want %q", msg.Title, want)
 	}
 	if msg.URL != "" {
 		t.Errorf("URL = %q, want empty for an ops alert", msg.URL)

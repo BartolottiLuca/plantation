@@ -2,6 +2,8 @@ package scheduler
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -40,48 +42,54 @@ type WeatherAge interface {
 	LastFetchedAt(ctx context.Context, locationKey string) (time.Time, error)
 }
 
+// Households is *store.HouseholdRepo.List, oldest first: the order a tick
+// serves them in (SPEC §9).
+type Households interface {
+	List(ctx context.Context) ([]domain.Household, error)
+}
+
 // Sampler is *tado.Sampler.Sample / Status.
 type Sampler interface {
-	Sample(ctx context.Context) error
-	Status(ctx context.Context) climate.LinkStatus
+	Sample(ctx context.Context, hh domain.HouseholdID) error
+	Status(ctx context.Context, hh domain.HouseholdID) climate.LinkStatus
 }
 
 // TokenRepo is *store.TadoTokenRepo.Load.
 type TokenRepo interface {
-	Load(ctx context.Context) (store.TadoToken, error)
+	Load(ctx context.Context, hh domain.HouseholdID) (store.TadoToken, error)
 }
 
 // TokenRefresher is *tado.Client (NeedsRefresh + Refresh).
 type TokenRefresher interface {
 	NeedsRefresh(current store.TadoToken, now time.Time) bool
-	Refresh(ctx context.Context) error
+	Refresh(ctx context.Context, hh domain.HouseholdID) error
 }
 
 // PlantLister is *store.PlantRepo.List.
 type PlantLister interface {
-	List(ctx context.Context) ([]store.PlantWithSpecies, error)
+	List(ctx context.Context, hh domain.HouseholdID) ([]store.PlantWithSpecies, error)
 }
 
 // EventSource is *store.CareEventRepo. The digest schedules every plant on one
 // tick, so it reads the whole set in one query rather than one per plant.
 type EventSource interface {
-	LatestByKindForPlants(ctx context.Context, plantIDs []uuid.UUID) (map[uuid.UUID][]domain.CareEvent, error)
+	LatestByKindForPlants(ctx context.Context, hh domain.HouseholdID, plantIDs []uuid.UUID) (map[uuid.UUID][]domain.CareEvent, error)
 }
 
 // TaskLister is *store.CareTaskRepo. Nil treats every catalog task as enabled.
 type TaskLister interface {
-	ListForPlants(ctx context.Context, plantIDs []uuid.UUID) (map[uuid.UUID][]store.CareTask, error)
+	ListForPlants(ctx context.Context, hh domain.HouseholdID, plantIDs []uuid.UUID) (map[uuid.UUID][]store.CareTask, error)
 }
 
 // ClimateSource is *store.ClimateRepo.
 type ClimateSource interface {
-	DailyMeans(ctx context.Context, roomID string, from, to domain.Date) ([]store.ClimateDailyMean, error)
-	LatestSample(ctx context.Context, roomID string) (store.ClimateSample, error)
+	DailyMeans(ctx context.Context, hh domain.HouseholdID, roomID string, from, to domain.Date) ([]store.ClimateDailyMean, error)
+	LatestSample(ctx context.Context, hh domain.HouseholdID, roomID string) (store.ClimateSample, error)
 }
 
 // Notifier is notify.Notifier. Empty messages become skipped rows.
 type Notifier interface {
-	SendOnce(ctx context.Context, dedupeKey, kind string, msg notify.Message) error
+	SendOnce(ctx context.Context, hh domain.HouseholdID, dedupeKey, kind string, msg notify.Message) error
 }
 
 // Sweeper is *notify.OutboxNotifier.SweepStale. Nil skips the sweep.
@@ -104,20 +112,21 @@ type Loop struct {
 	WeatherEnabled bool
 	TadoEnabled    bool
 
-	Lock    Locker
-	Weather WeatherSource
-	WAge    WeatherAge
-	Sampler Sampler
-	Token   TokenRepo
-	Auth    TokenRefresher
-	Plants  PlantLister
-	Events  EventSource
-	Tasks   TaskLister
-	Climate ClimateSource
-	Notify  Notifier
-	Sweep   Sweeper
-	Retain  Retainer
-	Log     *slog.Logger
+	Lock       Locker
+	Households Households
+	Weather    WeatherSource
+	WAge       WeatherAge
+	Sampler    Sampler
+	Token      TokenRepo
+	Auth       TokenRefresher
+	Plants     PlantLister
+	Events     EventSource
+	Tasks      TaskLister
+	Climate    ClimateSource
+	Notify     Notifier
+	Sweep      Sweeper
+	Retain     Retainer
+	Log        *slog.Logger
 
 	// Ticker is the wait between ticks. Tests replace it with a tiny duration
 	// or ignore Run and call Tick directly.
@@ -130,13 +139,13 @@ type loopState struct {
 	mu        sync.Mutex
 	holding   bool
 	lastTick  time.Time
-	lostToken bool
+	lostToken map[domain.HouseholdID]bool
 }
 
 // New copies opts and fills defaults. Clock is required.
 func New(opts Loop) *Loop {
 	l := opts
-	l.state = &loopState{}
+	l.state = &loopState{lostToken: map[domain.HouseholdID]bool{}}
 	if l.Location == nil {
 		l.Location = time.UTC
 	}
@@ -210,8 +219,9 @@ func (l *Loop) Run(ctx context.Context) {
 	}
 }
 
-// Tick evaluates every SPEC.md §9 condition once. A failing activity is
-// logged; the others still run. Each activity has its own timeout.
+// Tick evaluates every SPEC.md §9 condition once: the shared activities once,
+// the scoped ones once per household. A failing activity is logged; the others
+// still run. Each run has its own timeout.
 func (l *Loop) Tick(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
@@ -224,15 +234,39 @@ func (l *Loop) Tick(ctx context.Context) {
 	}
 
 	l.runActivity(ctx, "weather", l.refreshWeather)
-	l.runActivity(ctx, "tado_sample", l.sampleTado)
-	l.runActivity(ctx, "tado_token", l.refreshToken)
-	if l.pastDigestHour(now) {
-		l.runActivity(ctx, "digest", l.digestAndAlerts)
+
+	households, err := l.listHouseholds(ctx)
+	if err != nil {
+		l.Log.Error("scheduler skipped household activities this tick", "err", err)
 	}
+	for _, hh := range households {
+		if ctx.Err() != nil {
+			return
+		}
+		l.runScoped(ctx, hh.ID, "tado_sample", l.sampleTado)
+		l.runScoped(ctx, hh.ID, "tado_token", l.refreshToken)
+		if l.pastDigestHour(now) {
+			l.runScoped(ctx, hh.ID, "digest", l.digestAndAlerts)
+		}
+	}
+
 	if now.In(l.loc()).Minute() == 0 {
 		l.runActivity(ctx, "sweep", l.sweep)
 	}
 	l.runActivity(ctx, "purge", l.purgeTelemetry)
+}
+
+func (l *Loop) listHouseholds(ctx context.Context) ([]domain.Household, error) {
+	if l.Households == nil {
+		return nil, errors.New("no household source configured")
+	}
+	lctx, cancel := context.WithTimeout(ctx, activityTimeout)
+	defer cancel()
+	out, err := l.Households.List(lctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing households: %w", err)
+	}
+	return out, nil
 }
 
 func (l *Loop) runActivity(ctx context.Context, name string, fn func(context.Context) error) {
@@ -240,6 +274,14 @@ func (l *Loop) runActivity(ctx context.Context, name string, fn func(context.Con
 	defer cancel()
 	if err := fn(actx); err != nil {
 		l.Log.Error("scheduler activity failed", "activity", name, "err", err)
+	}
+}
+
+func (l *Loop) runScoped(ctx context.Context, hh domain.HouseholdID, name string, fn func(context.Context, domain.HouseholdID) error) {
+	actx, cancel := context.WithTimeout(ctx, activityTimeout)
+	defer cancel()
+	if err := fn(actx, hh); err != nil {
+		l.Log.Error("scheduler activity failed", "activity", name, "household_id", hh.String(), "err", err)
 	}
 }
 

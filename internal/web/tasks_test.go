@@ -15,20 +15,25 @@ import (
 	"github.com/google/uuid"
 )
 
-// memTasks is an in-memory CareTaskRepo keyed the way the real unique index is.
+// memTasks is an in-memory CareTaskRepo keyed the way the real unique index is,
+// scoped through db's plant ownership as the store scopes through plants.
 type memTasks struct {
 	mu   sync.Mutex
+	db   *memDB
 	rows map[string]store.CareTask
 }
 
-func newMemTasks() *memTasks { return &memTasks{rows: map[string]store.CareTask{}} }
+func newMemTasks(db *memDB) *memTasks { return &memTasks{db: db, rows: map[string]store.CareTask{}} }
 
 func (m *memTasks) key(id uuid.UUID, slug string) string { return id.String() + "/" + slug }
 
-func (m *memTasks) List(_ context.Context, plantID uuid.UUID) ([]store.CareTask, error) {
+func (m *memTasks) List(_ context.Context, hh domain.HouseholdID, plantID uuid.UUID) ([]store.CareTask, error) {
+	out := []store.CareTask{}
+	if !m.db.owns(hh, plantID) {
+		return out, nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := []store.CareTask{}
 	for _, t := range m.rows {
 		if t.PlantID == plantID {
 			out = append(out, t)
@@ -37,10 +42,10 @@ func (m *memTasks) List(_ context.Context, plantID uuid.UUID) ([]store.CareTask,
 	return out, nil
 }
 
-func (m *memTasks) ListForPlants(ctx context.Context, plantIDs []uuid.UUID) (map[uuid.UUID][]store.CareTask, error) {
+func (m *memTasks) ListForPlants(ctx context.Context, hh domain.HouseholdID, plantIDs []uuid.UUID) (map[uuid.UUID][]store.CareTask, error) {
 	out := map[uuid.UUID][]store.CareTask{}
 	for _, id := range plantIDs {
-		rows, err := m.List(ctx, id)
+		rows, err := m.List(ctx, hh, id)
 		if err != nil {
 			return nil, err
 		}
@@ -51,7 +56,10 @@ func (m *memTasks) ListForPlants(ctx context.Context, plantIDs []uuid.UUID) (map
 	return out, nil
 }
 
-func (m *memTasks) Upsert(_ context.Context, t store.CareTask) (store.CareTask, error) {
+func (m *memTasks) Upsert(_ context.Context, hh domain.HouseholdID, t store.CareTask) (store.CareTask, error) {
+	if !m.db.owns(hh, t.PlantID) {
+		return store.CareTask{}, store.ErrNotFound
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.rows[m.key(t.PlantID, t.TaskSlug)] = t
@@ -71,8 +79,8 @@ func thirstyPlant(t *testing.T, db *memDB) domain.Plant {
 // read care_tasks through care.ScheduleAll, so a snooze must hide the task
 // from the dashboard exactly as it does from the digest.
 func TestDashboardHonoursSnooze(t *testing.T) {
-	tasks := newMemTasks()
-	_, db, mux := testUI(t, func(_ *memDB, s *Server) { s.Tasks = tasks })
+	var tasks *memTasks
+	_, db, mux := testUI(t, func(db *memDB, s *Server) { tasks = newMemTasks(db); s.Tasks = tasks })
 	p := thirstyPlant(t, db)
 
 	rec := doGET(t, mux, "/")
@@ -81,7 +89,7 @@ func TestDashboardHonoursSnooze(t *testing.T) {
 
 	// testNow is 2026-09-16; snooze past it.
 	until := domain.Date{Year: 2026, Month: time.October, Day: 1}
-	if _, err := tasks.Upsert(context.Background(), store.CareTask{
+	if _, err := tasks.Upsert(context.Background(), hhA, store.CareTask{
 		PlantID: p.ID, TaskSlug: domain.WaterSlug, Enabled: true, SnoozedUntil: &until,
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
@@ -95,10 +103,10 @@ func TestDashboardHonoursSnooze(t *testing.T) {
 }
 
 func TestDashboardHonoursDisabledTask(t *testing.T) {
-	tasks := newMemTasks()
-	_, db, mux := testUI(t, func(_ *memDB, s *Server) { s.Tasks = tasks })
+	var tasks *memTasks
+	_, db, mux := testUI(t, func(db *memDB, s *Server) { tasks = newMemTasks(db); s.Tasks = tasks })
 	p := thirstyPlant(t, db)
-	if _, err := tasks.Upsert(context.Background(), store.CareTask{
+	if _, err := tasks.Upsert(context.Background(), hhA, store.CareTask{
 		PlantID: p.ID, TaskSlug: domain.WaterSlug, Enabled: false,
 	}); err != nil {
 		t.Fatalf("Upsert: %v", err)
@@ -110,8 +118,8 @@ func TestDashboardHonoursDisabledTask(t *testing.T) {
 }
 
 func TestUpdateTaskRoundTrips(t *testing.T) {
-	tasks := newMemTasks()
-	_, db, mux := testUI(t, func(_ *memDB, s *Server) { s.Tasks = tasks })
+	var tasks *memTasks
+	_, db, mux := testUI(t, func(db *memDB, s *Server) { tasks = newMemTasks(db); s.Tasks = tasks })
 	p := thirstyPlant(t, db)
 
 	rec := doPOST(t, mux, "/plants/"+p.ID.String()+"/tasks/fertilize", url.Values{
@@ -122,7 +130,7 @@ func TestUpdateTaskRoundTrips(t *testing.T) {
 	if rec.Code != http.StatusSeeOther && rec.Code != http.StatusOK {
 		t.Fatalf("status %d, want a redirect", rec.Code)
 	}
-	rows, err := tasks.List(context.Background(), p.ID)
+	rows, err := tasks.List(context.Background(), hhA, p.ID)
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("rows = %v, err = %v", rows, err)
 	}
@@ -139,8 +147,7 @@ func TestUpdateTaskRoundTrips(t *testing.T) {
 }
 
 func TestUpdateTaskRejectsBadInput(t *testing.T) {
-	tasks := newMemTasks()
-	_, db, mux := testUI(t, func(_ *memDB, s *Server) { s.Tasks = tasks })
+	_, db, mux := testUI(t, func(db *memDB, s *Server) { s.Tasks = newMemTasks(db) })
 	p := thirstyPlant(t, db)
 	base := "/plants/" + p.ID.String() + "/tasks/"
 	for _, tc := range []struct {
@@ -163,8 +170,7 @@ func TestUpdateTaskRejectsBadInput(t *testing.T) {
 }
 
 func TestPlantDetailRendersTaskSettings(t *testing.T) {
-	tasks := newMemTasks()
-	_, db, mux := testUI(t, func(_ *memDB, s *Server) { s.Tasks = tasks })
+	_, db, mux := testUI(t, func(db *memDB, s *Server) { s.Tasks = newMemTasks(db) })
 	p := thirstyPlant(t, db)
 	rec := doGET(t, mux, "/plants/"+p.ID.String())
 	assertStatus(t, rec, http.StatusOK)
@@ -193,14 +199,14 @@ type countingEvents struct {
 	batch    int
 }
 
-func (c *countingEvents) LatestByKind(ctx context.Context, id uuid.UUID) ([]domain.CareEvent, error) {
+func (c *countingEvents) LatestByKind(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) ([]domain.CareEvent, error) {
 	c.perPlant++
-	return c.CareEventRepo.LatestByKind(ctx, id)
+	return c.CareEventRepo.LatestByKind(ctx, hh, id)
 }
 
-func (c *countingEvents) LatestByKindForPlants(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID][]domain.CareEvent, error) {
+func (c *countingEvents) LatestByKindForPlants(ctx context.Context, hh domain.HouseholdID, ids []uuid.UUID) (map[uuid.UUID][]domain.CareEvent, error) {
 	c.batch++
-	return c.CareEventRepo.LatestByKindForPlants(ctx, ids)
+	return c.CareEventRepo.LatestByKindForPlants(ctx, hh, ids)
 }
 
 type countingTasks struct {
@@ -209,14 +215,14 @@ type countingTasks struct {
 	batch    int
 }
 
-func (c *countingTasks) List(ctx context.Context, id uuid.UUID) ([]store.CareTask, error) {
+func (c *countingTasks) List(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) ([]store.CareTask, error) {
 	c.perPlant++
-	return c.CareTaskRepo.List(ctx, id)
+	return c.CareTaskRepo.List(ctx, hh, id)
 }
 
-func (c *countingTasks) ListForPlants(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID][]store.CareTask, error) {
+func (c *countingTasks) ListForPlants(ctx context.Context, hh domain.HouseholdID, ids []uuid.UUID) (map[uuid.UUID][]store.CareTask, error) {
 	c.batch++
-	return c.CareTaskRepo.ListForPlants(ctx, ids)
+	return c.CareTaskRepo.ListForPlants(ctx, hh, ids)
 }
 
 func TestDashboardQueryCountIsFlatInPlantCount(t *testing.T) {
@@ -224,7 +230,7 @@ func TestDashboardQueryCountIsFlatInPlantCount(t *testing.T) {
 	var tasks *countingTasks
 	_, db, mux := testUI(t, func(db *memDB, s *Server) {
 		events = &countingEvents{CareEventRepo: db}
-		tasks = &countingTasks{CareTaskRepo: newMemTasks()}
+		tasks = &countingTasks{CareTaskRepo: newMemTasks(db)}
 		s.Events = events
 		s.Tasks = tasks
 	})

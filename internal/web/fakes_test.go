@@ -2,6 +2,8 @@ package web
 
 import (
 	"context"
+	"fmt"
+	"net/http"
 	"sort"
 	"sync"
 	"time"
@@ -13,9 +15,35 @@ import (
 	"github.com/google/uuid"
 )
 
+var (
+	hhA = domain.HouseholdID(uuid.MustParse("aaaaaaaa-0000-4000-8000-00000000000a"))
+	hhB = domain.HouseholdID(uuid.MustParse("bbbbbbbb-0000-4000-8000-00000000000b"))
+)
+
+const householdHeader = "X-Test-Household"
+
+func headerHousehold(r *http.Request) (domain.HouseholdID, error) {
+	v := r.Header.Get(householdHeader)
+	if v == "" {
+		return hhA, nil
+	}
+	id, err := uuid.Parse(v)
+	if err != nil {
+		return domain.HouseholdID{}, fmt.Errorf("parsing test household: %w", err)
+	}
+	return domain.HouseholdID(id), nil
+}
+
+func as(hh domain.HouseholdID) http.Header {
+	return http.Header{householdHeader: {hh.String()}}
+}
+
+// memDB scopes like internal/store: another household's rows are ErrNotFound
+// to single reads and writes, and dropped from lists.
 type memDB struct {
 	mu      sync.Mutex
 	plants  map[uuid.UUID]domain.Plant
+	owner   map[uuid.UUID]domain.HouseholdID
 	species map[string]domain.Species
 	events  []domain.CareEvent
 	nextEv  int64
@@ -25,6 +53,7 @@ type memDB struct {
 func newMem(clock care.Clock) *memDB {
 	return &memDB{
 		plants:  map[uuid.UUID]domain.Plant{},
+		owner:   map[uuid.UUID]domain.HouseholdID{},
 		species: map[string]domain.Species{},
 		clock:   clock,
 	}
@@ -36,53 +65,67 @@ func (m *memDB) addSpecies(s domain.Species) {
 	m.species[s.Slug] = s
 }
 
-func (m *memDB) Create(_ context.Context, p domain.Plant) (domain.Plant, error) {
+func (m *memDB) ownsLocked(hh domain.HouseholdID, plantID uuid.UUID) bool {
+	o, ok := m.owner[plantID]
+	return ok && o == hh
+}
+
+func (m *memDB) owns(hh domain.HouseholdID, plantID uuid.UUID) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.ownsLocked(hh, plantID)
+}
+
+func (m *memDB) Create(_ context.Context, hh domain.HouseholdID, p domain.Plant) (domain.Plant, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if p.ID == uuid.Nil {
 		p.ID = uuid.New()
 	}
 	m.plants[p.ID] = p
+	m.owner[p.ID] = hh
 	return p, nil
 }
 
-func (m *memDB) Get(_ context.Context, id uuid.UUID) (domain.Plant, error) {
+func (m *memDB) Get(_ context.Context, hh domain.HouseholdID, id uuid.UUID) (domain.Plant, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p, ok := m.plants[id]
-	if !ok {
+	if !m.ownsLocked(hh, id) {
 		return domain.Plant{}, store.ErrNotFound
 	}
-	return p, nil
+	return m.plants[id], nil
 }
 
-func (m *memDB) Update(_ context.Context, p domain.Plant) error {
+func (m *memDB) Update(_ context.Context, hh domain.HouseholdID, p domain.Plant) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.plants[p.ID]; !ok {
+	if !m.ownsLocked(hh, p.ID) {
 		return store.ErrNotFound
 	}
 	m.plants[p.ID] = p
 	return nil
 }
 
-func (m *memDB) Delete(_ context.Context, id uuid.UUID) error {
+func (m *memDB) Delete(_ context.Context, hh domain.HouseholdID, id uuid.UUID) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p, ok := m.plants[id]
-	if !ok {
+	if !m.ownsLocked(hh, id) {
 		return store.ErrNotFound
 	}
+	p := m.plants[id]
 	p.Active = false
 	m.plants[id] = p
 	return nil
 }
 
-func (m *memDB) List(context.Context) ([]store.PlantWithSpecies, error) {
+func (m *memDB) List(_ context.Context, hh domain.HouseholdID) ([]store.PlantWithSpecies, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]store.PlantWithSpecies, 0, len(m.plants))
-	for _, p := range m.plants {
+	for id, p := range m.plants {
+		if !m.ownsLocked(hh, id) {
+			continue
+		}
 		sp, ok := m.species[p.SpeciesSlug]
 		if !ok {
 			continue
@@ -147,23 +190,26 @@ func (m memSpecies) Get(_ context.Context, slug string) (domain.Species, error) 
 	return s, nil
 }
 
-func (m *memDB) Add(_ context.Context, e domain.CareEvent) (domain.CareEvent, error) {
+func (m *memDB) Add(_ context.Context, hh domain.HouseholdID, e domain.CareEvent) (domain.CareEvent, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.ownsLocked(hh, e.PlantID) {
+		return domain.CareEvent{}, store.ErrNotFound
+	}
 	m.nextEv++
 	e.ID = m.nextEv
 	m.events = append(m.events, e)
 	return e, nil
 }
 
-func (m *memDB) Void(_ context.Context, id int64) error {
+func (m *memDB) Void(_ context.Context, hh domain.HouseholdID, id int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i := range m.events {
 		if m.events[i].ID != id {
 			continue
 		}
-		if m.events[i].VoidedAt != nil {
+		if m.events[i].VoidedAt != nil || !m.ownsLocked(hh, m.events[i].PlantID) {
 			return store.ErrNotFound
 		}
 		now := m.clock.Now()
@@ -177,9 +223,12 @@ func (m *memDB) Void(_ context.Context, id int64) error {
 // (internal/store/care_event.go): a nil slug is its own bucket per kind (the
 // legacy fallback), and a real slug is its own bucket regardless of kind, so
 // two tasks sharing a kind track independent last-done dates here too.
-func (m *memDB) LatestByKind(_ context.Context, plantID uuid.UUID) ([]domain.CareEvent, error) {
+func (m *memDB) LatestByKind(_ context.Context, hh domain.HouseholdID, plantID uuid.UUID) ([]domain.CareEvent, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.ownsLocked(hh, plantID) {
+		return nil, nil
+	}
 	type key struct {
 		kind domain.TaskKind
 		slug string
@@ -205,9 +254,12 @@ func (m *memDB) LatestByKind(_ context.Context, plantID uuid.UUID) ([]domain.Car
 	return out, nil
 }
 
-func (m *memDB) SinceDate(_ context.Context, plantID uuid.UUID, kind domain.TaskKind, from domain.Date) ([]domain.CareEvent, error) {
+func (m *memDB) SinceDate(_ context.Context, hh domain.HouseholdID, plantID uuid.UUID, kind domain.TaskKind, from domain.Date) ([]domain.CareEvent, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.ownsLocked(hh, plantID) {
+		return nil, nil
+	}
 	start := time.Date(from.Year, from.Month, from.Day, 0, 0, 0, 0, time.UTC)
 	var out []domain.CareEvent
 	for _, e := range m.events {
@@ -224,16 +276,10 @@ func (m *memDB) SinceDate(_ context.Context, plantID uuid.UUID, kind domain.Task
 	return out, nil
 }
 
-type roomList []climate.RoomClimate
-
-func (r roomList) Rooms(context.Context) ([]climate.RoomClimate, error) {
-	return r, nil
-}
-
-func (m *memDB) LatestByKindForPlants(ctx context.Context, plantIDs []uuid.UUID) (map[uuid.UUID][]domain.CareEvent, error) {
+func (m *memDB) LatestByKindForPlants(ctx context.Context, hh domain.HouseholdID, plantIDs []uuid.UUID) (map[uuid.UUID][]domain.CareEvent, error) {
 	out := map[uuid.UUID][]domain.CareEvent{}
 	for _, id := range plantIDs {
-		ev, err := m.LatestByKind(ctx, id)
+		ev, err := m.LatestByKind(ctx, hh, id)
 		if err != nil {
 			return nil, err
 		}
@@ -242,4 +288,22 @@ func (m *memDB) LatestByKindForPlants(ctx context.Context, plantIDs []uuid.UUID)
 		}
 	}
 	return out, nil
+}
+
+func (m *memDB) eventsOf(plantID uuid.UUID) []domain.CareEvent {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []domain.CareEvent
+	for _, e := range m.events {
+		if e.PlantID == plantID {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+type roomsByHousehold map[domain.HouseholdID][]climate.RoomClimate
+
+func (r roomsByHousehold) Rooms(_ context.Context, hh domain.HouseholdID) ([]climate.RoomClimate, error) {
+	return r[hh], nil
 }

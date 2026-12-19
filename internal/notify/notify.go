@@ -1,7 +1,11 @@
 // Package notify delivers Discord messages through an idempotent outbox.
 package notify
 
-import "context"
+import (
+	"context"
+
+	"github.com/BartolottiLuca/plantation/internal/domain"
+)
 
 type Message struct {
 	Title       string
@@ -10,13 +14,14 @@ type Message struct {
 }
 
 type Notifier interface {
-	// SendOnce is idempotent on dedupeKey: a key already claimed is a no-op.
-	SendOnce(ctx context.Context, dedupeKey, kind string, msg Message) error
+	// SendOnce is idempotent on (hh, dedupeKey): a key that household already
+	// claimed is a no-op.
+	SendOnce(ctx context.Context, hh domain.HouseholdID, dedupeKey, kind string, msg Message) error
 }
 
 type NoopNotifier struct{}
 
-func (*NoopNotifier) SendOnce(context.Context, string, string, Message) error {
+func (*NoopNotifier) SendOnce(context.Context, domain.HouseholdID, string, string, Message) error {
 	return nil
 }
 

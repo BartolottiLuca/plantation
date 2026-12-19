@@ -791,14 +791,14 @@ func TestRateLimiterRefills(t *testing.T) {
 func TestDraftJobsExpire(t *testing.T) {
 	store := newDraftStore()
 	run := func(context.Context) draftOutcome { return draftOutcome{State: draftFailed, Err: errors.New("x")} }
-	old, _ := store.start(testNow, species.Request{Name: "a"}, run)
-	if _, ok := store.get(old); !ok {
+	old, _ := store.start(testNow, hhA, species.Request{Name: "a"}, run)
+	if _, ok := store.get(hhA, old); !ok {
 		t.Fatal("a fresh job should be findable")
 	}
-	if _, err := store.start(testNow.Add(draftTTL+time.Minute), species.Request{Name: "b"}, run); err != nil {
+	if _, err := store.start(testNow.Add(draftTTL+time.Minute), hhB, species.Request{Name: "b"}, run); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := store.get(old); ok {
+	if _, ok := store.get(hhA, old); ok {
 		t.Error("a job older than the TTL should have been dropped")
 	}
 }

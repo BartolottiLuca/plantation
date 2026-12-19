@@ -5,6 +5,8 @@ import (
 	"html/template"
 	"log/slog"
 	"net/http"
+
+	"github.com/BartolottiLuca/plantation/internal/domain"
 )
 
 //go:embed templates/*.html
@@ -62,8 +64,8 @@ type page struct {
 	StaticQuery string
 }
 
-func (s *Server) page(r *http.Request, nav string) page {
-	return page{Nav: nav, DigestFailed: s.digestFailed(r.Context()), StaticQuery: Version}
+func (s *Server) page(r *http.Request, hh domain.HouseholdID, nav string) page {
+	return page{Nav: nav, DigestFailed: s.digestFailed(r.Context(), hh), StaticQuery: Version}
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, data any) {
@@ -85,7 +87,7 @@ func (s *Server) notFound(w http.ResponseWriter) {
 	http.Error(w, "not found", http.StatusNotFound)
 }
 
-func (s *Server) internal(w http.ResponseWriter, msg string, err error) {
-	slog.Error(msg, "err", err)
+func (s *Server) internal(w http.ResponseWriter, hh domain.HouseholdID, msg string, err error) {
+	slog.Error(msg, "household_id", hh.String(), "err", err)
 	http.Error(w, "internal error", http.StatusInternalServerError)
 }

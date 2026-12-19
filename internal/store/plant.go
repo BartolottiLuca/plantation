@@ -18,26 +18,29 @@ func NewPlantRepo(pool *pgxpool.Pool) *PlantRepo {
 	return &PlantRepo{pool: pool}
 }
 
-func (r *PlantRepo) Create(ctx context.Context, p domain.Plant) (domain.Plant, error) {
+func (r *PlantRepo) Create(ctx context.Context, hh domain.HouseholdID, p domain.Plant) (domain.Plant, error) {
 	var out domain.Plant
 	err := Retry(ctx, func(ctx context.Context) error {
 		var id any
 		if p.ID != uuid.Nil {
 			id = p.ID
 		}
+		args := append(append([]any{id}, plantArgs(p)...), uuid.UUID(hh))
 		row := r.pool.QueryRow(ctx, `
 			INSERT INTO plants (
 				id, name, species_slug, location, place, tado_room_id, pot_diameter_cm,
 				f_exposure, f_rain, acquired_at, active, notes,
 				kc_override, mad_override, substrate_override,
-				base_interval_days_override, min_interval_days_override, max_interval_days_override
+				base_interval_days_override, min_interval_days_override, max_interval_days_override,
+				household_id
 			) VALUES (
 				COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6, $7,
 				$8, $9, $10, $11, $12,
 				$13, $14, $15,
-				$16, $17, $18
+				$16, $17, $18,
+				$19
 			)
-			RETURNING `+plantColumns, append([]any{id}, plantArgs(p)...)...)
+			RETURNING `+plantColumns, args...)
 		got, err := scanPlant(row)
 		if err != nil {
 			return fmt.Errorf("creating plant: %w", err)
@@ -48,10 +51,11 @@ func (r *PlantRepo) Create(ctx context.Context, p domain.Plant) (domain.Plant, e
 	return out, err
 }
 
-func (r *PlantRepo) Get(ctx context.Context, id uuid.UUID) (domain.Plant, error) {
+func (r *PlantRepo) Get(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) (domain.Plant, error) {
 	var p domain.Plant
 	err := Retry(ctx, func(ctx context.Context) error {
-		row := r.pool.QueryRow(ctx, `SELECT `+plantColumns+` FROM plants WHERE id = $1`, id)
+		row := r.pool.QueryRow(ctx, `
+			SELECT `+plantColumns+` FROM plants WHERE id = $1 AND household_id = $2`, id, uuid.UUID(hh))
 		got, err := scanPlant(row)
 		if err != nil {
 			return fmt.Errorf("getting plant: %w", mapNoRows(err))
@@ -62,7 +66,8 @@ func (r *PlantRepo) Get(ctx context.Context, id uuid.UUID) (domain.Plant, error)
 	return p, err
 }
 
-func (r *PlantRepo) Update(ctx context.Context, p domain.Plant) error {
+func (r *PlantRepo) Update(ctx context.Context, hh domain.HouseholdID, p domain.Plant) error {
+	args := append(append([]any{p.ID}, plantArgs(p)...), uuid.UUID(hh))
 	return Retry(ctx, func(ctx context.Context) error {
 		tag, err := r.pool.Exec(ctx, `
 			UPDATE plants SET
@@ -72,8 +77,7 @@ func (r *PlantRepo) Update(ctx context.Context, p domain.Plant) error {
 				substrate_override = $15, base_interval_days_override = $16,
 				min_interval_days_override = $17, max_interval_days_override = $18,
 				updated_at = now()
-			WHERE id = $1`,
-			append([]any{p.ID}, plantArgs(p)...)...)
+			WHERE id = $1 AND household_id = $19`, args...)
 		if err != nil {
 			return fmt.Errorf("updating plant: %w", err)
 		}
@@ -84,10 +88,11 @@ func (r *PlantRepo) Update(ctx context.Context, p domain.Plant) error {
 	})
 }
 
-func (r *PlantRepo) Delete(ctx context.Context, id uuid.UUID) error {
+func (r *PlantRepo) Delete(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) error {
 	return Retry(ctx, func(ctx context.Context) error {
 		tag, err := r.pool.Exec(ctx, `
-			UPDATE plants SET active = false, updated_at = now() WHERE id = $1`, id)
+			UPDATE plants SET active = false, updated_at = now()
+			WHERE id = $1 AND household_id = $2`, id, uuid.UUID(hh))
 		if err != nil {
 			return fmt.Errorf("deleting plant: %w", err)
 		}
@@ -98,7 +103,7 @@ func (r *PlantRepo) Delete(ctx context.Context, id uuid.UUID) error {
 	})
 }
 
-func (r *PlantRepo) List(ctx context.Context) ([]PlantWithSpecies, error) {
+func (r *PlantRepo) List(ctx context.Context, hh domain.HouseholdID) ([]PlantWithSpecies, error) {
 	var out []PlantWithSpecies
 	err := Retry(ctx, func(ctx context.Context) error {
 		rows, err := r.pool.Query(ctx, `
@@ -109,7 +114,8 @@ func (r *PlantRepo) List(ctx context.Context) ([]PlantWithSpecies, error) {
 				s.care_advice, s.retired
 			FROM plants p
 			JOIN species s ON s.slug = p.species_slug
-			ORDER BY p.name, p.id`)
+			WHERE p.household_id = $1
+			ORDER BY p.name, p.id`, uuid.UUID(hh))
 		if err != nil {
 			return fmt.Errorf("listing plants: %w", err)
 		}

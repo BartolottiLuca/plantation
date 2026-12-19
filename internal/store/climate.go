@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/BartolottiLuca/plantation/internal/domain"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -17,7 +18,7 @@ func NewClimateRepo(pool *pgxpool.Pool) *ClimateRepo {
 	return &ClimateRepo{pool: pool}
 }
 
-func (r *ClimateRepo) AddSamples(ctx context.Context, samples []ClimateSample) error {
+func (r *ClimateRepo) AddSamples(ctx context.Context, hh domain.HouseholdID, samples []ClimateSample) error {
 	return Retry(ctx, func(ctx context.Context) error {
 		tx, err := r.pool.Begin(ctx)
 		if err != nil {
@@ -26,12 +27,12 @@ func (r *ClimateRepo) AddSamples(ctx context.Context, samples []ClimateSample) e
 		defer func() { _ = tx.Rollback(ctx) }()
 
 		const q = `
-			INSERT INTO room_climate_samples (tado_room_id, observed_at, temp_c, humidity_pct)
-			VALUES ($1, $2, $3, $4)
-			ON CONFLICT (tado_room_id, observed_at) DO NOTHING`
+			INSERT INTO room_climate_samples (household_id, tado_room_id, observed_at, temp_c, humidity_pct)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (household_id, tado_room_id, observed_at) DO NOTHING`
 
 		for _, s := range samples {
-			if _, err := tx.Exec(ctx, q, s.RoomID, s.ObservedAt, s.TempC, s.HumidityPct); err != nil {
+			if _, err := tx.Exec(ctx, q, uuid.UUID(hh), s.RoomID, s.ObservedAt, s.TempC, s.HumidityPct); err != nil {
 				return fmt.Errorf("adding climate samples: %w", err)
 			}
 		}
@@ -44,19 +45,20 @@ func (r *ClimateRepo) AddSamples(ctx context.Context, samples []ClimateSample) e
 
 // DailyMeans groups samples by UTC civil date. The household timezone is
 // applied by the caller when converting domain.Date bounds.
-func (r *ClimateRepo) DailyMeans(ctx context.Context, roomID string, from, to domain.Date) ([]ClimateDailyMean, error) {
+func (r *ClimateRepo) DailyMeans(ctx context.Context, hh domain.HouseholdID, roomID string, from, to domain.Date) ([]ClimateDailyMean, error) {
 	var out []ClimateDailyMean
 	err := Retry(ctx, func(ctx context.Context) error {
 		rows, err := r.pool.Query(ctx, `
 			SELECT (observed_at AT TIME ZONE 'UTC')::date AS day,
 				avg(temp_c), avg(humidity_pct)
 			FROM room_climate_samples
-			WHERE tado_room_id = $1
-				AND observed_at >= $2
-				AND observed_at < $3
+			WHERE household_id = $1
+				AND tado_room_id = $2
+				AND observed_at >= $3
+				AND observed_at < $4
 			GROUP BY day
 			ORDER BY day`,
-			roomID, civilDate(from), civilDate(to).AddDate(0, 0, 1))
+			uuid.UUID(hh), roomID, civilDate(from), civilDate(to).AddDate(0, 0, 1))
 		if err != nil {
 			return fmt.Errorf("climate daily means: %w", err)
 		}
@@ -87,15 +89,15 @@ func (r *ClimateRepo) DailyMeans(ctx context.Context, roomID string, from, to do
 	return out, nil
 }
 
-func (r *ClimateRepo) LatestSample(ctx context.Context, roomID string) (ClimateSample, error) {
+func (r *ClimateRepo) LatestSample(ctx context.Context, hh domain.HouseholdID, roomID string) (ClimateSample, error) {
 	var s ClimateSample
 	err := Retry(ctx, func(ctx context.Context) error {
 		err := r.pool.QueryRow(ctx, `
 			SELECT tado_room_id, observed_at, temp_c, humidity_pct
 			FROM room_climate_samples
-			WHERE tado_room_id = $1
+			WHERE household_id = $1 AND tado_room_id = $2
 			ORDER BY observed_at DESC
-			LIMIT 1`, roomID).Scan(&s.RoomID, &s.ObservedAt, &s.TempC, &s.HumidityPct)
+			LIMIT 1`, uuid.UUID(hh), roomID).Scan(&s.RoomID, &s.ObservedAt, &s.TempC, &s.HumidityPct)
 		if err != nil {
 			return fmt.Errorf("latest climate sample: %w", mapNoRows(err))
 		}

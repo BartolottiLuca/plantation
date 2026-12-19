@@ -88,7 +88,7 @@ type ClimateDailyMean struct {
 	HumidityPct float64
 }
 
-// TadoToken is the single-row token record. Callers must never log token fields.
+// TadoToken is one household's token record. Callers must never log token fields.
 type TadoToken struct {
 	AccessToken          *string
 	AccessExpiresAt      *time.Time
@@ -107,13 +107,14 @@ type TadoTokenWriter interface {
 
 // Notification is one outbox row.
 type Notification struct {
-	ID        int64
-	DedupeKey string
-	Kind      string
-	Status    string
-	ClaimedAt time.Time
-	SentAt    *time.Time
-	Attempts  int
-	Body      string
-	LastError string
+	ID          int64
+	HouseholdID domain.HouseholdID
+	DedupeKey   string
+	Kind        string
+	Status      string
+	ClaimedAt   time.Time
+	SentAt      *time.Time
+	Attempts    int
+	Body        string
+	LastError   string
 }

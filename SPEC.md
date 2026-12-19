@@ -839,7 +839,7 @@ of them re-derivable from the database, so a pod restart loses nothing:
 |---|---|
 | refresh weather | last successful fetch older than 1 h |
 | sample Tado rooms | last sample older than 30 min |
-| refresh Tado token | access token within 5 min of expiry, **or** `refresh_obtained_at` older than 7 days |
+| refresh Tado token | the household's link is `linked`, **and** its access token is within 5 min of expiry **or** `refresh_obtained_at` is older than 7 days |
 | digest + alerts | local wall clock at or past `DIGEST_HOUR` today **and** no `digest:<today>` row |
 | outbox sweep | hourly |
 | purge telemetry | `weather_daily` / `room_climate_samples` / `notifications` older than 6 months |
@@ -958,6 +958,7 @@ be usable at phone width.
 | `/drafts/{id}` | GET | the draft while it runs (polled by htmx); then a redirect to `/plants/new?species={slug}&drafted=1` once saved, the form when problems survived, a note when the species already exists, or the reason it failed |
 | `/species/{slug}/edit` | GET, POST | edit a species; the slug is identity and comes from the path |
 | `/settings/tado` | GET, POST | start and complete the device flow |
+| `/settings/tado/status` | GET | the link status fragment of that page, polled by htmx while a flow is pending |
 | `/settings/diagnostics` | GET | weather staleness, last digest, token countdown, catalog version |
 | `/settings/test-notification` | POST | send a test Discord message |
 | `/healthz` | GET | liveness — process only, **must not touch the database** |
@@ -1073,7 +1074,8 @@ unsealed from a SealedSecret in the cluster overlay). Coordinates may live in th
 | CI | a push to `main` publishes the next `X.Y.Z` (from the tagging strategy) and `sha-<short>`, writes `image.tag` once, pushes git tag `vX.Y.Z`, and that write-back does not retrigger the workflow |
 
 `go test ./... -race` is the gate. Integration tests that need Postgres read
-`PLANTATION_TEST_DSN` and skip when it is unset.
+`PLANTATION_TEST_DSN` and skip when it is unset. They truncate every table, so the
+database it names must end in `_test`; given any other name they fail before connecting.
 
 ## 16. Species drafting
 

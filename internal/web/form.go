@@ -272,15 +272,15 @@ func (s *Server) pickerSpecies(ctx context.Context, keepSlug string) ([]domain.S
 	return out, nil
 }
 
-func (s *Server) listRooms(ctx context.Context) []climate.RoomClimate {
+func (s *Server) listRooms(ctx context.Context, hh domain.HouseholdID) []climate.RoomClimate {
 	if s.Rooms == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, roomListTimeout)
 	defer cancel()
-	rooms, err := s.Rooms.Rooms(ctx)
+	rooms, err := s.Rooms.Rooms(ctx, hh)
 	if err != nil {
-		slog.Error("listing rooms", "err", err)
+		slog.Error("listing rooms", "household_id", hh.String(), "err", err)
 		return nil
 	}
 	return rooms
@@ -293,8 +293,8 @@ func soleTadoRoom(rooms []climate.RoomClimate) (string, bool) {
 	return rooms[0].RoomID, true
 }
 
-func (s *Server) bindSoleTadoRoom(ctx context.Context, p *domain.Plant) {
-	id, ok := soleTadoRoom(s.listRooms(ctx))
+func (s *Server) bindSoleTadoRoom(ctx context.Context, hh domain.HouseholdID, p *domain.Plant) {
+	id, ok := soleTadoRoom(s.listRooms(ctx, hh))
 	if !ok {
 		return
 	}

@@ -35,14 +35,17 @@ func testSettings(t *testing.T, extra func(*Server)) (*Server, *http.ServeMux) {
 }
 
 func cancelTadoFlow(s *Server) {
-	if s == nil || s.tadoFlow == nil {
+	if s == nil || s.tadoFlows == nil {
 		return
 	}
-	s.tadoFlow.mu.Lock()
-	cancel := s.tadoFlow.cancel
-	s.tadoFlow.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	s.tadoFlows.mu.Lock()
+	defer s.tadoFlows.mu.Unlock()
+	for _, flow := range s.tadoFlows.flows {
+		flow.mu.Lock()
+		if flow.cancel != nil {
+			flow.cancel()
+		}
+		flow.mu.Unlock()
 	}
 }
 
@@ -54,20 +57,33 @@ func assertNoSecrets(t *testing.T, rec *httptest.ResponseRecorder) {
 	)
 }
 
+// fakeTado links per household, as the real client does: WaitForLink links
+// whichever household it is handed, with whatever code it is handed.
 type fakeTado struct {
-	mu       sync.Mutex
-	status   climate.LinkStatus
+	mu sync.Mutex
+	// status is every household's link until WaitForLink links it.
+	status climate.LinkStatus
+	linked map[domain.HouseholdID]climate.LinkStatus
+	// waited is the user code each household's WaitForLink was handed.
+	waited map[domain.HouseholdID]string
+	// codes are handed out by StartDeviceFlow in order; start once they run out.
+	codes    []tado.DeviceCode
 	start    tado.DeviceCode
 	startErr error
 	waitErr  error
-	waitFn   func(ctx context.Context, dc tado.DeviceCode) error
+	waitFn   func(ctx context.Context, hh domain.HouseholdID, dc tado.DeviceCode) error
 }
 
 func (f *fakeTado) StartDeviceFlow(context.Context) (tado.DeviceCode, error) {
 	if f.startErr != nil {
 		return tado.DeviceCode{}, f.startErr
 	}
+	f.mu.Lock()
 	dc := f.start
+	if len(f.codes) > 0 {
+		dc, f.codes = f.codes[0], f.codes[1:]
+	}
+	f.mu.Unlock()
 	if dc.UserCode == "" {
 		dc.UserCode = "WDJB-MJHT"
 	}
@@ -77,26 +93,47 @@ func (f *fakeTado) StartDeviceFlow(context.Context) (tado.DeviceCode, error) {
 	return dc, nil
 }
 
-func (f *fakeTado) WaitForLink(ctx context.Context, dc tado.DeviceCode) error {
-	if f.waitFn != nil {
-		return f.waitFn(ctx, dc)
+func (f *fakeTado) WaitForLink(ctx context.Context, hh domain.HouseholdID, dc tado.DeviceCode) error {
+	f.mu.Lock()
+	if f.waited == nil {
+		f.waited = map[domain.HouseholdID]string{}
 	}
-	if f.waitErr != nil {
+	f.waited[hh] = dc.UserCode
+	f.mu.Unlock()
+	if f.waitFn != nil {
+		if err := f.waitFn(ctx, hh, dc); err != nil {
+			return err
+		}
+	} else if f.waitErr != nil {
 		return f.waitErr
 	}
 	f.mu.Lock()
-	f.status.State = climate.StateLinked
-	if f.status.HomeID == "" {
-		f.status.HomeID = "home-1"
+	defer f.mu.Unlock()
+	st := f.status
+	st.State = climate.StateLinked
+	if st.HomeID == "" {
+		st.HomeID = "home-1"
 	}
-	f.mu.Unlock()
+	if f.linked == nil {
+		f.linked = map[domain.HouseholdID]climate.LinkStatus{}
+	}
+	f.linked[hh] = st
 	return nil
 }
 
-func (f *fakeTado) Status(context.Context) climate.LinkStatus {
+func (f *fakeTado) waitedWith(hh domain.HouseholdID) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	st := f.status
+	return f.waited[hh]
+}
+
+func (f *fakeTado) Status(_ context.Context, hh domain.HouseholdID) climate.LinkStatus {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st, ok := f.linked[hh]
+	if !ok {
+		st = f.status
+	}
 	if st.State == "" {
 		st.State = climate.StateUnlinked
 	}
@@ -104,10 +141,14 @@ func (f *fakeTado) Status(context.Context) climate.LinkStatus {
 }
 
 type fakeNotifier struct {
-	err error
+	err  error
+	sent *[]domain.HouseholdID
 }
 
-func (f fakeNotifier) SendOnce(context.Context, string, string, notify.Message) error {
+func (f fakeNotifier) SendOnce(_ context.Context, hh domain.HouseholdID, _, _ string, _ notify.Message) error {
+	if f.sent != nil {
+		*f.sent = append(*f.sent, hh)
+	}
 	return f.err
 }
 
@@ -137,11 +178,11 @@ type fakeSched struct {
 func (f fakeSched) HoldsLock() bool     { return f.hold }
 func (f fakeSched) LastTick() time.Time { return f.tick }
 
-func waitPhase(t *testing.T, s *Server, want string) {
+func waitPhase(t *testing.T, s *Server, hh domain.HouseholdID, want string) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		phase, _, _ := s.tadoFlow.snapshot(s.Clock.Now())
+		phase, _, _ := s.tadoFlows.snapshot(hh, s.Clock.Now())
 		if phase == want {
 			return
 		}
@@ -169,10 +210,10 @@ func TestSettingsTadoLinkedShowsHomeAndRooms(t *testing.T) {
 			AccessExpiresAt:   testNow.Add(8 * time.Minute),
 			RefreshObtainedAt: testNow.Add(-2 * time.Hour),
 		}}
-		s.Rooms = roomList{
+		s.Rooms = roomsByHousehold{hhA: {
 			{RoomID: "r1", Name: "Kitchen"},
 			{RoomID: "r2", Name: "Studio"},
-		}
+		}}
 	})
 	rec := doGET(t, mux, "/settings/tado")
 	assertStatus(t, rec, http.StatusOK)
@@ -189,7 +230,7 @@ func TestSettingsTadoNeedsReauthIsRecoveryPath(t *testing.T) {
 				VerificationURI: tadoDeviceLoginURL,
 				ExpiresAt:       testNow.Add(5 * time.Minute),
 			},
-			waitFn: func(ctx context.Context, _ tado.DeviceCode) error {
+			waitFn: func(ctx context.Context, _ domain.HouseholdID, _ tado.DeviceCode) error {
 				<-ctx.Done()
 				return ctx.Err()
 			},
@@ -205,7 +246,7 @@ func TestSettingsTadoNeedsReauthIsRecoveryPath(t *testing.T) {
 	assertNoIndex(t, post)
 	assertContains(t, post, "REAU-1234", tadoDeviceLoginURL, "Waiting for authorization")
 	assertNoSecrets(t, post)
-	if phase, _, _ := s.tadoFlow.snapshot(s.Clock.Now()); phase != flowWaiting {
+	if phase, _, _ := s.tadoFlows.snapshot(hhA, s.Clock.Now()); phase != flowWaiting {
 		t.Fatalf("phase = %q, want waiting", phase)
 	}
 }
@@ -227,7 +268,7 @@ func TestSettingsTadoExpiredDeviceCode(t *testing.T) {
 	assertContains(t, post, "expired")
 	assertNoSecrets(t, post)
 
-	waitPhase(t, s, flowExpired)
+	waitPhase(t, s, hhA, flowExpired)
 	st := doGET(t, mux, "/settings/tado/status")
 	assertStatus(t, st, http.StatusOK)
 	assertNoIndex(t, st)
@@ -257,12 +298,12 @@ func TestSettingsTadoPOSTThenLinked(t *testing.T) {
 				ExpiresAt:       testNow.Add(5 * time.Minute),
 			},
 		}
-		s.Rooms = roomList{{RoomID: "r1", Name: "Conservatory"}}
+		s.Rooms = roomsByHousehold{hhA: {{RoomID: "r1", Name: "Conservatory"}}}
 	})
 	post := doPOST(t, mux, "/settings/tado", nil)
 	assertStatus(t, post, http.StatusOK)
 	assertContains(t, post, "LINK-9999")
-	waitPhase(t, s, flowLinked)
+	waitPhase(t, s, hhA, flowLinked)
 	st := doGET(t, mux, "/settings/tado/status")
 	assertContains(t, st, "home-1", "Conservatory", "Tado is linked")
 	assertNoSecrets(t, st)
@@ -309,8 +350,8 @@ func TestSettingsDiagnosticsWeatherDisabled(t *testing.T) {
 
 func TestSettingsDiagnosticsFailedDigest(t *testing.T) {
 	_, mux := testSettings(t, func(s *Server) {
-		s.LastDigestFailed = func(context.Context) bool { return true }
-		s.LastNotifications = func(context.Context) (NotificationSnapshot, error) {
+		s.LastDigestFailed = func(context.Context, domain.HouseholdID) bool { return true }
+		s.LastNotifications = func(context.Context, domain.HouseholdID) (NotificationSnapshot, error) {
 			return NotificationSnapshot{
 				LastStatus:      "failed",
 				LastAt:          testNow.Add(-time.Hour),
@@ -381,6 +422,7 @@ func TestSettingsWriteTokenOnPOST(t *testing.T) {
 	db := newMem(clock)
 	db.addSpecies(fixtureSpecies())
 	s := NewServer(Server{
+		Household:  headerHousehold,
 		Plants:     db,
 		Species:    memSpecies{db},
 		Events:     db,
@@ -388,7 +430,7 @@ func TestSettingsWriteTokenOnPOST(t *testing.T) {
 		Location:   time.UTC,
 		WriteToken: "secret",
 		Tado: &fakeTado{
-			waitFn: func(ctx context.Context, _ tado.DeviceCode) error {
+			waitFn: func(ctx context.Context, _ domain.HouseholdID, _ tado.DeviceCode) error {
 				<-ctx.Done()
 				return ctx.Err()
 			},

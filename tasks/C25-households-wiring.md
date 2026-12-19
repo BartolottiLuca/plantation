@@ -27,6 +27,17 @@ whole phase ([ROADMAP.md](../ROADMAP.md), phase 1).
    branch's binary against it, and compare. Then run it. While in that file, retitle it
    for Sillgrove (SPEC §1, "Name"); its commands and values keep their identifiers.
 
+   The copy holds the live deployment's Tado refresh token and its outbox, so the
+   rehearsal binary boots with `PLANTATION_TADO_ENABLED=false` and with
+   `PLANTATION_DISCORD_WEBHOOK_URL` unset. Tado's refresh tokens rotate (SPEC §10.2):
+   one refresh from the copy would spend the token the live deployment still holds and
+   break its link. A digest from the copy would post to the real channel. Indoor due
+   dates still compare, because they are computed from the stored samples.
+
+   Taking the dump is a read of production. Ask the owner before the first command
+   against the cluster, quoting the commands. Keep the dump outside the repository,
+   print no token column, and delete the dump and the scratch database when done.
+
 ## Definition of done
 
 - `go build ./...`, `go vet ./...` and `golangci-lint run` are clean, and
@@ -38,10 +49,14 @@ whole phase ([ROADMAP.md](../ROADMAP.md), phase 1).
   reports, before and after migration `0006`:
   - the row counts of `plants`, `care_events`, `care_tasks`, `notifications` and
     `room_climate_samples`, which must be equal;
-  - the `state` of the Tado link, which must be unchanged, with the next scheduled
-    token refresh succeeding;
+  - the Tado link's row, which must be unchanged in every column, compared without
+    printing a token;
   - the dashboard's due date for every plant, which must match the live instance's on
     the same day.
 - `households` holds exactly one row after the rehearsal, with the default id.
+- The rehearsal made no request to Tado and sent nothing to Discord, and the dump and the
+  scratch database are gone.
+- `deploy/README.md` lists what to check on the live instance after the real rollout:
+  the first Tado token refresh succeeds, and the next morning's digest arrives once.
 - Any difference found in the rehearsal is reported, and the branch stays unmerged
   until it is explained.

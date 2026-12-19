@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/BartolottiLuca/plantation/internal/domain"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -35,6 +36,9 @@ func TestMigrateTwiceOnFreshDBLeavesIdenticalState(t *testing.T) {
 	}
 	if !strings.Contains(first, "tado_token\tunlinked") {
 		t.Fatalf("seeded tado_token row missing:\n%s", first)
+	}
+	if n := strings.Count(first, "\nhousehold\t"); n != 1 || !strings.Contains(first, "\nhousehold\t"+home.String()+"\tHome\n") {
+		t.Fatalf("want exactly the default household, found %d:\n%s", n, first)
 	}
 }
 
@@ -140,8 +144,22 @@ func schemaDump(t *testing.T, pool *pgxpool.Pool) string {
 	}
 	vers.Close()
 
+	households, err := pool.Query(ctx, `SELECT id::text, name FROM households ORDER BY id`)
+	if err != nil {
+		t.Fatalf("households: %v", err)
+	}
+	for households.Next() {
+		var id, name string
+		if err := households.Scan(&id, &name); err != nil {
+			households.Close()
+			t.Fatalf("scan households: %v", err)
+		}
+		b.WriteString("household\t" + id + "\t" + name + "\n")
+	}
+	households.Close()
+
 	var state string
-	if err := pool.QueryRow(ctx, `SELECT state FROM tado_token WHERE id = 1`).Scan(&state); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT state FROM tado_token WHERE household_id = $1`, uuid.UUID(home)).Scan(&state); err != nil {
 		t.Fatalf("tado_token seed: %v", err)
 	}
 	b.WriteString("tado_token\t" + state + "\n")
@@ -418,5 +436,151 @@ func TestSpeciesMigrationOverALiveCatalogKeepsEverything(t *testing.T) {
 	}
 	if events != 1 {
 		t.Errorf("care_events = %d, want 1", events)
+	}
+}
+
+func TestFreshDatabaseHoldsOnlyTheDefaultHousehold(t *testing.T) {
+	pool := openFreshDB(t)
+	ctx := context.Background()
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	list, err := NewHouseholdRepo(pool).List(ctx)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(list) != 1 || list[0].ID != domain.DefaultHouseholdID || list[0].Name != "Home" {
+		t.Fatalf("households = %+v, want exactly the default household, named Home", list)
+	}
+}
+
+// The plant-owned tables carry their household through the plant (SPEC §17),
+// so the tenancy migration has no business touching the irreplaceable history.
+func TestHouseholdsMigrationNamesNoPlantOwnedTable(t *testing.T) {
+	body, err := migrationFS.ReadFile("migrations/0006_households.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"care_events", "care_tasks"} {
+		if strings.Contains(string(body), table) {
+			t.Errorf("0006_households.sql names %s", table)
+		}
+	}
+}
+
+// A live database reaches 0006 holding plants, their history, the outbox,
+// climate samples and a linked Tado token. Every row must come through
+// unchanged and belong to the default household; a lost token chain costs a
+// manual re-link.
+func TestHouseholdsMigrationOverASeededDatabaseKeepsEverything(t *testing.T) {
+	pool := openFreshDB(t)
+	ctx := context.Background()
+	applyMigrationsThrough(t, pool, "0005_species_in_db.sql")
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO species (slug, common_name, scientific_name, kc, substrate, mad,
+			base_interval_days, min_interval_days, max_interval_days, min_temp_c)
+		VALUES ('monstera-deliciosa', 'Monstera', 'Monstera deliciosa', 0.7, 'peat', 0.5, 9, 4, 21, 12);
+		INSERT INTO species_tasks (species_slug, slug, kind, label, interval_days, sort_order)
+		VALUES ('monstera-deliciosa', 'feed', 'fertilize', 'Feed', 28, 0);
+		INSERT INTO plants (id, name, species_slug, location, place, tado_room_id, pot_diameter_cm, notes)
+		VALUES ('11111111-1111-1111-1111-111111111111', 'Hallway Monstera', 'monstera-deliciosa',
+				'indoor', 'hall', '1', 18, 'by the door'),
+			('22222222-2222-2222-2222-222222222222', 'Bed Monstera', 'monstera-deliciosa',
+				'outdoor', 'front bed', NULL, NULL, '');
+		INSERT INTO care_events (plant_id, kind, task_slug, done_at, note, source, voided_at)
+		VALUES ('11111111-1111-1111-1111-111111111111', 'water', 'water', '2026-09-01 09:00Z', 'soaked', 'web', NULL),
+			('11111111-1111-1111-1111-111111111111', 'prune', NULL, '2025-03-01 09:00Z', '', 'cli', NULL),
+			('22222222-2222-2222-2222-222222222222', 'water', 'water', '2026-09-02 09:00Z', '', 'web', '2026-09-02 10:00Z');
+		INSERT INTO care_tasks (plant_id, task_slug, enabled, interval_days_override, snoozed_until)
+		VALUES ('11111111-1111-1111-1111-111111111111', 'feed', false, 30, '2026-10-01'),
+			('22222222-2222-2222-2222-222222222222', 'water', true, NULL, NULL);
+		INSERT INTO notifications (dedupe_key, kind, status, claimed_at, sent_at, attempts, body, last_error)
+		VALUES ('digest:2026-09-11', 'digest', 'sent', '2026-09-11 09:00Z', '2026-09-11 09:00:02Z', 1, 'embed', ''),
+			('ops:tado_reauth:2026-09-12', 'ops', 'failed', '2026-09-12 09:00Z', NULL, 3, '', '404 from webhook');
+		INSERT INTO room_climate_samples (tado_room_id, observed_at, temp_c, humidity_pct)
+		VALUES ('1', '2026-09-11 12:00Z', 21.5, 48),
+			('1', '2026-09-11 12:30Z', 22.0, 50),
+			('2', '2026-09-11 12:00Z', 19.0, 55);
+		UPDATE tado_token SET
+			access_token = 'fixture-access', access_expires_at = '2026-09-11 12:10Z',
+			refresh_token = 'fixture-refresh', previous_refresh_token = 'fixture-previous',
+			refresh_obtained_at = '2026-09-10 12:00Z', home_id = '123456', state = 'linked',
+			updated_at = '2026-09-11 12:00Z'
+		WHERE id = 1`); err != nil {
+		t.Fatalf("seeding a database at 0005: %v", err)
+	}
+
+	dump := func(q string) string {
+		t.Helper()
+		var out *string
+		if err := pool.QueryRow(ctx, q).Scan(&out); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		if out == nil {
+			t.Fatalf("%s: no rows", q)
+		}
+		return *out
+	}
+	type table struct{ name, before, after string }
+	tables := []table{
+		{"plants",
+			`SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id)::text FROM plants r`,
+			`SELECT jsonb_agg(to_jsonb(r) - 'household_id' ORDER BY r.id)::text FROM plants r`},
+		{"care_events",
+			`SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id)::text FROM care_events r`,
+			`SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id)::text FROM care_events r`},
+		{"care_tasks",
+			`SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id)::text FROM care_tasks r`,
+			`SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id)::text FROM care_tasks r`},
+		{"notifications",
+			`SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id)::text FROM notifications r`,
+			`SELECT jsonb_agg(to_jsonb(r) - 'household_id' ORDER BY r.id)::text FROM notifications r`},
+		{"room_climate_samples",
+			`SELECT jsonb_agg(to_jsonb(r) ORDER BY r.tado_room_id, r.observed_at)::text FROM room_climate_samples r`,
+			`SELECT jsonb_agg(to_jsonb(r) - 'household_id' ORDER BY r.tado_room_id, r.observed_at)::text FROM room_climate_samples r`},
+		{"tado_token",
+			`SELECT jsonb_agg(to_jsonb(r) - 'id')::text FROM tado_token r`,
+			`SELECT jsonb_agg(to_jsonb(r) - 'household_id')::text FROM tado_token r`},
+	}
+	before := make([]string, len(tables))
+	for i, tb := range tables {
+		before[i] = dump(tb.before)
+	}
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate over a database seeded at 0005: %v", err)
+	}
+
+	for i, tb := range tables {
+		if after := dump(tb.after); after != before[i] {
+			t.Errorf("%s changed\nbefore: %s\nafter:  %s", tb.name, before[i], after)
+		}
+	}
+	for _, name := range []string{"plants", "notifications", "room_climate_samples", "tado_token"} {
+		var strays int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM `+name+` WHERE household_id IS DISTINCT FROM $1`,
+			uuid.UUID(home)).Scan(&strays); err != nil {
+			t.Fatal(err)
+		}
+		if strays != 0 {
+			t.Errorf("%d %s rows outside the default household", strays, name)
+		}
+	}
+
+	households, err := NewHouseholdRepo(pool).List(ctx)
+	if err != nil || len(households) != 1 || households[0].ID != home {
+		t.Errorf("households = %+v, %v; want only the default", households, err)
+	}
+	listed, err := NewPlantRepo(pool).List(ctx, home)
+	if err != nil || len(listed) != 2 {
+		t.Errorf("default household's plants = %d, %v; want 2", len(listed), err)
+	}
+	tok, err := NewTadoTokenRepo(pool).Load(ctx, home)
+	if err != nil || tok.State != TadoLinked || tok.RefreshToken == nil || *tok.RefreshToken != "fixture-refresh" {
+		t.Errorf("default household's Tado link = state %q, err %v; want linked with its refresh token", tok.State, err)
+	}
+	if again, err := NewNotificationRepo(pool).Claim(ctx, home, "digest:2026-09-11", "digest"); err != nil || again {
+		t.Errorf("re-claiming a migrated key = %v, %v; want false", again, err)
 	}
 }

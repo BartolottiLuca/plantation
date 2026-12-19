@@ -29,13 +29,13 @@ type scheduled struct {
 	Expl    care.Explanation
 }
 
-func (l *Loop) digestAndAlerts(ctx context.Context) error {
+func (l *Loop) digestAndAlerts(ctx context.Context, hh domain.HouseholdID) error {
 	if l.Notify == nil || l.Plants == nil || l.Events == nil {
 		return nil
 	}
 	today := l.today()
 
-	rows, err := l.Plants.List(ctx)
+	rows, err := l.Plants.List(ctx, hh)
 	if err != nil {
 		return fmt.Errorf("listing plants: %w", err)
 	}
@@ -48,18 +48,18 @@ func (l *Loop) digestAndAlerts(ctx context.Context) error {
 			ids = append(ids, row.Plant.ID)
 		}
 	}
-	events, err := l.Events.LatestByKindForPlants(ctx, ids)
+	events, err := l.Events.LatestByKindForPlants(ctx, hh, ids)
 	if err != nil {
 		return fmt.Errorf("latest care events: %w", err)
 	}
-	controls, err := l.taskControlsForPlants(ctx, ids)
+	controls, err := l.taskControlsForPlants(ctx, hh, ids)
 	if err != nil {
 		return fmt.Errorf("listing care tasks: %w", err)
 	}
 
 	var tasks []scheduled
 	for _, row := range active {
-		env := l.PlantEnv(ctx, row.Plant, row.Species)
+		env := l.PlantEnv(ctx, hh, row.Plant, row.Species)
 		params := care.Effective(row.Plant, row.Species)
 		for _, t := range care.ScheduleAll(params, row.Species, events[row.Plant.ID], env, controls[row.Plant.ID], today) {
 			tasks = append(tasks, scheduled{
@@ -68,7 +68,7 @@ func (l *Loop) digestAndAlerts(ctx context.Context) error {
 		}
 	}
 
-	l.sendAlerts(ctx, today, rows, tasks)
+	l.sendAlerts(ctx, hh, today, rows, tasks)
 
 	var overdue, dueToday []notify.DigestLine
 	for _, t := range tasks {
@@ -87,19 +87,19 @@ func (l *Loop) digestAndAlerts(ctx context.Context) error {
 	}
 	msg := notify.FormatDigest(l.BaseURL, overdue, dueToday)
 	key := "digest:" + today.String()
-	if err := l.Notify.SendOnce(ctx, key, "digest", msg); err != nil {
-		l.ops(ctx, today, "digest_failed", "Today's digest could not be delivered.")
+	if err := l.Notify.SendOnce(ctx, hh, key, "digest", msg); err != nil {
+		l.ops(ctx, hh, today, "digest_failed", "Today's digest could not be delivered.")
 		return fmt.Errorf("sending digest: %w", err)
 	}
 	return nil
 }
 
-func (l *Loop) taskControlsForPlants(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID][]care.TaskControl, error) {
+func (l *Loop) taskControlsForPlants(ctx context.Context, hh domain.HouseholdID, ids []uuid.UUID) (map[uuid.UUID][]care.TaskControl, error) {
 	out := map[uuid.UUID][]care.TaskControl{}
 	if l.Tasks == nil || len(ids) == 0 {
 		return out, nil
 	}
-	rows, err := l.Tasks.ListForPlants(ctx, ids)
+	rows, err := l.Tasks.ListForPlants(ctx, hh, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -122,17 +122,17 @@ func taskControls(tasks []store.CareTask) []care.TaskControl {
 	return out
 }
 
-func (l *Loop) sendAlerts(ctx context.Context, today domain.Date, rows []store.PlantWithSpecies, tasks []scheduled) {
-	l.frostAlerts(ctx, today, rows)
-	l.heatwaveAlert(ctx, today, rows)
-	l.rainSkipAlert(ctx, today, tasks)
-	l.opsAlerts(ctx, today)
+func (l *Loop) sendAlerts(ctx context.Context, hh domain.HouseholdID, today domain.Date, rows []store.PlantWithSpecies, tasks []scheduled) {
+	l.frostAlerts(ctx, hh, today, rows)
+	l.heatwaveAlert(ctx, hh, today, rows)
+	l.rainSkipAlert(ctx, hh, today, tasks)
+	l.opsAlerts(ctx, hh, today)
 }
 
-func (l *Loop) frostAlerts(ctx context.Context, today domain.Date, rows []store.PlantWithSpecies) {
+func (l *Loop) frostAlerts(ctx context.Context, hh domain.HouseholdID, today domain.Date, rows []store.PlantWithSpecies) {
 	series, err := l.outdoorSeries(ctx)
 	if err != nil {
-		l.Log.Error("frost: weather series", "err", err)
+		l.Log.Error("frost: weather series", "household_id", hh.String(), "err", err)
 		return
 	}
 	for _, row := range rows {
@@ -158,8 +158,8 @@ func (l *Loop) frostAlerts(ctx context.Context, today domain.Date, rows []store.
 		key := fmt.Sprintf("frost:%s:%s", row.Plant.ID, nights[0].Date)
 		url := strings.TrimRight(l.BaseURL, "/") + "/plants/" + row.Plant.ID.String()
 		msg := notify.FormatFrost(row.Plant.Name, nights, frostAdvice(row, nights), url)
-		if err := l.Notify.SendOnce(ctx, key, "frost", msg); err != nil {
-			l.Log.Error("sending frost alert", "err", err)
+		if err := l.Notify.SendOnce(ctx, hh, key, "frost", msg); err != nil {
+			l.Log.Error("sending frost alert", "household_id", hh.String(), "err", err)
 		}
 	}
 }
@@ -179,10 +179,10 @@ func frostAdvice(row store.PlantWithSpecies, nights []notify.FrostNight) notify.
 	return notify.FrostAdviceFleece
 }
 
-func (l *Loop) heatwaveAlert(ctx context.Context, today domain.Date, rows []store.PlantWithSpecies) {
+func (l *Loop) heatwaveAlert(ctx context.Context, hh domain.HouseholdID, today domain.Date, rows []store.PlantWithSpecies) {
 	series, err := l.outdoorSeries(ctx)
 	if err != nil {
-		l.Log.Error("heatwave: weather series", "err", err)
+		l.Log.Error("heatwave: weather series", "household_id", hh.String(), "err", err)
 		return
 	}
 	byDate := map[string]float64{}
@@ -222,13 +222,13 @@ func (l *Loop) heatwaveAlert(ctx context.Context, today domain.Date, rows []stor
 		}
 		key := "heatwave:" + date
 		msg := notify.FormatHeatwave(l.BaseURL, names, d, tmax)
-		if err := l.Notify.SendOnce(ctx, key, "heatwave", msg); err != nil {
-			l.Log.Error("sending heatwave alert", "err", err)
+		if err := l.Notify.SendOnce(ctx, hh, key, "heatwave", msg); err != nil {
+			l.Log.Error("sending heatwave alert", "household_id", hh.String(), "err", err)
 		}
 	}
 }
 
-func (l *Loop) rainSkipAlert(ctx context.Context, today domain.Date, tasks []scheduled) {
+func (l *Loop) rainSkipAlert(ctx context.Context, hh domain.HouseholdID, today domain.Date, tasks []scheduled) {
 	var names []string
 	seen := map[uuid.UUID]struct{}{}
 	for _, t := range tasks {
@@ -247,44 +247,44 @@ func (l *Loop) rainSkipAlert(ctx context.Context, today domain.Date, tasks []sch
 	sort.Strings(names)
 	key := "rain_skip:" + today.String()
 	msg := notify.FormatRainSkip(l.BaseURL, names, today)
-	if err := l.Notify.SendOnce(ctx, key, "rain_skip", msg); err != nil {
-		l.Log.Error("sending rain-skip alert", "err", err)
+	if err := l.Notify.SendOnce(ctx, hh, key, "rain_skip", msg); err != nil {
+		l.Log.Error("sending rain-skip alert", "household_id", hh.String(), "err", err)
 	}
 }
 
-func (l *Loop) opsAlerts(ctx context.Context, today domain.Date) {
+func (l *Loop) opsAlerts(ctx context.Context, hh domain.HouseholdID, today domain.Date) {
 	if l.WeatherEnabled && l.WAge != nil && l.LocationKey != "" {
 		last, err := l.WAge.LastFetchedAt(ctx, l.LocationKey)
 		if err != nil {
-			l.Log.Error("ops: weather freshness", "err", err)
+			l.Log.Error("ops: weather freshness", "household_id", hh.String(), "err", err)
 		} else if last.IsZero() || l.now().Sub(last) > weatherStaleAlert {
-			l.ops(ctx, today, "weather_stale", "Weather cache is older than 24 hours; outdoor schedules are degraded.")
+			l.ops(ctx, hh, today, "weather_stale", "Weather cache is older than 24 hours; outdoor schedules are degraded.")
 		}
 	}
 
 	if !l.TadoEnabled {
 		return
 	}
-	st := l.tadoStatus(ctx)
+	st := l.tadoStatus(ctx, hh)
 	switch st.State {
 	case climate.StateNeedsReauth:
-		l.ops(ctx, today, "tado_needs_reauth", "Tado rejected the refresh token. Relink at /settings/tado.")
+		l.ops(ctx, hh, today, "tado_needs_reauth", "Tado rejected the refresh token. Relink at /settings/tado.")
 	}
 	if !st.RefreshObtainedAt.IsZero() && l.now().Sub(st.RefreshObtainedAt) >= reauthWarnAfter {
-		l.ops(ctx, today, "tado_reauth_soon", "Tado refresh token is older than 21 days. Relink at /settings/tado before it expires.")
+		l.ops(ctx, hh, today, "tado_reauth_soon", "Tado refresh token is older than 21 days. Relink at /settings/tado before it expires.")
 	}
-	if l.tokenLost() {
-		l.ops(ctx, today, "tado_token_lost", "Tado token rotation succeeded at the API but failed to commit. Relink at /settings/tado.")
+	if l.tokenLost(hh) {
+		l.ops(ctx, hh, today, "tado_token_lost", "Tado token rotation succeeded at the API but failed to commit. Relink at /settings/tado.")
 	}
 }
 
-func (l *Loop) ops(ctx context.Context, today domain.Date, reason, detail string) {
+func (l *Loop) ops(ctx context.Context, hh domain.HouseholdID, today domain.Date, reason, detail string) {
 	if l.Notify == nil {
 		return
 	}
 	key := "ops:" + reason + ":" + today.String()
-	if err := l.Notify.SendOnce(ctx, key, "ops", notify.FormatOps(reason, detail)); err != nil {
-		l.Log.Error("sending ops alert", "reason", reason, "err", err)
+	if err := l.Notify.SendOnce(ctx, hh, key, "ops", notify.FormatOps(reason, detail)); err != nil {
+		l.Log.Error("sending ops alert", "reason", reason, "household_id", hh.String(), "err", err)
 	}
 }
 

@@ -63,6 +63,8 @@ fDry = clamp(fDry, 0.5, 2.0)
 - HTTP clients are tested against `httptest` with recorded fixtures in `testdata/`. Record
   a real response once, strip anything identifying, commit it.
 - Integration tests needing Postgres read `PLANTATION_TEST_DSN` and `t.Skip` when unset.
+  Point it at a database whose name ends in `_test`: the store tests truncate every
+  table and fail on any other name.
 - Do not test getters. Do test every branch of the care engine — that is where wrong
   answers are plausible enough to survive review.
 

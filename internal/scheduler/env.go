@@ -10,8 +10,9 @@ import (
 	"github.com/BartolottiLuca/plantation/internal/store"
 )
 
-// PlantEnv builds the care.EnvSeries for one plant. web.Server.Env can point here.
-func (l *Loop) PlantEnv(ctx context.Context, p domain.Plant, _ domain.Species) care.EnvSeries {
+// PlantEnv builds the care.EnvSeries for one of hh's plants, reading hh's room
+// climate. web.Server.Env can point here.
+func (l *Loop) PlantEnv(ctx context.Context, hh domain.HouseholdID, p domain.Plant, _ domain.Species) care.EnvSeries {
 	today := l.today()
 	from := today.AddDays(-envLookbackDays)
 	to := today.AddDays(envHorizonDays)
@@ -20,7 +21,7 @@ func (l *Loop) PlantEnv(ctx context.Context, p domain.Plant, _ domain.Species) c
 	if l.WeatherEnabled && l.Weather != nil {
 		got, err := l.Weather.Series(ctx, from, to)
 		if err != nil {
-			l.Log.Error("reading weather series", "err", err)
+			l.Log.Error("reading weather series", "household_id", hh.String(), "err", err)
 		} else {
 			env = got
 		}
@@ -33,9 +34,9 @@ func (l *Loop) PlantEnv(ctx context.Context, p domain.Plant, _ domain.Species) c
 		return env
 	}
 
-	means, err := l.Climate.DailyMeans(ctx, *p.TadoRoomID, from, to)
+	means, err := l.Climate.DailyMeans(ctx, hh, *p.TadoRoomID, from, to)
 	if err != nil {
-		l.Log.Error("reading indoor daily means", "err", err)
+		l.Log.Error("reading indoor daily means", "household_id", hh.String(), "err", err)
 		env.IndoorDataStale = true
 		return env
 	}
@@ -48,10 +49,10 @@ func (l *Loop) PlantEnv(ctx context.Context, p domain.Plant, _ domain.Species) c
 		})
 	}
 
-	latest, err := l.Climate.LatestSample(ctx, *p.TadoRoomID)
+	latest, err := l.Climate.LatestSample(ctx, hh, *p.TadoRoomID)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
-			l.Log.Error("reading latest indoor sample", "err", err)
+			l.Log.Error("reading latest indoor sample", "household_id", hh.String(), "err", err)
 		}
 		env.IndoorDataStale = true
 		return env

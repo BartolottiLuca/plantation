@@ -4,6 +4,8 @@ package climate
 import (
 	"context"
 	"time"
+
+	"github.com/BartolottiLuca/plantation/internal/domain"
 )
 
 const (
@@ -28,19 +30,21 @@ type LinkStatus struct {
 }
 
 type IndoorClimateProvider interface {
-	// Rooms returns one current reading per room, or an empty slice when unavailable.
-	Rooms(ctx context.Context) ([]RoomClimate, error)
-	// Status reports link state for the diagnostics page; never returns an error.
-	Status(ctx context.Context) LinkStatus
+	// Rooms returns one current reading per room of the household's linked home,
+	// or an empty slice when unavailable.
+	Rooms(ctx context.Context, hh domain.HouseholdID) ([]RoomClimate, error)
+	// Status reports the household's link state for the diagnostics page; never
+	// returns an error.
+	Status(ctx context.Context, hh domain.HouseholdID) LinkStatus
 }
 
 type NoopClimate struct{}
 
-func (*NoopClimate) Rooms(context.Context) ([]RoomClimate, error) {
+func (*NoopClimate) Rooms(context.Context, domain.HouseholdID) ([]RoomClimate, error) {
 	return []RoomClimate{}, nil
 }
 
-func (*NoopClimate) Status(context.Context) LinkStatus {
+func (*NoopClimate) Status(context.Context, domain.HouseholdID) LinkStatus {
 	return LinkStatus{State: StateUnlinked}
 }
 

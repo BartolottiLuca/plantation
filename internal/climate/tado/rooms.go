@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/BartolottiLuca/plantation/internal/climate"
+	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/BartolottiLuca/plantation/internal/store"
 )
 
@@ -37,16 +38,18 @@ const (
 // ClimateStore is the persistence seam Sample writes through.
 // *store.ClimateRepo satisfies it with no adapter.
 type ClimateStore interface {
-	AddSamples(ctx context.Context, samples []store.ClimateSample) error
+	AddSamples(ctx context.Context, hh domain.HouseholdID, samples []store.ClimateSample) error
 }
 
-// PlantRooms is the plant list Sample uses to decide which rooms to persist.
-// *store.PlantRepo satisfies it with no adapter.
+// PlantRooms is the plant list Sample uses to decide which of a household's
+// rooms to persist. *store.PlantRepo satisfies it with no adapter.
 type PlantRooms interface {
-	List(ctx context.Context) ([]store.PlantWithSpecies, error)
+	List(ctx context.Context, hh domain.HouseholdID) ([]store.PlantWithSpecies, error)
 }
 
-// Sampler turns a linked Tado X account into per-room climate readings.
+// Sampler turns a household's linked Tado X account into per-room climate
+// readings. One Sampler serves every household: each call names the household
+// it acts for, and nothing it reads, stores or remembers crosses between them.
 //
 // hops.tado.com is undocumented and unversioned, so every response is treated
 // as hostile: unexpected shapes, missing sensors, and HTTP failures log and
@@ -63,7 +66,7 @@ type Sampler struct {
 	meURL      string
 	hopsBase   string
 	sleep      sleepFunc
-	debug      *debugRing
+	debug      *debugRings
 }
 
 // SamplerOption configures a Sampler constructed by NewSampler.
@@ -102,7 +105,7 @@ func NewSampler(auth *Client, climate ClimateStore, plants PlantRooms, opts ...S
 		meURL:      defaultMeURL,
 		hopsBase:   defaultHopsBaseURL,
 		sleep:      ctxSleep,
-		debug:      newDebugRing(debugRingSize),
+		debug:      newDebugRings(debugRingSize),
 	}
 	if auth != nil {
 		s.clock = auth.clock
@@ -117,7 +120,7 @@ func NewSampler(auth *Client, climate ClimateStore, plants PlantRooms, opts ...S
 		s.sleep = ctxSleep
 	}
 	if s.debug == nil {
-		s.debug = newDebugRing(debugRingSize)
+		s.debug = newDebugRings(debugRingSize)
 	}
 	if s.meURL == "" {
 		s.meURL = defaultMeURL
@@ -134,57 +137,59 @@ var (
 	_ PlantRooms                    = (*store.PlantRepo)(nil)
 )
 
-// Rooms returns one current reading per room with a usable in-range sensor.
-// Unlinked, needs_reauth, and any Tado/JSON failure yield an empty slice and
-// a nil error.
-func (s *Sampler) Rooms(ctx context.Context) ([]climate.RoomClimate, error) {
+// Rooms returns one current reading per room of hh's linked home with a
+// usable in-range sensor. Unlinked, needs_reauth, and any Tado/JSON failure
+// yield an empty slice and a nil error.
+func (s *Sampler) Rooms(ctx context.Context, hh domain.HouseholdID) ([]climate.RoomClimate, error) {
 	empty := []climate.RoomClimate{}
 	if s == nil || s.auth == nil {
 		return empty, nil
 	}
-	tok, ok := s.ensureReady(ctx)
+	log := logFor(hh)
+	tok, ok := s.ensureReady(ctx, hh)
 	if !ok {
 		return empty, nil
 	}
-	homeID, ok := s.ensureHomeID(ctx, tok)
+	homeID, ok := s.ensureHomeID(ctx, hh, tok)
 	if !ok {
 		return empty, nil
 	}
-	tok, err := s.auth.repo.Load(ctx)
+	tok, err := s.auth.repo.Load(ctx, hh)
 	if err != nil {
-		slog.Error("loading tado token failed", "op", "tado_rooms")
+		log.Error("loading tado token failed", "op", "tado_rooms")
 		return empty, nil
 	}
 	if tok.State != store.TadoLinked || tok.AccessToken == nil || *tok.AccessToken == "" {
 		return empty, nil
 	}
-	body, ok := s.getAuthed(ctx, s.roomsURL(homeID), tok)
+	body, ok := s.getAuthed(ctx, hh, s.roomsURL(homeID), tok)
 	if !ok {
-		slog.Warn("tado rooms request failed", "op", "tado_rooms")
+		log.Warn("tado rooms request failed", "op", "tado_rooms")
 		return empty, nil
 	}
-	rooms := parseRoomsBody(body, s.now())
+	rooms := parseRoomsBody(log, body, s.now())
 	if rooms == nil {
 		return empty, nil
 	}
 	return rooms, nil
 }
 
-// Sample persists one ClimateSample per room that has at least one active
-// plant mapped to it. ObservedAt is truncated to a 30-minute UTC bucket so a
-// double tick cannot double-insert (the store PK is (tado_room_id, observed_at)).
-func (s *Sampler) Sample(ctx context.Context) error {
+// Sample persists, under hh, one ClimateSample per room of hh's home that has
+// at least one of hh's active plants mapped to it. ObservedAt is truncated to
+// a 30-minute UTC bucket so a double tick cannot double-insert (the store PK
+// is (household_id, tado_room_id, observed_at)).
+func (s *Sampler) Sample(ctx context.Context, hh domain.HouseholdID) error {
 	if s == nil {
 		return nil
 	}
-	rooms, err := s.Rooms(ctx)
+	rooms, err := s.Rooms(ctx, hh)
 	if err != nil || len(rooms) == 0 {
 		return nil
 	}
 	if s.plants == nil || s.climate == nil {
 		return nil
 	}
-	mapped, ok := s.mappedRoomIDs(ctx)
+	mapped, ok := s.mappedRoomIDs(ctx, hh)
 	if !ok {
 		return nil
 	}
@@ -203,29 +208,34 @@ func (s *Sampler) Sample(ctx context.Context) error {
 	if len(samples) == 0 {
 		return nil
 	}
-	if err := s.climate.AddSamples(ctx, samples); err != nil {
-		slog.Error("persisting climate samples failed", "op", "tado_sample")
+	if err := s.climate.AddSamples(ctx, hh, samples); err != nil {
+		logFor(hh).Error("persisting climate samples failed", "op", "tado_sample")
 		return nil
 	}
 	return nil
 }
 
-// Status delegates to the auth client so diagnostics stay honest when the
+// Status delegates to the auth client so diagnostics stay honest when hh's
 // account is unlinked or needs_reauth.
-func (s *Sampler) Status(ctx context.Context) climate.LinkStatus {
+func (s *Sampler) Status(ctx context.Context, hh domain.HouseholdID) climate.LinkStatus {
 	if s == nil || s.auth == nil {
 		return climate.LinkStatus{State: climate.StateUnlinked}
 	}
-	return s.auth.Status(ctx)
+	return s.auth.Status(ctx, hh)
 }
 
-// LastDebugBodies returns the most recent raw Tado response bodies (oldest
-// first), each capped at 8KiB. Intended for tests and shape-change debugging.
-func (s *Sampler) LastDebugBodies() []string {
+// LastDebugBodies returns the most recent raw Tado response bodies received
+// on hh's behalf (oldest first), each capped at 8KiB. Intended for tests and
+// shape-change debugging.
+func (s *Sampler) LastDebugBodies(hh domain.HouseholdID) []string {
 	if s == nil || s.debug == nil {
 		return nil
 	}
-	return s.debug.bodies()
+	return s.debug.bodies(hh)
+}
+
+func logFor(hh domain.HouseholdID) *slog.Logger {
+	return slog.With("household_id", hh.String())
 }
 
 func (s *Sampler) now() time.Time {
@@ -238,26 +248,27 @@ func (s *Sampler) now() time.Time {
 	return realClock{}.Now()
 }
 
-func (s *Sampler) ensureReady(ctx context.Context) (store.TadoToken, bool) {
-	tok, err := s.auth.repo.Load(ctx)
+func (s *Sampler) ensureReady(ctx context.Context, hh domain.HouseholdID) (store.TadoToken, bool) {
+	log := logFor(hh)
+	tok, err := s.auth.repo.Load(ctx, hh)
 	if err != nil {
-		slog.Error("loading tado token failed", "op", "tado_rooms")
+		log.Error("loading tado token failed", "op", "tado_rooms")
 		return store.TadoToken{}, false
 	}
 	if tok.State != store.TadoLinked {
 		return tok, false
 	}
 	if s.auth.NeedsRefresh(tok, s.now()) {
-		if err := s.auth.Refresh(ctx); err != nil {
+		if err := s.auth.Refresh(ctx, hh); err != nil {
 			if errors.Is(err, ErrNeedsReauth) {
 				return tok, false
 			}
-			slog.Error("tado token refresh failed", "op", "tado_rooms")
+			log.Error("tado token refresh failed", "op", "tado_rooms")
 			return tok, false
 		}
-		tok, err = s.auth.repo.Load(ctx)
+		tok, err = s.auth.repo.Load(ctx, hh)
 		if err != nil {
-			slog.Error("loading tado token failed", "op", "tado_rooms")
+			log.Error("loading tado token failed", "op", "tado_rooms")
 			return store.TadoToken{}, false
 		}
 		if tok.State != store.TadoLinked {
@@ -265,34 +276,35 @@ func (s *Sampler) ensureReady(ctx context.Context) (store.TadoToken, bool) {
 		}
 	}
 	if tok.AccessToken == nil || *tok.AccessToken == "" {
-		slog.Warn("tado linked but no access token", "op", "tado_rooms")
+		log.Warn("tado linked but no access token", "op", "tado_rooms")
 		return tok, false
 	}
 	return tok, true
 }
 
-func (s *Sampler) ensureHomeID(ctx context.Context, tok store.TadoToken) (string, bool) {
+func (s *Sampler) ensureHomeID(ctx context.Context, hh domain.HouseholdID, tok store.TadoToken) (string, bool) {
 	if tok.HomeID != nil && *tok.HomeID != "" {
 		return *tok.HomeID, true
 	}
-	body, ok := s.getAuthed(ctx, s.meURL, tok)
+	log := logFor(hh)
+	body, ok := s.getAuthed(ctx, hh, s.meURL, tok)
 	if !ok {
-		slog.Warn("tado me request failed", "op", "tado_me")
+		log.Warn("tado me request failed", "op", "tado_me")
 		return "", false
 	}
-	id, ok := parseHomeID(body)
+	id, ok := parseHomeID(log, body)
 	if !ok {
-		slog.Warn("tado me response had no home id", "op", "tado_me")
+		log.Warn("tado me response had no home id", "op", "tado_me")
 		return "", false
 	}
-	if err := s.persistHomeID(ctx, id); err != nil {
-		slog.Error("persisting tado home_id failed", "op", "tado_home_id")
+	if err := s.persistHomeID(ctx, hh, id); err != nil {
+		log.Error("persisting tado home_id failed", "op", "tado_home_id")
 	}
 	return id, true
 }
 
-func (s *Sampler) persistHomeID(ctx context.Context, homeID string) error {
-	return s.auth.repo.WithLock(ctx, func(ctx context.Context, current store.TadoToken, w store.TadoTokenWriter) error {
+func (s *Sampler) persistHomeID(ctx context.Context, hh domain.HouseholdID, homeID string) error {
+	return s.auth.repo.WithLock(ctx, hh, func(ctx context.Context, current store.TadoToken, w store.TadoTokenWriter) error {
 		if current.HomeID != nil && *current.HomeID != "" {
 			return nil
 		}
@@ -303,10 +315,10 @@ func (s *Sampler) persistHomeID(ctx context.Context, homeID string) error {
 	})
 }
 
-func (s *Sampler) mappedRoomIDs(ctx context.Context) (map[string]struct{}, bool) {
-	plants, err := s.plants.List(ctx)
+func (s *Sampler) mappedRoomIDs(ctx context.Context, hh domain.HouseholdID) (map[string]struct{}, bool) {
+	plants, err := s.plants.List(ctx, hh)
 	if err != nil {
-		slog.Error("listing plants for climate sample failed", "op", "tado_sample")
+		logFor(hh).Error("listing plants for climate sample failed", "op", "tado_sample")
 		return nil, false
 	}
 	mapped := make(map[string]struct{})
@@ -326,38 +338,38 @@ func (s *Sampler) roomsURL(homeID string) string {
 	return strings.TrimRight(s.hopsBase, "/") + "/homes/" + url.PathEscape(homeID) + "/rooms"
 }
 
-func (s *Sampler) getAuthed(ctx context.Context, rawURL string, tok store.TadoToken) ([]byte, bool) {
+func (s *Sampler) getAuthed(ctx context.Context, hh domain.HouseholdID, rawURL string, tok store.TadoToken) ([]byte, bool) {
 	if tok.AccessToken == nil || *tok.AccessToken == "" {
 		return nil, false
 	}
-	body, status, ok := s.doGET(ctx, rawURL, *tok.AccessToken)
+	body, status, ok := s.doGET(ctx, hh, rawURL, *tok.AccessToken)
 	if ok {
 		return body, true
 	}
 	if status != http.StatusUnauthorized {
 		return nil, false
 	}
-	if err := s.auth.Refresh(ctx); err != nil {
+	if err := s.auth.Refresh(ctx, hh); err != nil {
 		if !errors.Is(err, ErrNeedsReauth) {
-			slog.Error("tado refresh after 401 failed", "op", "tado_http")
+			logFor(hh).Error("tado refresh after 401 failed", "op", "tado_http")
 		}
 		return nil, false
 	}
-	tok, err := s.auth.repo.Load(ctx)
+	tok, err := s.auth.repo.Load(ctx, hh)
 	if err != nil || tok.State != store.TadoLinked || tok.AccessToken == nil || *tok.AccessToken == "" {
 		return nil, false
 	}
-	body, _, ok = s.doGET(ctx, rawURL, *tok.AccessToken)
+	body, _, ok = s.doGET(ctx, hh, rawURL, *tok.AccessToken)
 	return body, ok
 }
 
-func (s *Sampler) doGET(ctx context.Context, rawURL, accessToken string) (body []byte, status int, ok bool) {
+func (s *Sampler) doGET(ctx context.Context, hh domain.HouseholdID, rawURL, accessToken string) (body []byte, status int, ok bool) {
 	host := hostOf(rawURL)
 	var lastErr error
 	for attempt := 1; attempt <= maxFetchAttempts; attempt++ {
 		var retryable bool
 		var err error
-		body, status, retryable, err = s.getOnce(ctx, rawURL, accessToken)
+		body, status, retryable, err = s.getOnce(ctx, hh, rawURL, accessToken)
 		if err == nil {
 			return body, status, true
 		}
@@ -366,7 +378,7 @@ func (s *Sampler) doGET(ctx context.Context, rawURL, accessToken string) (body [
 			return body, status, false
 		}
 		if !retryable || attempt == maxFetchAttempts {
-			slog.Warn("tado request failed",
+			logFor(hh).Warn("tado request failed",
 				"op", "tado_http",
 				"host", host,
 				"status", status,
@@ -382,7 +394,7 @@ func (s *Sampler) doGET(ctx context.Context, rawURL, accessToken string) (body [
 	return body, status, false
 }
 
-func (s *Sampler) getOnce(ctx context.Context, rawURL, accessToken string) (body []byte, status int, retryable bool, err error) {
+func (s *Sampler) getOnce(ctx context.Context, hh domain.HouseholdID, rawURL, accessToken string) (body []byte, status int, retryable bool, err error) {
 	reqCtx, cancel := context.WithTimeout(ctx, httpTimeout)
 	defer cancel()
 
@@ -406,7 +418,7 @@ func (s *Sampler) getOnce(ctx context.Context, rawURL, accessToken string) (body
 	if err != nil {
 		return nil, resp.StatusCode, true, fmt.Errorf("reading tado response: %w", err)
 	}
-	s.recordDebug(rawURL, resp.StatusCode, data)
+	s.recordDebug(hh, rawURL, resp.StatusCode, data)
 
 	switch {
 	case resp.StatusCode >= 500:
@@ -417,51 +429,56 @@ func (s *Sampler) getOnce(ctx context.Context, rawURL, accessToken string) (body
 	return data, resp.StatusCode, false, nil
 }
 
-func (s *Sampler) recordDebug(rawURL string, status int, body []byte) {
+func (s *Sampler) recordDebug(hh domain.HouseholdID, rawURL string, status int, body []byte) {
 	host := hostOf(rawURL)
 	n := len(body)
 	truncated := body
 	if len(truncated) > debugBodyCap {
 		truncated = truncated[:debugBodyCap]
 	}
-	slog.Debug("tado raw response",
+	logFor(hh).Debug("tado raw response",
 		"host", host,
 		"status", status,
 		"body_bytes", n,
 		"body", string(truncated),
 	)
 	if s.debug != nil {
-		s.debug.add(truncated)
+		s.debug.add(hh, truncated)
 	}
 }
 
-type debugRing struct {
+// debugRings keeps one ring per household: a raw Tado response describes
+// somebody's home, so it is only ever handed back to the household whose
+// request received it (SPEC.md §10.2).
+type debugRings struct {
 	mu    sync.Mutex
 	max   int
-	items []string
+	rings map[domain.HouseholdID][]string
 }
 
-func newDebugRing(n int) *debugRing {
-	return &debugRing{max: n}
+func newDebugRings(n int) *debugRings {
+	return &debugRings{max: n, rings: make(map[domain.HouseholdID][]string)}
 }
 
-func (r *debugRing) add(body []byte) {
+func (r *debugRings) add(hh domain.HouseholdID, body []byte) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.items = append(r.items, string(body))
-	if len(r.items) > r.max {
-		r.items = r.items[len(r.items)-r.max:]
+	items := append(r.rings[hh], string(body))
+	if len(items) > r.max {
+		items = items[len(items)-r.max:]
 	}
+	r.rings[hh] = items
 }
 
-func (r *debugRing) bodies() []string {
+func (r *debugRings) bodies(hh domain.HouseholdID) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]string, len(r.items))
-	copy(out, r.items)
+	items := r.rings[hh]
+	out := make([]string, len(items))
+	copy(out, items)
 	return out
 }
 
@@ -482,7 +499,7 @@ func bucketUTC(t time.Time) time.Time {
 	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), minute, 0, 0, time.UTC)
 }
 
-func parseHomeID(body []byte) (string, bool) {
+func parseHomeID(log *slog.Logger, body []byte) (string, bool) {
 	var top any
 	if err := json.Unmarshal(body, &top); err != nil {
 		return "", false
@@ -495,7 +512,7 @@ func parseHomeID(body []byte) (string, bool) {
 		if hm, ok := homes[0].(map[string]any); ok {
 			if id := stringifyID(hm["id"]); id != "" {
 				if len(homes) > 1 {
-					slog.Info("tado me listed multiple homes; using the first",
+					log.Info("tado me listed multiple homes; using the first",
 						"op", "tado_me",
 						"home_count", len(homes),
 					)
@@ -512,28 +529,28 @@ func parseHomeID(body []byte) (string, bool) {
 	return "", false
 }
 
-func parseRoomsBody(body []byte, observedAt time.Time) []climate.RoomClimate {
+func parseRoomsBody(log *slog.Logger, body []byte, observedAt time.Time) []climate.RoomClimate {
 	if len(body) == 0 {
-		slog.Warn("tado rooms response empty", "op", "tado_rooms")
+		log.Warn("tado rooms response empty", "op", "tado_rooms")
 		return nil
 	}
 	var top any
 	if err := json.Unmarshal(body, &top); err != nil {
-		slog.Warn("tado rooms body is not json", "op", "tado_rooms", "body_bytes", len(body))
+		log.Warn("tado rooms body is not json", "op", "tado_rooms", "body_bytes", len(body))
 		return nil
 	}
 	items := roomItems(top)
 	if items == nil {
-		slog.Warn("tado rooms response had unexpected shape", "op", "tado_rooms", "body_bytes", len(body))
+		log.Warn("tado rooms response had unexpected shape", "op", "tado_rooms", "body_bytes", len(body))
 		return nil
 	}
 	if len(items) == 0 {
-		slog.Info("tado rooms list empty", "op", "tado_rooms")
+		log.Info("tado rooms list empty", "op", "tado_rooms")
 		return []climate.RoomClimate{}
 	}
 	out := make([]climate.RoomClimate, 0, len(items))
 	for _, item := range items {
-		if rc, ok := parseOneRoom(item, observedAt); ok {
+		if rc, ok := parseOneRoom(log, item, observedAt); ok {
 			out = append(out, rc)
 		}
 	}
@@ -554,15 +571,15 @@ func roomItems(top any) []any {
 	return nil
 }
 
-func parseOneRoom(item any, observedAt time.Time) (climate.RoomClimate, bool) {
+func parseOneRoom(log *slog.Logger, item any, observedAt time.Time) (climate.RoomClimate, bool) {
 	m, ok := item.(map[string]any)
 	if !ok {
-		slog.Info("tado room skipped: not an object", "op", "tado_rooms")
+		log.Info("tado room skipped: not an object", "op", "tado_rooms")
 		return climate.RoomClimate{}, false
 	}
 	id := firstID(m, "id", "roomId", "room_id")
 	if id == "" {
-		slog.Info("tado room skipped: missing id", "op", "tado_rooms")
+		log.Info("tado room skipped: missing id", "op", "tado_rooms")
 		return climate.RoomClimate{}, false
 	}
 	name := firstString(m, "name", "roomName", "room_name")
@@ -592,11 +609,11 @@ func parseOneRoom(item any, observedAt time.Time) (climate.RoomClimate, bool) {
 		[]string{"humidity"},
 	)
 	if !hasTemp || !hasHum {
-		slog.Info("tado room skipped: no usable sensor reading", "op", "tado_rooms", "room_id", id)
+		log.Info("tado room skipped: no usable sensor reading", "op", "tado_rooms", "room_id", id)
 		return climate.RoomClimate{}, false
 	}
 	if temp < minTempC || temp > maxTempC || hum < minHumidity || hum > maxHumidity {
-		slog.Info("tado room skipped: sensor fault",
+		log.Info("tado room skipped: sensor fault",
 			"op", "tado_rooms",
 			"room_id", id,
 			"temp_c", temp,

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/google/uuid"
 )
 
@@ -22,7 +23,7 @@ import (
 // clock dependency. Every call gets a fresh key, matching a manual "send a
 // test" action: it should always actually send, never get silently
 // deduped against a previous test run in the same second.
-func RunSendTestDigest(ctx context.Context, notifier Notifier, baseURL string, nowFunc func() time.Time) error {
+func RunSendTestDigest(ctx context.Context, notifier Notifier, hh domain.HouseholdID, baseURL string, nowFunc func() time.Time) error {
 	if nowFunc == nil {
 		nowFunc = time.Now
 	}
@@ -32,8 +33,8 @@ func RunSendTestDigest(ctx context.Context, notifier Notifier, baseURL string, n
 		Task:      "water",
 		Summary:   "This is a test message from plantation send-test-digest; no real plant is due.",
 	}})
-	msg.Title = "Plantation test digest"
+	msg.Title = "Sillgrove test digest"
 
 	dedupeKey := fmt.Sprintf("test:%d", nowFunc().Unix())
-	return notifier.SendOnce(ctx, dedupeKey, "ops", msg)
+	return notifier.SendOnce(ctx, hh, dedupeKey, "ops", msg)
 }

@@ -1,9 +1,10 @@
-# Deploying Plantation
+# Deploying Sillgrove
 
 This directory holds the Helm chart (`chart/`) and the ArgoCD `Application`
 (`argocd/application.yaml`) that keeps it synced. See `SPEC.md` §14/§15 for the
 deployment contract this chart implements, and `PLAN.md` ("Before the first
-deploy") for where this list comes from.
+deploy") for where this list comes from. The chart, image, namespace and every
+`PLANTATION_` variable keep the name `plantation` (SPEC §1, "Name").
 
 ## Values that must be supplied on the cluster
 
@@ -126,6 +127,154 @@ lives only in the database and its backups. Do not restore a subset of tables th
 And this procedure has not been exercised
 on this cluster; the first run is the test, so do it deliberately rather than during an
 incident.
+
+### Rehearsing a migration on a copy
+
+Before a migration that rewrites existing rows reaches the live database, run it on a
+copy first: dump the live database, restore it into a throwaway Postgres, boot the new
+binary against the copy, and compare. Migration `0006` (households) was the first to
+need it. Taking the dump is a read of production; nothing on the cluster changes.
+
+The copy holds the household's plants, its coordinates and its Tado link, so it never
+goes into the compose Postgres, which `compose.yaml` publishes on every interface with
+the password README.md prints. It goes into a container of its own that listens on
+127.0.0.1 only, keeps its data in memory, has a password made for the run, and is gone
+once stopped. Its image matches the live server's major: the cluster's `backup.image`.
+
+The three token columns are replaced by a hash of themselves in the transaction that
+restores the dump, so no connection ever sees a live token. Tado's refresh tokens rotate
+(SPEC §10.2), and a refresh from the copy would otherwise spend the token the live
+deployment still holds and break its link. The binary still boots with Tado disabled,
+and with no Discord webhook, because a digest from the copy would post to the real
+channel. Indoor due dates still compare, because they come from the stored samples.
+
+From the repository root, with `kubectl` pointed at the cluster:
+
+```sh
+# 1. A private directory outside the repository, and a loopback-only Postgres whose data
+#    lives in memory. pg_isready over TCP waits out the image's socket-only init server.
+export R=$(mktemp -d) && chmod 700 "$R"
+PGPW=$(openssl rand -hex 24)
+IMAGE=postgres:19   # the live server's major, as the cluster's backup.image
+docker run -d --rm --name sillgrove-rehearsal -p 127.0.0.1:55432:5432 \
+  --tmpfs /var/lib/postgresql -e POSTGRES_USER=plantation -e POSTGRES_DB=rehearsal \
+  -e POSTGRES_PASSWORD="$PGPW" "$IMAGE"
+until docker exec sillgrove-rehearsal pg_isready -h 127.0.0.1 -U plantation -d rehearsal -q; do sleep 1; done
+psq() { docker exec -i sillgrove-rehearsal psql -U plantation -d rehearsal -XAt -v ON_ERROR_STOP=1 "$@"; }
+
+# 2. Dump the live database, as plain SQL so the scrub can join the restore's transaction.
+P=$(kubectl -n plantation get pod -l cnpg.io/cluster=plantation,cnpg.io/instanceRole=primary -o name)
+kubectl -n plantation exec "$P" -c postgres -- \
+  pg_dump -d plantation --no-owner --no-privileges > "$R/live.sql"
+
+# 3. Restore and scrub in one transaction. The dump empties search_path, hence public.
+{ cat "$R/live.sql"; echo "UPDATE public.tado_token SET
+    access_token = encode(sha256(convert_to(access_token, 'UTF8')), 'hex'),
+    refresh_token = encode(sha256(convert_to(refresh_token, 'UTF8')), 'hex'),
+    previous_refresh_token = encode(sha256(convert_to(previous_refresh_token, 'UTF8')), 'hex');"
+} | psq -q --single-transaction > /dev/null
+psq -c "SELECT count(*) FROM tado_token WHERE refresh_token !~ '^[0-9a-f]{64}$'"   # 0
+```
+
+In a second terminal, hold the copy's scheduler lock (`schedulerLockKey` in
+`internal/scheduler/lock.go`) and leave the session open. The binary then serves HTTP
+only, so no tick can purge old telemetry, refresh the weather or build a digest before
+the comparisons are taken:
+
+```sh
+docker exec -it sillgrove-rehearsal psql -U plantation -d rehearsal \
+  -c 'SELECT pg_advisory_lock(1347178067)' -c '\prompt "lock held, Enter releases it " x'
+```
+
+Back in the first terminal:
+
+```sh
+# 4. Before: row counts, and a fingerprint of the scrubbed Tado row.
+COUNTS="SELECT 'plants', count(*) FROM plants
+  UNION ALL SELECT 'care_events', count(*) FROM care_events
+  UNION ALL SELECT 'care_tasks', count(*) FROM care_tasks
+  UNION ALL SELECT 'notifications', count(*) FROM notifications
+  UNION ALL SELECT 'room_climate_samples', count(*) FROM room_climate_samples"
+TADO="SELECT count(*), md5(string_agg(row(access_token, access_expires_at, refresh_token,
+  previous_refresh_token, refresh_obtained_at, home_id, state, updated_at)::text, ''))
+  FROM tado_token"
+psq -c "$COUNTS" > "$R/counts-before"
+psq -c "$TADO" > "$R/tado-before"
+psq -c 'SELECT max(version) FROM schema_migrations'
+
+# 5. Boot this branch's binary on the copy. env -i leaves the Discord webhook and the
+#    OpenAI key unset; Tado is off. Timezone and digest hour are the cluster's config.tz
+#    and config.digestHour. The coordinates come back from the copy's weather cache, so
+#    outdoor plants see the live weather, and nothing prints them.
+LOC=$(psq -c 'SELECT location_key FROM weather_daily GROUP BY 1 ORDER BY max(fetched_at) DESC LIMIT 1')
+go build -o "$R/plantation" ./cmd/plantation
+env -i PATH="$PATH" \
+  PLANTATION_DATABASE_URL="postgres://plantation:$PGPW@127.0.0.1:55432/rehearsal" \
+  PLANTATION_HTTP_ADDR=127.0.0.1:18081 PLANTATION_BASE_URL=http://localhost:18081 \
+  PLANTATION_TZ=Europe/London PLANTATION_DIGEST_HOUR=9 \
+  PLANTATION_LATITUDE="${LOC%,*}" PLANTATION_LONGITUDE="${LOC#*,}" \
+  PLANTATION_TADO_ENABLED=false \
+  "$R/plantation" serve > "$R/serve.log" 2>&1 &
+SERVE=$!
+# Wait for "database ready" and "scheduler lock not acquired" in $R/serve.log; its first
+# line must say "tado_enabled":false and "discord_configured":false.
+
+# 6. After: counts equal, the Tado row unchanged, one household, owning the Tado row.
+psq -c "$COUNTS" > "$R/counts-after" && diff "$R/counts-before" "$R/counts-after" && echo counts equal
+psq -c "$TADO" > "$R/tado-after" && cmp -s "$R/tado-before" "$R/tado-after" && echo tado row unchanged
+psq -c 'SELECT max(version) FROM schema_migrations'
+psq -c 'SELECT id, name FROM households'
+psq -c 'SELECT household_id, state FROM tado_token'
+
+# 7. Every plant's due dates against the live instance, the same day. GETs only.
+kubectl -n plantation port-forward svc/plantation 18080:80 > /dev/null &
+PF=$!
+due() { curl -fsS "http://localhost:$1/plants/$2" | grep -E 'class="(kind|summary|meta)"' | sed 's/<[^>]*>//g; s/^ *//'; }
+for id in $(psq -c 'SELECT id FROM plants ORDER BY name, id'); do
+  echo "== $id"; due 18080 "$id"
+done > "$R/due-live"
+for id in $(psq -c 'SELECT id FROM plants ORDER BY name, id'); do
+  echo "== $id"; due 18081 "$id"
+done > "$R/due-copy"
+diff "$R/due-live" "$R/due-copy" && echo due dates match
+```
+
+Then release the lock (Enter in the second terminal), restart the binary the same way,
+and let one tick run: Settings → Diagnostics on port 18081 shows a last tick, `$R/serve.log`
+shows no `scheduler activity failed` and no `scheduler skipped household activities`,
+and the `notifications` count is unchanged, because the copy's notifier is a no-op.
+
+Clean up, whatever the outcome:
+
+```sh
+kill "$SERVE" "$PF"
+docker stop sillgrove-rehearsal   # --rm and --tmpfs: the copy goes with it
+rm -rf "$R"
+```
+
+Any difference in counts, the Tado row or a due date is explained before the migration
+ships. The live instance keeps sampling Tado and refreshing the weather after the dump,
+which can move a borderline due date, so take the dump and step 7 close together.
+
+### After the real rollout
+
+Check on the live instance, never selecting a token column:
+
+```sh
+P=$(kubectl -n plantation get pod -l cnpg.io/cluster=plantation,cnpg.io/instanceRole=primary -o name)
+lq() { kubectl -n plantation exec "$P" -c postgres -- psql -d plantation -XAt -c "$1"; }
+```
+
+- **The first Tado token refresh succeeds.** Access tokens are short-lived, so it runs
+  within minutes. `kubectl -n plantation logs deploy/plantation | grep '"activity":"tado_token"'`
+  prints nothing, and `lq 'SELECT household_id, state, refresh_obtained_at FROM tado_token'`
+  shows the default household, `linked`, and a `refresh_obtained_at` after the rollout. A
+  `needs_reauth` here means the migration lost the link: re-link from Settings → Tado.
+- **The next morning's digest arrives once.** One message in the channel after
+  `config.digestHour`, and
+  `lq "SELECT household_id, status, attempts FROM notifications WHERE dedupe_key = 'digest:$(date +%F)'"`
+  shows one row under the default household, `sent` (or `skipped` on a day with nothing
+  due, when no message is expected).
 
 ## Notes
 

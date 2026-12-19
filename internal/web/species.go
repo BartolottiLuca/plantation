@@ -86,10 +86,10 @@ func (s *Server) draftingEnabled() bool {
 	return !noop
 }
 
-func (s *Server) speciesList(w http.ResponseWriter, r *http.Request) {
+func (s *Server) speciesList(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
 	all, err := s.Species.List(r.Context())
 	if err != nil {
-		s.internal(w, "listing species", err)
+		s.internal(w, hh, "listing species", err)
 		return
 	}
 	rows := make([]speciesListRow, 0, len(all))
@@ -104,7 +104,7 @@ func (s *Server) speciesList(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	sort.Slice(rows, func(i, j int) bool { return strings.ToLower(rows[i].CommonName) < strings.ToLower(rows[j].CommonName) })
-	s.render(w, http.StatusOK, "species_list.html", speciesListData{page: s.page(r, "species"), Species: rows})
+	s.render(w, http.StatusOK, "species_list.html", speciesListData{page: s.page(r, hh, "species"), Species: rows})
 }
 
 func originLabel(o domain.SpeciesOrigin) string {
@@ -116,12 +116,12 @@ func originLabel(o domain.SpeciesOrigin) string {
 	}
 }
 
-func (s *Server) newSpeciesGET(w http.ResponseWriter, r *http.Request) {
+func (s *Server) newSpeciesGET(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
 	q := r.URL.Query()
 	if q.Get("manual") == "1" || !s.draftingEnabled() {
 		f := blankSpeciesForm()
 		f.CommonName = strings.TrimSpace(q.Get("name"))
-		s.renderSpeciesForm(w, r, http.StatusOK, speciesFormData{
+		s.renderSpeciesForm(w, r, hh, http.StatusOK, speciesFormData{
 			Heading:  "Add a species",
 			Action:   "/species/new",
 			Submit:   "Add species",
@@ -131,12 +131,12 @@ func (s *Server) newSpeciesGET(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, http.StatusOK, "species_ask.html", askData{
-		page: s.page(r, "add"),
+		page: s.page(r, hh, "add"),
 		Name: strings.TrimSpace(q.Get("name")),
 	})
 }
 
-func (s *Server) draftPOST(w http.ResponseWriter, r *http.Request) {
+func (s *Server) draftPOST(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
 	if !s.draftingEnabled() {
 		s.redirect(w, r, "/species/new?manual=1")
 		return
@@ -146,20 +146,20 @@ func (s *Server) draftPOST(w http.ResponseWriter, r *http.Request) {
 		LabelText: strings.TrimSpace(r.FormValue("label_text")),
 		Notes:     strings.TrimSpace(r.FormValue("notes")),
 	}
-	ask := askData{page: s.page(r, "add"), Name: req.Name, LabelText: req.LabelText, Notes: req.Notes}
+	ask := askData{page: s.page(r, hh, "add"), Name: req.Name, LabelText: req.LabelText, Notes: req.Notes}
 	if err := req.Validate(); err != nil {
 		ask.Error = capitalise(err.Error()) + "."
 		s.render(w, http.StatusBadRequest, "species_ask.html", ask)
 		return
 	}
-	if !s.draftLimit.allow(s.Clock.Now()) {
+	if !s.draftLimit.allow(hh, s.Clock.Now()) {
 		ask.Error = "That is a lot of drafts for one hour. Try again a little later, or fill the species in by hand."
 		s.render(w, http.StatusTooManyRequests, "species_ask.html", ask)
 		return
 	}
-	id, err := s.drafts.start(s.Clock.Now(), req, s.draftAndSave(req))
+	id, err := s.drafts.start(s.Clock.Now(), hh, req, s.draftAndSave(hh, req))
 	if err != nil {
-		s.internal(w, "starting species draft", err)
+		s.internal(w, hh, "starting species draft", err)
 		return
 	}
 	s.redirect(w, r, "/drafts/"+id)
@@ -176,7 +176,7 @@ var errSaveFailed = errors.New("saving the drafted species failed")
 // store it straight away. A draft is not shown for confirmation first; it is
 // only shown when it cannot be stored as it is (problems that survived the
 // model's correction round), and an existing species is never overwritten.
-func (s *Server) draftAndSave(req species.Request) func(context.Context) draftOutcome {
+func (s *Server) draftAndSave(hh domain.HouseholdID, req species.Request) func(context.Context) draftOutcome {
 	drafter, repo := s.Drafter, s.Species
 	return func(ctx context.Context) draftOutcome {
 		res, err := drafter.Draft(ctx, req)
@@ -192,7 +192,7 @@ func (s *Server) draftAndSave(req species.Request) func(context.Context) draftOu
 		err = repo.Create(ctx, res.Species)
 		switch {
 		case err == nil:
-			slog.Info("drafted species saved", "slug", res.Species.Slug, "model", res.Model)
+			slog.Info("drafted species saved", "household_id", hh.String(), "slug", res.Species.Slug, "model", res.Model)
 			return draftOutcome{State: draftSaved, Result: res}
 		case errors.Is(err, store.ErrConflict):
 			existing, gerr := repo.Get(ctx, res.Species.Slug)
@@ -201,7 +201,7 @@ func (s *Server) draftAndSave(req species.Request) func(context.Context) draftOu
 			}
 			err = gerr
 		}
-		slog.Error("saving drafted species", "slug", res.Species.Slug, "err", err)
+		slog.Error("saving drafted species", "household_id", hh.String(), "slug", res.Species.Slug, "err", err)
 		return draftOutcome{State: draftFailed, Err: fmt.Errorf("%w: %w", errSaveFailed, err)}
 	}
 }
@@ -213,8 +213,8 @@ func capitalise(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
-func (s *Server) draftGET(w http.ResponseWriter, r *http.Request) {
-	job, ok := s.drafts.get(r.PathValue("id"))
+func (s *Server) draftGET(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+	job, ok := s.drafts.get(hh, r.PathValue("id"))
 	if !ok {
 		s.notFound(w)
 		return
@@ -230,7 +230,7 @@ func (s *Server) draftGET(w http.ResponseWriter, r *http.Request) {
 	}
 	switch job.State {
 	case draftPending:
-		data := draftStatusData{page: s.page(r, "add"), ID: job.ID, Name: job.Request.Name}
+		data := draftStatusData{page: s.page(r, hh, "add"), ID: job.ID, Name: job.Request.Name}
 		if isHTMX(r) {
 			s.renderPartial(w, http.StatusOK, "species_drafting.html", "draft-pending", data)
 			return
@@ -239,18 +239,18 @@ func (s *Server) draftGET(w http.ResponseWriter, r *http.Request) {
 	case draftSaved:
 		s.redirect(w, r, savedDest(job.Result.Species.Slug))
 	case draftNeedsReview:
-		s.renderReview(w, r, job)
+		s.renderReview(w, r, hh, job)
 	case draftExists:
 		s.render(w, http.StatusOK, "species_drafting.html", draftStatusData{
-			page:     s.page(r, "add"),
+			page:     s.page(r, hh, "add"),
 			ID:       job.ID,
 			Name:     job.Request.Name,
 			Existing: job.Existing,
 		})
 	default:
-		slog.Warn("species draft failed", "err", job.Err)
+		slog.Warn("species draft failed", "household_id", hh.String(), "err", job.Err)
 		s.render(w, http.StatusOK, "species_drafting.html", draftStatusData{
-			page:    s.page(r, "add"),
+			page:    s.page(r, hh, "add"),
 			ID:      job.ID,
 			Name:    job.Request.Name,
 			Failed:  true,
@@ -288,7 +288,7 @@ func draftFailureMessage(err error) string {
 	}
 }
 
-func (s *Server) renderReview(w http.ResponseWriter, r *http.Request, job draftJob) {
+func (s *Server) renderReview(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID, job draftJob) {
 	res := job.Result
 	f := speciesFormFromDraft(res)
 	info := &draftInfo{
@@ -300,7 +300,7 @@ func (s *Server) renderReview(w http.ResponseWriter, r *http.Request, job draftJ
 		Model:        res.Model,
 		Retried:      res.Retried,
 	}
-	s.renderSpeciesForm(w, r, http.StatusOK, speciesFormData{
+	s.renderSpeciesForm(w, r, hh, http.StatusOK, speciesFormData{
 		Heading: "Review the drafted species",
 		Action:  "/species/new",
 		Submit:  "Save species",
@@ -309,7 +309,7 @@ func (s *Server) renderReview(w http.ResponseWriter, r *http.Request, job draftJ
 	})
 }
 
-func (s *Server) createSpeciesPOST(w http.ResponseWriter, r *http.Request) {
+func (s *Server) createSpeciesPOST(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
 	f := parseSpeciesForm(r)
 	sp, rows := f.build()
 	recomputed := f.reconcileIntervals(&sp)
@@ -321,12 +321,12 @@ func (s *Server) createSpeciesPOST(w http.ResponseWriter, r *http.Request) {
 	}
 	if !f.ok() {
 		data.Form = f
-		s.renderSpeciesForm(w, r, http.StatusBadRequest, data)
+		s.renderSpeciesForm(w, r, hh, http.StatusBadRequest, data)
 		return
 	}
 	if recomputed {
 		data.Form = f
-		s.renderSpeciesForm(w, r, http.StatusOK, data)
+		s.renderSpeciesForm(w, r, hh, http.StatusOK, data)
 		return
 	}
 
@@ -337,27 +337,27 @@ func (s *Server) createSpeciesPOST(w http.ResponseWriter, r *http.Request) {
 			if gerr == nil {
 				f.Errors["slug"] = "A species with this slug already exists."
 				data.Form, data.Collision = f, &existing
-				s.renderSpeciesForm(w, r, http.StatusConflict, data)
+				s.renderSpeciesForm(w, r, hh, http.StatusConflict, data)
 				return
 			}
 		}
-		s.internal(w, "creating species", err)
+		s.internal(w, hh, "creating species", err)
 		return
 	}
 	s.redirect(w, r, "/plants/new?species="+queryEscape(sp.Slug))
 }
 
-func (s *Server) editSpeciesGET(w http.ResponseWriter, r *http.Request) {
+func (s *Server) editSpeciesGET(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
 	sp, err := s.Species.Get(r.Context(), r.PathValue("slug"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.notFound(w)
 			return
 		}
-		s.internal(w, "loading species", err)
+		s.internal(w, hh, "loading species", err)
 		return
 	}
-	s.renderSpeciesForm(w, r, http.StatusOK, editData(sp, speciesFormFrom(sp, true)))
+	s.renderSpeciesForm(w, r, hh, http.StatusOK, editData(sp, speciesFormFrom(sp, true)))
 }
 
 func editData(sp domain.Species, f speciesForm) speciesFormData {
@@ -370,14 +370,14 @@ func editData(sp domain.Species, f speciesForm) speciesFormData {
 	}
 }
 
-func (s *Server) editSpeciesPOST(w http.ResponseWriter, r *http.Request) {
+func (s *Server) editSpeciesPOST(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
 	current, err := s.Species.Get(r.Context(), r.PathValue("slug"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.notFound(w)
 			return
 		}
-		s.internal(w, "loading species", err)
+		s.internal(w, hh, "loading species", err)
 		return
 	}
 	f := parseSpeciesForm(r)
@@ -388,11 +388,11 @@ func (s *Server) editSpeciesPOST(w http.ResponseWriter, r *http.Request) {
 
 	data := editData(current, f)
 	if !f.ok() {
-		s.renderSpeciesForm(w, r, http.StatusBadRequest, data)
+		s.renderSpeciesForm(w, r, hh, http.StatusBadRequest, data)
 		return
 	}
 	if recomputed {
-		s.renderSpeciesForm(w, r, http.StatusOK, data)
+		s.renderSpeciesForm(w, r, hh, http.StatusOK, data)
 		return
 	}
 	if err := s.Species.Update(r.Context(), sp); err != nil {
@@ -400,18 +400,18 @@ func (s *Server) editSpeciesPOST(w http.ResponseWriter, r *http.Request) {
 			s.notFound(w)
 			return
 		}
-		s.internal(w, "updating species", err)
+		s.internal(w, hh, "updating species", err)
 		return
 	}
 	s.redirect(w, r, "/species")
 }
 
-func (s *Server) renderSpeciesForm(w http.ResponseWriter, r *http.Request, status int, d speciesFormData) {
+func (s *Server) renderSpeciesForm(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID, status int, d speciesFormData) {
 	nav := "add"
 	if d.Edit {
 		nav = "species"
 	}
-	d.page = s.page(r, nav)
+	d.page = s.page(r, hh, nav)
 	d.Kinds = catalog.SpeciesTaskKinds()
 	d.Substrates = []domain.SubstrateKind{domain.Peat, domain.Cactus, domain.Coir}
 	if d.Form.Errors == nil {
