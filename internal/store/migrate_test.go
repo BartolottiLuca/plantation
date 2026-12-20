@@ -483,11 +483,11 @@ func TestHouseholdsMigrationOverASeededDatabaseKeepsEverything(t *testing.T) {
 		VALUES ('monstera-deliciosa', 'Monstera', 'Monstera deliciosa', 0.7, 'peat', 0.5, 9, 4, 21, 12);
 		INSERT INTO species_tasks (species_slug, slug, kind, label, interval_days, sort_order)
 		VALUES ('monstera-deliciosa', 'feed', 'fertilize', 'Feed', 28, 0);
-		INSERT INTO plants (id, name, species_slug, location, place, tado_room_id, pot_diameter_cm, notes)
+		INSERT INTO plants (id, name, species_slug, location, place, tado_room_id, pot_diameter_cm, notes, acquired_at)
 		VALUES ('11111111-1111-1111-1111-111111111111', 'Hallway Monstera', 'monstera-deliciosa',
-				'indoor', 'hall', '1', 18, 'by the door'),
+				'indoor', 'hall', '1', 18, 'by the door', '2025-02-01 10:00Z'),
 			('22222222-2222-2222-2222-222222222222', 'Bed Monstera', 'monstera-deliciosa',
-				'outdoor', 'front bed', NULL, NULL, '');
+				'outdoor', 'front bed', NULL, NULL, '', '2025-04-01 10:00Z');
 		INSERT INTO care_events (plant_id, kind, task_slug, done_at, note, source, voided_at)
 		VALUES ('11111111-1111-1111-1111-111111111111', 'water', 'water', '2026-09-01 09:00Z', 'soaked', 'web', NULL),
 			('11111111-1111-1111-1111-111111111111', 'prune', NULL, '2025-03-01 09:00Z', '', 'cli', NULL),
@@ -582,5 +582,61 @@ func TestHouseholdsMigrationOverASeededDatabaseKeepsEverything(t *testing.T) {
 	}
 	if again, err := NewNotificationRepo(pool).Claim(ctx, home, "digest:2026-09-11", "digest"); err != nil || again {
 		t.Errorf("re-claiming a migrated key = %v, %v; want false", again, err)
+	}
+}
+
+// Before 0007 nothing set acquired_at, so a plant with no logged care never
+// came due. 0007 dates each such plant from the day it was added, and leaves
+// every other column, and any acquired_at already set, alone.
+func TestAcquiredAtBackfillDatesPlantsFromWhenTheyWereAdded(t *testing.T) {
+	pool := openFreshDB(t)
+	ctx := context.Background()
+	applyMigrationsThrough(t, pool, "0006_households.sql")
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO species (slug, common_name, scientific_name, kc, substrate, mad,
+			base_interval_days, min_interval_days, max_interval_days, min_temp_c)
+		VALUES ('monstera-deliciosa', 'Monstera', 'Monstera deliciosa', 0.7, 'peat', 0.5, 9, 4, 21, 12)`); err != nil {
+		t.Fatalf("seeding a species at 0006: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO plants (id, household_id, name, species_slug, location, pot_diameter_cm,
+			acquired_at, created_at, updated_at)
+		VALUES ('11111111-1111-1111-1111-111111111111', $1, 'Never logged', 'monstera-deliciosa',
+				'indoor', 18, NULL, '2026-03-02 21:15Z', '2026-05-01 08:00Z'),
+			('22222222-2222-2222-2222-222222222222', $1, 'Already dated', 'monstera-deliciosa',
+				'indoor', 18, '2025-11-30 10:00Z', '2026-03-02 21:15Z', '2026-05-01 08:00Z')`,
+		uuid.UUID(home)); err != nil {
+		t.Fatalf("seeding plants at 0006: %v", err)
+	}
+	rest := `SELECT jsonb_agg(to_jsonb(r) - 'acquired_at' ORDER BY r.id)::text FROM plants r`
+	var before string
+	if err := pool.QueryRow(ctx, rest).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate over a database seeded at 0006: %v", err)
+	}
+
+	want := map[string]time.Time{
+		"11111111-1111-1111-1111-111111111111": time.Date(2026, time.March, 2, 21, 15, 0, 0, time.UTC),
+		"22222222-2222-2222-2222-222222222222": time.Date(2025, time.November, 30, 10, 0, 0, 0, time.UTC),
+	}
+	for id, at := range want {
+		var got *time.Time
+		if err := pool.QueryRow(ctx, `SELECT acquired_at FROM plants WHERE id = $1`, id).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got == nil || !got.Equal(at) {
+			t.Errorf("plant %s acquired_at = %v, want %s", id, got, at)
+		}
+	}
+	var after string
+	if err := pool.QueryRow(ctx, rest).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Errorf("0007 changed more than acquired_at\nbefore: %s\nafter:  %s", before, after)
 	}
 }

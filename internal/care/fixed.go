@@ -8,11 +8,12 @@ import (
 )
 
 // ScheduleFixed applies §7.7: a fixed interval plus optional active months,
-// with no physics. task carries the identity (Slug, Kind, Label) and the
+// with no physics, counted from the task's last event or else from the day
+// the plant was added. task carries the identity (Slug, Kind, Label) and the
 // interval/months to apply — the caller (ScheduleAll) has already applied any
 // per-plant interval override before calling this.
-func ScheduleFixed(task domain.SpeciesTask, events []domain.CareEvent, today domain.Date) (Due, Explanation) {
-	start := today
+func ScheduleFixed(task domain.SpeciesTask, acquiredAt *time.Time, events []domain.CareEvent, today domain.Date) (Due, Explanation) {
+	start := addedOn(acquiredAt, today)
 	if e, ok := lastTaskEvent(events, task); ok {
 		start = civilDate(e.DoneAt)
 	}

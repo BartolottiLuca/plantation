@@ -60,6 +60,13 @@
     {{with fieldErr .Form.Errors "pot_diameter_cm"}}<span class="error">{{.}}</span>{{end}}
   </label>
 
+  {{if .New}}
+  <label for="last_watered">Last watered
+    <input id="last_watered" name="last_watered" type="date" min="{{.OldestLastWatered}}" max="{{.Today}}" value="{{.Form.LastWatered}}">
+    {{with fieldErr .Form.Errors "last_watered"}}<span class="error">{{.}}</span>{{else}}<span class="meta">Watering reminders count from this day; empty means today.</span>{{end}}
+  </label>
+  {{end}}
+
   <fieldset>
     <legend>Exposure</legend>
     <label class="choice"><input type="radio" name="f_exposure" value="1.0" {{checked .Form.FExposure "1.0"}}> Sheltered (1.0)</label>

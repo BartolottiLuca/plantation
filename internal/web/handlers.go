@@ -63,6 +63,10 @@ type formData struct {
 	Rooms         []climate.RoomClimate
 	UseRoomSelect bool
 	AdvancedOpen  bool
+	// New is the add form; after that, a watering is logged from the plant page.
+	New               bool
+	Today             string
+	OldestLastWatered string
 	// Drafted is a species just added from an AI draft without review; the form
 	// says so and links to it.
 	Drafted *domain.Species
@@ -120,7 +124,7 @@ func (s *Server) listPlants(w http.ResponseWriter, r *http.Request, hh domain.Ho
 }
 
 func (s *Server) newPlantGET(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
-	f := blankForm()
+	f := blankForm(s.today())
 	var drafted *domain.Species
 	// Arriving from "add a species": select it. Where this plant lives is asked
 	// here, on the plant, because the species does not decide it.
@@ -137,8 +141,10 @@ func (s *Server) newPlantGET(w http.ResponseWriter, r *http.Request, hh domain.H
 
 func (s *Server) newPlantPOST(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
 	f := parsePlantForm(r)
-	p := domain.Plant{Active: true}
+	now := s.Clock.Now()
+	p := domain.Plant{Active: true, AcquiredAt: &now}
 	f.apply(&p)
+	watered := f.lastWatered(domain.TodayIn(now, s.loc()), s.loc())
 	s.bindSoleTadoRoom(r.Context(), hh, &p)
 	if err := s.checkSpecies(r.Context(), &f, true, ""); err != nil {
 		s.internal(w, hh, "loading species", err)
@@ -153,6 +159,19 @@ func (s *Server) newPlantPOST(w http.ResponseWriter, r *http.Request, hh domain.
 	if err != nil {
 		s.internal(w, hh, "creating plant", err)
 		return
+	}
+	if watered != nil {
+		slug := domain.WaterSlug
+		if _, err := s.Events.Add(r.Context(), hh, domain.CareEvent{
+			PlantID:  created.ID,
+			Kind:     domain.Water,
+			TaskSlug: &slug,
+			DoneAt:   *watered,
+			Source:   "web",
+		}); err != nil {
+			s.internal(w, hh, "logging last watering", err)
+			return
+		}
 	}
 	s.redirect(w, r, "/plants/"+created.ID.String())
 }
@@ -344,17 +363,21 @@ func (s *Server) renderFormWith(w http.ResponseWriter, r *http.Request, hh domai
 	if plantID != "" {
 		nav = "plants"
 	}
+	today := s.today()
 	s.render(w, status, "form.html", formData{
-		page:          s.page(r, hh, nav),
-		Heading:       heading,
-		Action:        action,
-		Submit:        submit,
-		Form:          f,
-		Species:       species,
-		Rooms:         rooms,
-		UseRoomSelect: len(rooms) > 1,
-		AdvancedOpen:  f.advancedOpen(),
-		Drafted:       drafted,
+		page:              s.page(r, hh, nav),
+		Heading:           heading,
+		Action:            action,
+		Submit:            submit,
+		Form:              f,
+		Species:           species,
+		Rooms:             rooms,
+		UseRoomSelect:     len(rooms) > 1,
+		AdvancedOpen:      f.advancedOpen(),
+		Drafted:           drafted,
+		New:               plantID == "",
+		Today:             today.String(),
+		OldestLastWatered: today.AddDays(-lastWateredMaxAgeDays).String(),
 	})
 }
 

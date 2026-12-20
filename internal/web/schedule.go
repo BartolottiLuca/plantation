@@ -15,8 +15,7 @@ import (
 
 const upcomingHorizonDays = 7
 
-// historyFrom is used when a plant has no acquired_at so SinceDate still
-// returns the full log. There is no list-all-events store method.
+// The whole log, as there is no list-all-events method; not acquired_at, which "Last watered" predates.
 var historyFrom = domain.Date{Year: 2000, Month: time.January, Day: 1}
 
 // scheduled is one task a plant owes, carried alongside the plant and species
@@ -337,13 +336,9 @@ func taskLabel(sp domain.Species, e domain.CareEvent) string {
 }
 
 func (s *Server) history(ctx context.Context, hh domain.HouseholdID, p domain.Plant, sp domain.Species) ([]eventView, error) {
-	from := historyFrom
-	if p.AcquiredAt != nil && !p.AcquiredAt.IsZero() {
-		from = domain.TodayIn(*p.AcquiredAt, s.loc())
-	}
 	var all []domain.CareEvent
 	for _, k := range domain.TaskKinds() {
-		ev, err := s.Events.SinceDate(ctx, hh, p.ID, k, from)
+		ev, err := s.Events.SinceDate(ctx, hh, p.ID, k, historyFrom)
 		if err != nil {
 			return nil, fmt.Errorf("listing %s events: %w", k, err)
 		}

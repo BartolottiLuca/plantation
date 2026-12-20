@@ -83,9 +83,10 @@ func TestDashboardHonoursSnooze(t *testing.T) {
 	_, db, mux := testUI(t, func(db *memDB, s *Server) { tasks = newMemTasks(db); s.Tasks = tasks })
 	p := thirstyPlant(t, db)
 
+	waterRow := `id="task-` + p.ID.String() + `-water"`
 	rec := doGET(t, mux, "/")
 	assertStatus(t, rec, http.StatusOK)
-	assertContains(t, rec, "Overdue Monstera")
+	assertContains(t, rec, waterRow)
 
 	// testNow is 2026-09-16; snooze past it.
 	until := domain.Date{Year: 2026, Month: time.October, Day: 1}
@@ -97,7 +98,7 @@ func TestDashboardHonoursSnooze(t *testing.T) {
 
 	rec = doGET(t, mux, "/")
 	assertStatus(t, rec, http.StatusOK)
-	if strings.Contains(rec.Body.String(), "Overdue Monstera") {
+	if strings.Contains(rec.Body.String(), waterRow) {
 		t.Error("snoozed task still shown on the dashboard; dashboard and digest disagree")
 	}
 }
@@ -112,7 +113,7 @@ func TestDashboardHonoursDisabledTask(t *testing.T) {
 		t.Fatalf("Upsert: %v", err)
 	}
 	rec := doGET(t, mux, "/")
-	if strings.Contains(rec.Body.String(), "Overdue Monstera") {
+	if strings.Contains(rec.Body.String(), `id="task-`+p.ID.String()+`-water"`) {
 		t.Error("disabled task still shown on the dashboard")
 	}
 }

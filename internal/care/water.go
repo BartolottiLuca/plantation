@@ -80,8 +80,19 @@ func baseIntervalDue(p Params, start, today domain.Date, minI, maxI int, expl Ex
 	expl.Mode = ModeBaseInterval
 	expl.ClampedBy = clamped
 	due := Due{Kind: domain.Water, On: on, Status: statusOf(on, today)}
-	expl.Summary = waterSummary(expl, due, today)
+	expl.Summary = baseIntervalSummary(n, due, today)
 	return due, expl
+}
+
+func baseIntervalSummary(interval int, due Due, today domain.Date) string {
+	switch due.Status {
+	case StatusDueToday:
+		return fmt.Sprintf("every %d days — due today", interval)
+	case StatusOverdue:
+		return fmt.Sprintf("every %d days — overdue", interval)
+	default:
+		return fmt.Sprintf("every %d days — due in %d days", interval, due.On.Sub(today))
+	}
 }
 
 type envDay struct {
@@ -372,20 +383,6 @@ func evaluateDeferral(p Params, series map[string]envDay, from domain.Date, dNow
 }
 
 func waterSummary(e Explanation, due Due, today domain.Date) string {
-	if e.Mode == ModeBaseInterval {
-		n := due.On.Sub(today)
-		switch due.Status {
-		case StatusDueToday:
-			return fmt.Sprintf("every %d days — due today", intervalOr(due, today))
-		case StatusOverdue:
-			return fmt.Sprintf("every %d days — overdue", intervalOr(due, today))
-		default:
-			if n < 0 {
-				n = 0
-			}
-			return fmt.Sprintf("every %d days — due in %d days", intervalOr(due, today), n)
-		}
-	}
 	if e.Deferred && e.DeferredReason != "" {
 		return e.DeferredReason + " — deferred to " + weekday(due.On)
 	}
@@ -407,12 +404,4 @@ func waterSummary(e Explanation, due Due, today domain.Date) string {
 		}
 		return fmt.Sprintf("deficit %.1f of %.1f mm — due in %d days", e.DeficitMM, e.ThresholdMM, n)
 	}
-}
-
-func intervalOr(due Due, today domain.Date) int {
-	n := due.On.Sub(today)
-	if n < 1 {
-		return 1
-	}
-	return n
 }

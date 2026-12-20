@@ -158,6 +158,11 @@ func startDate(acquiredAt *time.Time, events []domain.CareEvent, kind domain.Tas
 	if e, ok := lastEvent(events, kind); ok {
 		return civilDate(e.DoneAt)
 	}
+	return addedOn(acquiredAt, today)
+}
+
+// Counting from today instead would restart on every read, and the task would never come due.
+func addedOn(acquiredAt *time.Time, today domain.Date) domain.Date {
 	if acquiredAt != nil && !acquiredAt.IsZero() {
 		return civilDate(*acquiredAt)
 	}
