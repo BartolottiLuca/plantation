@@ -24,9 +24,9 @@ Made on 2026-12-15. Each one is settled until someone amends this section.
 |---|---|---|---|
 | 1 | Households | Data is scoped to a household; the scheduler serves every household | The live data sits in the default household and the app behaves as before |
 | 2 | Settings in the database | Timezone, digest hour, location and notification target move from §12's variables to per-household rows | Two households in different timezones each get a correct digest in their own channel |
-| 3 | Sign-in | Google and magic-link sign-in, sessions, sign-up, inviting a partner; catalog writes restricted to the operator; row-level security behind the store's scoping | A stranger signs up and sees only their own data |
+| 3 | Sign-in | Google and magic-link sign-in, sessions, sign-up, inviting a partner; household-private species, with writes to the shared catalog restricted to the operator; row-level security behind the store's scoping | A stranger signs up, sees only their own data, and adds a plant whose species the shared catalog lacks |
 | 4 | API v1 | Schedule, plants, species, care events, task controls and settings as JSON under an OpenAPI spec; care events take a client-generated id so retries are safe | The current UI could be rebuilt from the API alone |
-| 5 | Usable without Tado | Manual room presets as the default indoor climate; a curated seed catalog; household-private species; a drafting quota per household | A new household adds its first plant in two minutes with no Tado and no drafting |
+| 5 | Usable without Tado | Manual room presets as the default indoor climate; a curated seed catalog; a drafting quota per household | A new household adds its first plant in two minutes with no Tado and no drafting |
 | 6 | Web client | The Expo app built for web, to parity with the templates, which are then deleted; the repository is restructured and code identifiers take the new name | The web build is the one in daily use |
 | 7 | Android | Push notifications with a "Watered" action, an offline queue for care events, a due-today widget | A closed test is running on Google Play |
 | 8 | Launch | Production hosting, off-site backups with point-in-time recovery, privacy policy and terms, account deletion and export, sign-up rate limits | Public sign-up is open |
@@ -34,6 +34,12 @@ Made on 2026-12-15. Each one is settled until someone amends this section.
 Phases 1 to 4 are server-only, and each ships to the cluster on its own. A phase gets its
 cards and its SPEC amendment when it is next, so that both are written against the code
 as it then stands.
+
+Household-private species are in phase 3, ahead of the API, for two reasons. Once writes
+to the shared catalog are the operator's, a household whose species is missing could not
+otherwise add that plant. And private species change what identifies a species, which
+today is a global slug that `plants.species_slug` references; phase 4 publishes that
+identifier, so it has to be settled first.
 
 ## Phase 1 — households
 

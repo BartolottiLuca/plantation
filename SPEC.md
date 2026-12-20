@@ -50,7 +50,7 @@ builds one of these only when the card names it.
 - Row-level security as a second line behind §17's scoping (phase 3).
 - A JSON API (phase 4) and the clients built on it (phases 6 and 7). Until then the web
   UI in §11 is the only client and must work at phone width.
-- Household-private species (phase 5). Until then the catalog is shared (§17).
+- Household-private species (phase 3). Until then the catalog is shared (§17).
 
 ## 2. Module, layout, package ownership
 
@@ -1209,5 +1209,5 @@ households, and sign-up (ROADMAP phase 3) is blocked until both are closed:
 - every household's notifications go to the one configured Discord webhook — closed by
   per-household notification targets (phase 2);
 - any household can edit the shared species catalog, and an edit changes every
-  household's schedules — phase 3 must restrict catalog writes to the operator until
-  households have private species (phase 5).
+  household's schedules — closed by household-private species, with writes to the
+  shared catalog restricted to the operator (phase 3).
