@@ -52,7 +52,7 @@ func ScheduleAll(p Params, s domain.Species, events []domain.CareEvent, env EnvS
 		if c, ok := controlFor(controls, task.Slug); ok && c.IntervalDaysOverride != nil && *c.IntervalDaysOverride > 0 {
 			task.IntervalDays = *c.IntervalDaysOverride
 		}
-		due, expl := ScheduleFixed(task, events, today)
+		due, expl := ScheduleFixed(task, p.AcquiredAt, events, today)
 		out = append(out, ScheduledTask{Slug: task.Slug, Kind: task.Kind, Label: task.Label, Due: due, Expl: expl})
 	}
 	return out

@@ -200,7 +200,7 @@ type Plant struct {
     PotDiameterCM   int              // centimeters, as measured; 0 when InGround
     FExposure       float64          // 1.0 sheltered, 1.3 full sun / windy
     FRain           float64          // 0.0 indoor or under eaves, 0.6 partly, 0.9 open
-    AcquiredAt      *time.Time
+    AcquiredAt      *time.Time       // when it was added; the anchor for care never logged
     Active          bool
     Notes           string
     Overrides       Overrides        // all nullable; COALESCE over the species value
@@ -379,7 +379,7 @@ CREATE TABLE plants (
                    ),
   f_exposure       double precision NOT NULL DEFAULT 1.0,
   f_rain           double precision NOT NULL DEFAULT 0.0,
-  acquired_at      timestamptz,
+  acquired_at      timestamptz,                -- set when the plant is added
   active           boolean NOT NULL DEFAULT true,
   notes            text NOT NULL DEFAULT '',
   kc_override      double precision,
@@ -498,7 +498,14 @@ Rules that the schema alone does not express:
   the two can never disagree structurally true rather than a convention.
 - `care_events` is append-only. Undo sets `voided_at`; nothing ever issues `DELETE`.
   Last-water dates can be older than a month (succulents); dropping them would
-  reschedule from `acquired_at` or today.
+  reschedule from `acquired_at`.
+- `plants.acquired_at` is the moment the plant was added, from the server clock on
+  create; no form edits it. It is where every task with no logged event starts counting
+  (§7.2, §7.7). Migration 0007 filled it from `created_at` on rows that predate it, so a
+  plant added long ago with nothing logged came due, and usually overdue, the day that
+  migration ran. A "Last watered" date given when adding a plant is a `water` event, not
+  an earlier `acquired_at`: it says nothing about feeding or repotting, which still count
+  from the day the plant was added.
 - In `weather_daily`, a fresh forecast must never overwrite a stored `observed` row for a
   past date. Reads prefer `observed` when both exist.
 - `weather_daily`, `room_climate_samples`, and `notifications` older than **six
@@ -516,7 +523,7 @@ every read by a pure function:
 // internal/care
 func Effective(p domain.Plant, s domain.Species) Params
 func ScheduleWater(p Params, events []domain.CareEvent, env EnvSeries, today domain.Date) (Due, Explanation)
-func ScheduleFixed(t domain.FixedTask, kind domain.TaskKind, events []domain.CareEvent, today domain.Date) (Due, Explanation)
+func ScheduleFixed(task domain.SpeciesTask, acquiredAt *time.Time, events []domain.CareEvent, today domain.Date) (Due, Explanation)
 
 type Params struct {
     Location         domain.Location
@@ -651,7 +658,9 @@ D_d   = clamp( D_{d-1} + ETc_d − f_rain × P_d , 0 , C )
 ```
 
 `D` starts at 0 on the day of the last non-voided `water` event, and the plant is **due**
-when `D_d ≥ MAD × C`.
+when `D_d ≥ MAD × C`. A plant with no such event starts at 0 on the day it was added
+(`acquired_at`, §5): it is taken to have been watered then. Starting it on today instead
+restarts the reservoir on every read, and a plant nobody has logged never comes due.
 
 | Constant | Scope | Values |
 |---|---|---|
@@ -767,8 +776,10 @@ more than 40 % away from the value the model produces at ET0 = 3 mm/day in an 18
 ### 7.7 Non-watering tasks stay dumb
 
 Prune, fertilize and repot are **not** environment-adjusted: a fixed `interval_days` plus
-an optional `active_months` list (fertilize March–October, say). When the computed due
-date falls outside `active_months`, move it to the first day of the next active month.
+an optional `active_months` list (fertilize March–October, say). The interval counts from
+the task's last non-voided event, or, when it has none, from the day the plant was added
+(`acquired_at`), as watering does (§7.2). When the computed due date falls outside
+`active_months`, move it to the first day of the next active month.
 There is no defensible physics here and adding some would double the scheduler's surface.
 
 A task with `only_in` set applies only to plants kept there — mulching a bed is outdoor
@@ -945,7 +956,7 @@ be usable at phone width.
 |---|---|---|
 | `/` | GET | dashboard: overdue, due today, upcoming |
 | `/plants` | GET | all plants with status |
-| `/plants/new` | GET, POST | add a plant (species picker, pot or in-ground, exposure; Tado room only when there is a choice) |
+| `/plants/new` | GET, POST | add a plant (species picker, pot or in-ground, exposure; Tado room only when there is a choice; "Last watered", today by default, optional, never in the future nor more than 365 days back — a date before today is logged as a `water` event at noon that day) |
 | `/plants/{id}` | GET | detail, explanation panel, care history |
 | `/plants/{id}/edit` | GET, POST | edit, including overrides |
 | `/plants/{id}/delete` | POST | soft delete (`active=false`) |
@@ -1061,12 +1072,13 @@ unsealed from a SealedSecret in the cluster overlay). Coordinates may live in th
 
 | Area | What must be proven |
 |---|---|
-| care engine | the five calibration scenarios within ±10 %; a property test showing the interval always lands within `[min,max]_interval_days` for randomised inputs including NaN, negative and absurd weather; `internal/care` imports nothing outside stdlib |
-| store | migrations run twice against a fresh database with identical end state |
+| care engine | the five calibration scenarios within ±10 %; a property test showing the interval always lands within `[min,max]_interval_days` for randomised inputs including NaN, negative and absurd weather; a plant with no logged events comes due one interval after `acquired_at` and is overdue after that, for water and for a fixed task, however many days pass; `internal/care` imports nothing outside stdlib |
+| store | migrations run twice against a fresh database with identical end state; migration 0007 fills a NULL `acquired_at` from `created_at`, keeps one already set, and changes no other column |
 | weather | a fresh forecast cannot overwrite a stored observed row; missing or null fields never panic |
 | tado auth | successful rotation, `invalid_grant`, `slow_down`, and two concurrent goroutines refreshing where exactly one token spend occurs |
 | notifier | a simulated crash between claim and send yields at most one duplicate; empty days record `skipped` |
 | scheduler | a fake `Clock` over 30 days including a DST transition yields exactly one digest per actionable day, zero on empty days, and one alert per forecast frost event regardless of poll count |
+| web | a plant created through `/plants/new` has `acquired_at` from the server clock; "Last watered" rejects a future date, a date more than 365 days back and a malformed one, logs nothing when blank or today, and logs one `water` event for an earlier date |
 | image | `/healthz` returns 200 with no database present while `/readyz` returns 503; the built image contains a non-empty `/etc/ssl/certs/ca-certificates.crt` |
 | species drafting | against `httptest`: a clean draft; a draft corrected on its one retry; a draft that fails twice, returned with its problems and never retried a third time; a 429; a refusal; a truncated response. The request carries no `tools`/`tool_choice`, and the output schema uses no keyword structured outputs reject. The API key never reaches a log line. Computing the interval fields from kc/mad/substrate yields a species `catalog.Validate` accepts across the whole parameter grid, except a modelled base interval of 1 day, which must surface as a `min_interval_days` error |
 | catalog | a freshly migrated database has an empty catalog; migration 0005 over a database that already holds species keeps every species, task, plant and care event, and drops only `species.placement` |

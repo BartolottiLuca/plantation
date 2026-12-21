@@ -310,6 +310,140 @@ func TestCreateEditDeletePlant(t *testing.T) {
 	assertStatus(t, gone, http.StatusNotFound)
 }
 
+func createdPlant(t *testing.T, db *memDB, rec *httptest.ResponseRecorder) domain.Plant {
+	t.Helper()
+	assertStatus(t, rec, http.StatusSeeOther)
+	id, err := uuid.Parse(strings.TrimPrefix(rec.Header().Get("Location"), "/plants/"))
+	if err != nil {
+		t.Fatalf("create Location = %q: %v", rec.Header().Get("Location"), err)
+	}
+	p, err := db.Get(context.Background(), hhA, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// The defect this pins: with nothing logged, the schedule used to restart from
+// today on every read, so a new plant was "due in 7 days" forever.
+func TestAddedPlantComesDueWithNothingLogged(t *testing.T) {
+	s, db, mux := testUI(t, nil)
+	p := createdPlant(t, db, doPOST(t, mux, "/plants/new", validPlantForm("Basil")))
+	if p.AcquiredAt == nil || !p.AcquiredAt.Equal(testNow) {
+		t.Fatalf("acquired_at = %v, want the server clock %s", p.AcquiredAt, testNow)
+	}
+	if got := db.eventsOf(p.ID); len(got) != 0 {
+		t.Fatalf("events = %+v, want none for a plant added with today as its last watering", got)
+	}
+
+	clock := s.Clock.(*care.NoopClock)
+	tests := []struct {
+		daysLater int
+		want      []string
+	}{
+		{0, []string{"every 7 days — due in 7 days", "Fertilize — due in 30 days"}},
+		{6, []string{"every 7 days — due in 1 days"}},
+		{7, []string{"every 7 days — due today"}},
+		{8, []string{"every 7 days — overdue"}},
+		{30, []string{"Fertilize — due today"}},
+		{31, []string{"Fertilize — overdue", "Prune — due in 59 days"}},
+	}
+	for _, tc := range tests {
+		clock.Instant = testNow.AddDate(0, 0, tc.daysLater)
+		rec := doGET(t, mux, "/plants/"+p.ID.String())
+		assertStatus(t, rec, http.StatusOK)
+		for _, want := range tc.want {
+			if !strings.Contains(html(rec), want) {
+				t.Errorf("%d days after adding: detail lacks %q", tc.daysLater, want)
+			}
+		}
+	}
+	clock.Instant = testNow.AddDate(0, 0, 8)
+	dash := html(doGET(t, mux, "/"))
+	overdueAt, basilAt := strings.Index(dash, `id="overdue-heading"`), strings.Index(dash, "Basil")
+	if overdueAt < 0 || basilAt < overdueAt {
+		t.Errorf("8 days after adding, Basil is not under Overdue on the dashboard\n%s", dash)
+	}
+}
+
+func TestAddPlantLastWatered(t *testing.T) {
+	today := domain.TodayIn(testNow, time.UTC)
+	tests := []struct {
+		name      string
+		value     string
+		wantErr   string
+		wantWater *domain.Date
+	}{
+		{name: "blank", value: ""},
+		{name: "today", value: today.String()},
+		{name: "five days ago", value: today.AddDays(-5).String(), wantWater: ptr(today.AddDays(-5))},
+		{name: "a year ago", value: today.AddDays(-365).String(), wantWater: ptr(today.AddDays(-365))},
+		{name: "more than a year ago", value: today.AddDays(-366).String(), wantErr: "Last watered must be within the last year"},
+		{name: "tomorrow", value: today.AddDays(1).String(), wantErr: "Last watered cannot be in the future"},
+		{name: "not a date", value: "16/09/2026", wantErr: "Enter a date as YYYY-MM-DD"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, db, mux := testUI(t, nil)
+			form := validPlantForm("Basil")
+			form.Set("last_watered", tc.value)
+			rec := doPOST(t, mux, "/plants/new", form)
+			if tc.wantErr != "" {
+				assertStatus(t, rec, http.StatusBadRequest)
+				assertContains(t, rec, tc.wantErr, `value="`+tc.value+`"`)
+				if n := len(db.plants); n != 0 {
+					t.Fatalf("%d plants created from a rejected form", n)
+				}
+				return
+			}
+			p := createdPlant(t, db, rec)
+			events := db.eventsOf(p.ID)
+			if tc.wantWater == nil {
+				if len(events) != 0 {
+					t.Fatalf("events = %+v, want none", events)
+				}
+				return
+			}
+			if len(events) != 1 {
+				t.Fatalf("events = %+v, want one watering", events)
+			}
+			e := events[0]
+			if e.Kind != domain.Water || e.TaskSlug == nil || *e.TaskSlug != domain.WaterSlug ||
+				domain.TodayIn(e.DoneAt, time.UTC) != *tc.wantWater || e.VoidedAt != nil {
+				t.Fatalf("event = %+v, want a water event on %s", e, tc.wantWater)
+			}
+		})
+	}
+}
+
+func TestLastWateredStartsTheScheduleAndShowsInHistory(t *testing.T) {
+	_, db, mux := testUI(t, nil)
+	form := validPlantForm("Basil")
+	tenDaysAgo := domain.TodayIn(testNow, time.UTC).AddDays(-10)
+	form.Set("last_watered", tenDaysAgo.String())
+	p := createdPlant(t, db, doPOST(t, mux, "/plants/new", form))
+
+	rec := doGET(t, mux, "/plants/"+p.ID.String())
+	assertStatus(t, rec, http.StatusOK)
+	assertContains(t, rec, "every 7 days — overdue", tenDaysAgo.String(), "Fertilize — due in 30 days")
+}
+
+func TestLastWateredOnlyOnTheAddForm(t *testing.T) {
+	_, db, mux := testUI(t, nil)
+	today := domain.TodayIn(testNow, time.UTC)
+	neu := doGET(t, mux, "/plants/new")
+	assertStatus(t, neu, http.StatusOK)
+	assertContains(t, neu, `name="last_watered"`, `value="`+today.String()+`"`,
+		`max="`+today.String()+`"`, `min="`+today.AddDays(-365).String()+`"`)
+
+	p := createdPlant(t, db, doPOST(t, mux, "/plants/new", validPlantForm("Basil")))
+	assertNotContains(t, doGET(t, mux, "/plants/"+p.ID.String()+"/edit"), `name="last_watered"`)
+	bad := validPlantForm("")
+	assertNotContains(t, doPOST(t, mux, "/plants/"+p.ID.String()+"/edit", bad), `name="last_watered"`)
+}
+
+func ptr[T any](v T) *T { return &v }
+
 func TestCreateOutdoorInGroundPlant(t *testing.T) {
 	// fixtureSpecies() already declares a repot task; this test's whole point
 	// is proving an in-ground plant never gets it scheduled (SPEC §7.1).

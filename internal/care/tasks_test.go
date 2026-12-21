@@ -208,6 +208,32 @@ func TestScheduleAllControlsApplyPerSlugNotPerKind(t *testing.T) {
 	}
 }
 
+func TestScheduleAllPlantWithNoEventsComesDueFromTheDayItWasAdded(t *testing.T) {
+	added := time.Date(2026, time.January, 10, 9, 0, 0, 0, time.UTC)
+	today := domain.Date{Year: 2026, Month: time.June, Day: 1}
+	p := Params{
+		Location: domain.Indoor, Kc: 0.7, Substrate: domain.Peat, MAD: 0.5,
+		BaseIntervalDays: 7, MinIntervalDays: 1, MaxIntervalDays: 90,
+		FExposure: 1, PotDiameterMM: 180, AcquiredAt: &added,
+	}
+	tasks := ScheduleAll(p, speciesWithTasks(), nil, EnvSeries{IndoorDataStale: true}, nil, today)
+	want := map[string]Status{
+		domain.WaterSlug: StatusOverdue,
+		"prune":          StatusOverdue,
+		"fertilize":      StatusOverdue,
+		"repot":          StatusUpcoming,
+	}
+	if len(tasks) != len(want) {
+		t.Fatalf("tasks = %v, want %d", slugs(tasks), len(want))
+	}
+	for _, task := range tasks {
+		if task.Due.Status != want[task.Slug] {
+			t.Errorf("%s added 142 days ago with nothing logged: %s on %s, want %s",
+				task.Slug, task.Due.Status, task.Due.On, want[task.Slug])
+		}
+	}
+}
+
 func TestScheduleAllWaterCarriesSlugAndLabel(t *testing.T) {
 	today := domain.Date{Year: 2026, Month: time.June, Day: 1}
 	p := Params{

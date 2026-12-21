@@ -17,7 +17,7 @@ func TestScheduleFixedMovesOutsideActiveMonths(t *testing.T) {
 	}
 	slug := "feed"
 	events := []domain.CareEvent{{Kind: domain.Fertilize, TaskSlug: &slug, DoneAt: last}}
-	due, expl := ScheduleFixed(task, events, today)
+	due, expl := ScheduleFixed(task, nil, events, today)
 	if expl.Mode != ModeFixed {
 		t.Fatalf("mode %q", expl.Mode)
 	}
@@ -34,29 +34,74 @@ func TestScheduleFixedEmptyMonthsStayPut(t *testing.T) {
 	task := domain.SpeciesTask{Slug: "prune", Kind: domain.Prune, Label: "Prune", IntervalDays: 30}
 	slug := "prune"
 	events := []domain.CareEvent{{Kind: domain.Prune, TaskSlug: &slug, DoneAt: last}}
-	due, _ := ScheduleFixed(task, events, today)
+	due, _ := ScheduleFixed(task, nil, events, today)
 	want := today.AddDays(30)
 	if due.On != want {
 		t.Fatalf("due %s, want %s", due.On, want)
 	}
 }
 
-func TestScheduleFixedNoEventUsesToday(t *testing.T) {
-	today := domain.Date{Year: 2026, Month: time.June, Day: 1}
+func TestScheduleFixedNoEventCountsFromTheDayThePlantWasAdded(t *testing.T) {
+	added := time.Date(2026, time.June, 1, 18, 30, 0, 0, time.UTC)
+	addedOn := domain.Date{Year: 2026, Month: time.June, Day: 1}
 	task := domain.SpeciesTask{Slug: "repot", Kind: domain.Repot, Label: "Repot", IntervalDays: 14}
-	due, _ := ScheduleFixed(task, nil, today)
-	if due.On != today.AddDays(14) {
-		t.Fatalf("due %s, want %s", due.On, today.AddDays(14))
+	tests := []struct {
+		daysLater  int
+		wantStatus Status
+	}{
+		{0, StatusUpcoming},
+		{1, StatusUpcoming},
+		{13, StatusUpcoming},
+		{14, StatusDueToday},
+		{15, StatusOverdue},
+		{365, StatusOverdue},
 	}
-	if due.Kind != domain.Repot {
-		t.Fatalf("kind %s", due.Kind)
+	for _, tc := range tests {
+		today := addedOn.AddDays(tc.daysLater)
+		due, _ := ScheduleFixed(task, &added, nil, today)
+		if due.On != addedOn.AddDays(14) || due.Status != tc.wantStatus {
+			t.Errorf("%d days after adding: due %s %s, want %s %s",
+				tc.daysLater, due.On, due.Status, addedOn.AddDays(14), tc.wantStatus)
+		}
+		if due.Kind != domain.Repot {
+			t.Errorf("kind %s", due.Kind)
+		}
+	}
+}
+
+func TestScheduleFixedEventOutranksTheDayThePlantWasAdded(t *testing.T) {
+	added := time.Date(2026, time.January, 1, 9, 0, 0, 0, time.UTC)
+	done := time.Date(2026, time.May, 20, 9, 0, 0, 0, time.UTC)
+	today := domain.Date{Year: 2026, Month: time.June, Day: 1}
+	slug := "feed"
+	task := domain.SpeciesTask{Slug: slug, Kind: domain.Fertilize, Label: "Feed", IntervalDays: 30}
+	events := []domain.CareEvent{{Kind: domain.Fertilize, TaskSlug: &slug, DoneAt: done}}
+	due, _ := ScheduleFixed(task, &added, events, today)
+	want := domain.Date{Year: 2026, Month: time.June, Day: 19}
+	if due.On != want || due.Status != StatusUpcoming {
+		t.Fatalf("due %s %s, want %s upcoming", due.On, due.Status, want)
+	}
+}
+
+func TestScheduleFixedNoEventStillHonoursActiveMonths(t *testing.T) {
+	added := time.Date(2026, time.October, 20, 9, 0, 0, 0, time.UTC)
+	today := domain.Date{Year: 2026, Month: time.December, Day: 19}
+	task := domain.SpeciesTask{
+		Slug: "feed", Kind: domain.Fertilize, Label: "Feed", IntervalDays: 30,
+		ActiveMonths: []time.Month{time.March, time.April, time.May, time.June, time.July, time.August, time.September, time.October},
+	}
+	due, _ := ScheduleFixed(task, &added, nil, today)
+	// 20 October + 30d = 19 November, outside Mar–Oct → 1 March 2027.
+	want := domain.Date{Year: 2027, Month: time.March, Day: 1}
+	if due.On != want || due.Status != StatusUpcoming {
+		t.Fatalf("due %s %s, want %s upcoming", due.On, due.Status, want)
 	}
 }
 
 func TestScheduleFixedUsesTaskLabelNotKind(t *testing.T) {
 	today := domain.Date{Year: 2026, Month: time.June, Day: 1}
 	task := domain.SpeciesTask{Slug: "pinch-flowers", Kind: domain.Pinch, Label: "Pinch flower spikes", IntervalDays: 14}
-	due, expl := ScheduleFixed(task, nil, today)
+	due, expl := ScheduleFixed(task, nil, nil, today)
 	want := "Pinch flower spikes — due in 14 days"
 	if expl.Summary != want {
 		t.Fatalf("summary %q, want %q", expl.Summary, want)

@@ -157,6 +157,77 @@ func TestEmptyEnvFallsBackToBaseInterval(t *testing.T) {
 	}
 }
 
+func TestBaseIntervalSummaryNamesTheIntervalNotTheDaysLeft(t *testing.T) {
+	watered := domain.Date{Year: 2026, Month: time.June, Day: 1}
+	p := Params{
+		Location: domain.Outdoor, Kc: 0.7, Substrate: domain.Peat, MAD: 0.5,
+		BaseIntervalDays: 9, MinIntervalDays: 4, MaxIntervalDays: 21,
+		FExposure: 1, PotDiameterMM: 180,
+	}
+	events := []domain.CareEvent{{Kind: domain.Water, DoneAt: time.Date(2026, time.June, 1, 8, 0, 0, 0, time.UTC)}}
+	tests := []struct {
+		daysLater int
+		want      string
+	}{
+		{0, "every 9 days — due in 9 days"},
+		{8, "every 9 days — due in 1 days"},
+		{9, "every 9 days — due today"},
+		{12, "every 9 days — overdue"},
+	}
+	for _, tc := range tests {
+		_, expl := ScheduleWater(p, events, EnvSeries{}, watered.AddDays(tc.daysLater))
+		if expl.Summary != tc.want {
+			t.Errorf("%d days after watering: summary %q, want %q", tc.daysLater, expl.Summary, tc.want)
+		}
+	}
+}
+
+// A plant nobody has watered yet must still come due: the model runs from the
+// day it was added, and that date does not move as the days pass.
+func TestWaterNoEventCountsDownFromTheDayThePlantWasAdded(t *testing.T) {
+	added := time.Date(2026, time.June, 1, 18, 30, 0, 0, time.UTC)
+	addedOn := domain.Date{Year: 2026, Month: time.June, Day: 1}
+	p := Params{
+		Location: domain.Indoor, Kc: 0.7, Substrate: domain.Peat, MAD: 0.5,
+		BaseIntervalDays: 9, MinIntervalDays: 4, MaxIntervalDays: 21,
+		FExposure: 1, PotDiameterMM: 180, AcquiredAt: &added,
+	}
+	envs := []struct {
+		name string
+		env  EnvSeries
+		mode string
+	}{
+		{"no environment", EnvSeries{}, ModeBaseInterval},
+		{"stale indoor climate", EnvSeries{IndoorDataStale: true}, ModeWaterBalance},
+	}
+	for _, e := range envs {
+		first, expl := ScheduleWater(p, nil, e.env, addedOn)
+		if expl.Mode != e.mode {
+			t.Fatalf("%s: mode %q, want %q", e.name, expl.Mode, e.mode)
+		}
+		interval := first.On.Sub(addedOn)
+		if interval < p.MinIntervalDays || interval > p.MaxIntervalDays {
+			t.Fatalf("%s: added %s, due %s: interval %d outside [%d,%d]",
+				e.name, addedOn, first.On, interval, p.MinIntervalDays, p.MaxIntervalDays)
+		}
+		for _, daysLater := range []int{0, 1, interval - 1, interval, interval + 1, 30, 90, 365} {
+			today := addedOn.AddDays(daysLater)
+			due, _ := ScheduleWater(p, nil, e.env, today)
+			want := StatusUpcoming
+			switch {
+			case daysLater == interval:
+				want = StatusDueToday
+			case daysLater > interval:
+				want = StatusOverdue
+			}
+			if due.On != first.On || due.Status != want {
+				t.Errorf("%s, %d days after adding: due %s %s, want %s %s",
+					e.name, daysLater, due.On, due.Status, first.On, want)
+			}
+		}
+	}
+}
+
 func TestStaleIndoorUsesUnitFDry(t *testing.T) {
 	today := domain.Date{Year: 2026, Month: time.June, Day: 1}
 	p := Params{
