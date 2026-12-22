@@ -289,6 +289,7 @@ func TestSettingsTadoDisabled(t *testing.T) {
 }
 
 func TestSettingsTadoPOSTThenLinked(t *testing.T) {
+	authorized := make(chan struct{})
 	s, mux := testSettings(t, func(s *Server) {
 		s.Tado = &fakeTado{
 			status: climate.LinkStatus{State: climate.StateUnlinked},
@@ -297,12 +298,21 @@ func TestSettingsTadoPOSTThenLinked(t *testing.T) {
 				VerificationURI: tadoDeviceLoginURL,
 				ExpiresAt:       testNow.Add(5 * time.Minute),
 			},
+			waitFn: func(ctx context.Context, _ domain.HouseholdID, _ tado.DeviceCode) error {
+				select {
+				case <-authorized:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
 		}
 		s.Rooms = roomsByHousehold{hhA: {{RoomID: "r1", Name: "Conservatory"}}}
 	})
 	post := doPOST(t, mux, "/settings/tado", nil)
 	assertStatus(t, post, http.StatusOK)
-	assertContains(t, post, "LINK-9999")
+	assertContains(t, post, "LINK-9999", "Waiting for authorization")
+	close(authorized)
 	waitPhase(t, s, hhA, flowLinked)
 	st := doGET(t, mux, "/settings/tado/status")
 	assertContains(t, st, "home-1", "Conservatory", "Tado is linked")
