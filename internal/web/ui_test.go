@@ -13,6 +13,7 @@ import (
 
 	"github.com/BartolottiLuca/plantation/internal/care"
 	"github.com/BartolottiLuca/plantation/internal/domain"
+	"github.com/BartolottiLuca/plantation/internal/species"
 	"github.com/google/uuid"
 )
 
@@ -44,11 +45,12 @@ func testUI(t *testing.T, extra func(*memDB, *Server)) (*Server, *memDB, *http.S
 	db := newMem(clock)
 	db.addSpecies(fixtureSpecies())
 	s := NewServer(Server{
-		Plants:   db,
-		Species:  memSpecies{db},
-		Events:   db,
-		Clock:    clock,
-		Location: time.UTC,
+		Household: headerHousehold,
+		Plants:    db,
+		Species:   memSpecies{db},
+		Events:    db,
+		Clock:     clock,
+		Location:  time.UTC,
 	})
 	if extra != nil {
 		extra(db, s)
@@ -73,6 +75,20 @@ func validPlantForm(name string) url.Values {
 func doPOST(t *testing.T, h http.Handler, path string, form url.Values) *httptest.ResponseRecorder {
 	t.Helper()
 	return doPOSTHdr(t, h, path, form, nil)
+}
+
+func doGETAs(t *testing.T, h http.Handler, hh domain.HouseholdID, path string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set(householdHeader, hh.String())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func doPOSTAs(t *testing.T, h http.Handler, hh domain.HouseholdID, path string, form url.Values) *httptest.ResponseRecorder {
+	t.Helper()
+	return doPOSTHdr(t, h, path, form, as(hh))
 }
 
 func doPOSTHdr(t *testing.T, h http.Handler, path string, form url.Values, hdr http.Header) *httptest.ResponseRecorder {
@@ -138,7 +154,12 @@ func assertNoExternalAssets(t *testing.T, rec *httptest.ResponseRecorder) {
 
 func mustCreate(t *testing.T, db *memDB, p domain.Plant) domain.Plant {
 	t.Helper()
-	got, err := db.Create(context.Background(), p)
+	return mustCreateIn(t, db, hhA, p)
+}
+
+func mustCreateIn(t *testing.T, db *memDB, hh domain.HouseholdID, p domain.Plant) domain.Plant {
+	t.Helper()
+	got, err := db.Create(context.Background(), hh, p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,12 +190,12 @@ func TestDashboardGroupsOverdueTodayUpcoming(t *testing.T) {
 		Name: "Upcoming Fig", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true,
 	})
-	if _, err := db.Add(context.Background(), domain.CareEvent{
+	if _, err := db.Add(context.Background(), hhA, domain.CareEvent{
 		PlantID: due.ID, Kind: domain.Water, DoneAt: time.Date(2026, time.September, 9, 9, 0, 0, 0, time.UTC), Source: "web",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Add(context.Background(), domain.CareEvent{
+	if _, err := db.Add(context.Background(), hhA, domain.CareEvent{
 		PlantID: up.ID, Kind: domain.Water, DoneAt: time.Date(2026, time.September, 14, 9, 0, 0, 0, time.UTC), Source: "web",
 	}); err != nil {
 		t.Fatal(err)
@@ -289,6 +310,140 @@ func TestCreateEditDeletePlant(t *testing.T) {
 	assertStatus(t, gone, http.StatusNotFound)
 }
 
+func createdPlant(t *testing.T, db *memDB, rec *httptest.ResponseRecorder) domain.Plant {
+	t.Helper()
+	assertStatus(t, rec, http.StatusSeeOther)
+	id, err := uuid.Parse(strings.TrimPrefix(rec.Header().Get("Location"), "/plants/"))
+	if err != nil {
+		t.Fatalf("create Location = %q: %v", rec.Header().Get("Location"), err)
+	}
+	p, err := db.Get(context.Background(), hhA, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// The defect this pins: with nothing logged, the schedule used to restart from
+// today on every read, so a new plant was "due in 7 days" forever.
+func TestAddedPlantComesDueWithNothingLogged(t *testing.T) {
+	s, db, mux := testUI(t, nil)
+	p := createdPlant(t, db, doPOST(t, mux, "/plants/new", validPlantForm("Basil")))
+	if p.AcquiredAt == nil || !p.AcquiredAt.Equal(testNow) {
+		t.Fatalf("acquired_at = %v, want the server clock %s", p.AcquiredAt, testNow)
+	}
+	if got := db.eventsOf(p.ID); len(got) != 0 {
+		t.Fatalf("events = %+v, want none for a plant added with today as its last watering", got)
+	}
+
+	clock := s.Clock.(*care.NoopClock)
+	tests := []struct {
+		daysLater int
+		want      []string
+	}{
+		{0, []string{"every 7 days — due in 7 days", "Fertilize — due in 30 days"}},
+		{6, []string{"every 7 days — due in 1 days"}},
+		{7, []string{"every 7 days — due today"}},
+		{8, []string{"every 7 days — overdue"}},
+		{30, []string{"Fertilize — due today"}},
+		{31, []string{"Fertilize — overdue", "Prune — due in 59 days"}},
+	}
+	for _, tc := range tests {
+		clock.Instant = testNow.AddDate(0, 0, tc.daysLater)
+		rec := doGET(t, mux, "/plants/"+p.ID.String())
+		assertStatus(t, rec, http.StatusOK)
+		for _, want := range tc.want {
+			if !strings.Contains(html(rec), want) {
+				t.Errorf("%d days after adding: detail lacks %q", tc.daysLater, want)
+			}
+		}
+	}
+	clock.Instant = testNow.AddDate(0, 0, 8)
+	dash := html(doGET(t, mux, "/"))
+	overdueAt, basilAt := strings.Index(dash, `id="overdue-heading"`), strings.Index(dash, "Basil")
+	if overdueAt < 0 || basilAt < overdueAt {
+		t.Errorf("8 days after adding, Basil is not under Overdue on the dashboard\n%s", dash)
+	}
+}
+
+func TestAddPlantLastWatered(t *testing.T) {
+	today := domain.TodayIn(testNow, time.UTC)
+	tests := []struct {
+		name      string
+		value     string
+		wantErr   string
+		wantWater *domain.Date
+	}{
+		{name: "blank", value: ""},
+		{name: "today", value: today.String()},
+		{name: "five days ago", value: today.AddDays(-5).String(), wantWater: ptr(today.AddDays(-5))},
+		{name: "a year ago", value: today.AddDays(-365).String(), wantWater: ptr(today.AddDays(-365))},
+		{name: "more than a year ago", value: today.AddDays(-366).String(), wantErr: "Last watered must be within the last year"},
+		{name: "tomorrow", value: today.AddDays(1).String(), wantErr: "Last watered cannot be in the future"},
+		{name: "not a date", value: "16/09/2026", wantErr: "Enter a date as YYYY-MM-DD"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, db, mux := testUI(t, nil)
+			form := validPlantForm("Basil")
+			form.Set("last_watered", tc.value)
+			rec := doPOST(t, mux, "/plants/new", form)
+			if tc.wantErr != "" {
+				assertStatus(t, rec, http.StatusBadRequest)
+				assertContains(t, rec, tc.wantErr, `value="`+tc.value+`"`)
+				if n := len(db.plants); n != 0 {
+					t.Fatalf("%d plants created from a rejected form", n)
+				}
+				return
+			}
+			p := createdPlant(t, db, rec)
+			events := db.eventsOf(p.ID)
+			if tc.wantWater == nil {
+				if len(events) != 0 {
+					t.Fatalf("events = %+v, want none", events)
+				}
+				return
+			}
+			if len(events) != 1 {
+				t.Fatalf("events = %+v, want one watering", events)
+			}
+			e := events[0]
+			if e.Kind != domain.Water || e.TaskSlug == nil || *e.TaskSlug != domain.WaterSlug ||
+				domain.TodayIn(e.DoneAt, time.UTC) != *tc.wantWater || e.VoidedAt != nil {
+				t.Fatalf("event = %+v, want a water event on %s", e, tc.wantWater)
+			}
+		})
+	}
+}
+
+func TestLastWateredStartsTheScheduleAndShowsInHistory(t *testing.T) {
+	_, db, mux := testUI(t, nil)
+	form := validPlantForm("Basil")
+	tenDaysAgo := domain.TodayIn(testNow, time.UTC).AddDays(-10)
+	form.Set("last_watered", tenDaysAgo.String())
+	p := createdPlant(t, db, doPOST(t, mux, "/plants/new", form))
+
+	rec := doGET(t, mux, "/plants/"+p.ID.String())
+	assertStatus(t, rec, http.StatusOK)
+	assertContains(t, rec, "every 7 days — overdue", tenDaysAgo.String(), "Fertilize — due in 30 days")
+}
+
+func TestLastWateredOnlyOnTheAddForm(t *testing.T) {
+	_, db, mux := testUI(t, nil)
+	today := domain.TodayIn(testNow, time.UTC)
+	neu := doGET(t, mux, "/plants/new")
+	assertStatus(t, neu, http.StatusOK)
+	assertContains(t, neu, `name="last_watered"`, `value="`+today.String()+`"`,
+		`max="`+today.String()+`"`, `min="`+today.AddDays(-365).String()+`"`)
+
+	p := createdPlant(t, db, doPOST(t, mux, "/plants/new", validPlantForm("Basil")))
+	assertNotContains(t, doGET(t, mux, "/plants/"+p.ID.String()+"/edit"), `name="last_watered"`)
+	bad := validPlantForm("")
+	assertNotContains(t, doPOST(t, mux, "/plants/"+p.ID.String()+"/edit", bad), `name="last_watered"`)
+}
+
+func ptr[T any](v T) *T { return &v }
+
 func TestCreateOutdoorInGroundPlant(t *testing.T) {
 	// fixtureSpecies() already declares a repot task; this test's whole point
 	// is proving an in-ground plant never gets it scheduled (SPEC §7.1).
@@ -301,7 +456,7 @@ func TestCreateOutdoorInGroundPlant(t *testing.T) {
 	form.Set("f_exposure", "1.3")
 	created := doPOST(t, mux, "/plants/new", form)
 	assertStatus(t, created, http.StatusSeeOther)
-	rows, err := db.List(context.Background())
+	rows, err := db.List(context.Background(), hhA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +508,7 @@ func TestCarePostHTMXFragmentAndVoid(t *testing.T) {
 		t.Fatalf("HTMX care POST should return an empty fragment, got %q", html(hx))
 	}
 
-	events, err := db.SinceDate(context.Background(), p.ID, domain.Water, historyFrom)
+	events, err := db.SinceDate(context.Background(), hhA, p.ID, domain.Water, historyFrom)
 	if err != nil || len(events) < 2 {
 		t.Fatalf("events = %+v err=%v", events, err)
 	}
@@ -377,7 +532,7 @@ func TestMutationsArePOSTOnly(t *testing.T) {
 		Name: "Stay", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true,
 	})
-	ev, err := db.Add(context.Background(), domain.CareEvent{
+	ev, err := db.Add(context.Background(), hhA, domain.CareEvent{
 		PlantID: p.ID, Kind: domain.Water, DoneAt: testNow, Source: "web",
 	})
 	if err != nil {
@@ -394,11 +549,11 @@ func TestMutationsArePOSTOnly(t *testing.T) {
 			t.Fatalf("GET %s mutated or rendered success, status %d", path, rec.Code)
 		}
 	}
-	got, err := db.Get(context.Background(), p.ID)
+	got, err := db.Get(context.Background(), hhA, p.ID)
 	if err != nil || !got.Active {
 		t.Fatalf("GET delete must not deactivate plant: %+v %v", got, err)
 	}
-	latest, err := db.LatestByKind(context.Background(), p.ID)
+	latest, err := db.LatestByKind(context.Background(), hhA, p.ID)
 	if err != nil || len(latest) != 1 {
 		t.Fatalf("GET care/void must not change events: %+v %v", latest, err)
 	}
@@ -409,6 +564,7 @@ func TestWriteTokenRequiredOnPOST(t *testing.T) {
 	db := newMem(clock)
 	db.addSpecies(fixtureSpecies())
 	s := NewServer(Server{
+		Household:  headerHousehold,
 		Plants:     db,
 		Species:    memSpecies{db},
 		Events:     db,
@@ -432,7 +588,7 @@ func TestWriteTokenRequiredOnPOST(t *testing.T) {
 
 func TestDigestFailedBanner(t *testing.T) {
 	_, _, mux := testUI(t, func(_ *memDB, s *Server) {
-		s.LastDigestFailed = func(context.Context) bool { return true }
+		s.LastDigestFailed = func(context.Context, domain.HouseholdID) bool { return true }
 	})
 	rec := doGET(t, mux, "/")
 	assertStatus(t, rec, http.StatusOK)
@@ -441,7 +597,7 @@ func TestDigestFailedBanner(t *testing.T) {
 
 func TestRoomPickerHiddenWhenOnlyOneRoom(t *testing.T) {
 	_, _, mux := testUI(t, func(_ *memDB, s *Server) {
-		s.Rooms = roomList{{RoomID: "living", Name: "Living room", TempC: 21, HumidityPct: 50, ObservedAt: testNow}}
+		s.Rooms = roomsByHousehold{hhA: {{RoomID: "living", Name: "Living room", TempC: 21, HumidityPct: 50, ObservedAt: testNow}}}
 	})
 	rec := doGET(t, mux, "/plants/new")
 	assertStatus(t, rec, http.StatusOK)
@@ -451,10 +607,10 @@ func TestRoomPickerHiddenWhenOnlyOneRoom(t *testing.T) {
 
 func TestRoomPickerWhenMultipleRooms(t *testing.T) {
 	_, _, mux := testUI(t, func(_ *memDB, s *Server) {
-		s.Rooms = roomList{
+		s.Rooms = roomsByHousehold{hhA: {
 			{RoomID: "living", Name: "Living room", TempC: 21, HumidityPct: 50, ObservedAt: testNow},
 			{RoomID: "hall", Name: "Hall", TempC: 19, HumidityPct: 48, ObservedAt: testNow},
-		}
+		}}
 	})
 	rec := doGET(t, mux, "/plants/new")
 	assertStatus(t, rec, http.StatusOK)
@@ -463,11 +619,11 @@ func TestRoomPickerWhenMultipleRooms(t *testing.T) {
 
 func TestCreateAssignsSoleTadoRoom(t *testing.T) {
 	_, db, mux := testUI(t, func(_ *memDB, s *Server) {
-		s.Rooms = roomList{{RoomID: "living", Name: "Living room", TempC: 21, HumidityPct: 50, ObservedAt: testNow}}
+		s.Rooms = roomsByHousehold{hhA: {{RoomID: "living", Name: "Living room", TempC: 21, HumidityPct: 50, ObservedAt: testNow}}}
 	})
 	created := doPOST(t, mux, "/plants/new", validPlantForm("Basil"))
 	assertStatus(t, created, http.StatusSeeOther)
-	rows, err := db.List(context.Background())
+	rows, err := db.List(context.Background(), hhA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,6 +657,40 @@ func TestStaticAssetsAreLocalAndNoIndex(t *testing.T) {
 	page := doGET(t, mux, "/plants/new")
 	assertContains(t, page, `src="/static/htmx.min.js?v=dev"`, `href="/static/style.css?v=dev"`, `name="color-scheme"`, "In the ground")
 	assertNoExternalAssets(t, page)
+}
+
+func TestEveryPageIsTitledSillgrove(t *testing.T) {
+	d := &fakeDrafter{gate: make(chan struct{}), res: draftedResult(species.ConfidenceHigh)}
+	t.Cleanup(func() { close(d.gate) })
+	_, db, mux := speciesUI(t, d)
+	plant := "/plants/" + thirstyPlant(t, db).ID.String()
+	pendingDraft := location(t, startDraft(t, mux, askForm()))
+
+	for _, path := range []string{
+		"/",
+		"/plants",
+		"/plants/new",
+		plant,
+		plant + "/edit",
+		"/species",
+		"/species/new",
+		"/species/new?manual=1",
+		pendingDraft,
+		"/species/monstera-deliciosa/edit",
+		"/settings/tado",
+		"/settings/diagnostics",
+	} {
+		t.Run(path, func(t *testing.T) {
+			rec := doGET(t, mux, path)
+			assertStatus(t, rec, http.StatusOK)
+			_, rest, _ := strings.Cut(html(rec), "<title>")
+			title, _, _ := strings.Cut(rest, "</title>")
+			if !strings.HasSuffix(title, " · Sillgrove") {
+				t.Errorf("title = %q, want it to end in \" · Sillgrove\"", title)
+			}
+			assertContains(t, rec, `<p class="brand">Sillgrove</p>`)
+		})
+	}
 }
 
 func TestRegisterDoesNotShadowHealth(t *testing.T) {

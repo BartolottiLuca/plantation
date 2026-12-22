@@ -1,14 +1,13 @@
 package tado
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,7 +15,16 @@ import (
 	"time"
 
 	"github.com/BartolottiLuca/plantation/internal/climate"
+	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/BartolottiLuca/plantation/internal/store"
+	"github.com/google/uuid"
+)
+
+// hhA is the household every test acts as unless it is about isolation; hhB
+// is the neighbour whose link, readings and raw responses must stay apart.
+var (
+	hhA = domain.HouseholdID(uuid.MustParse("0a000000-0000-4000-8000-00000000000a"))
+	hhB = domain.HouseholdID(uuid.MustParse("0b000000-0000-4000-8000-00000000000b"))
 )
 
 // --- test doubles -----------------------------------------------------
@@ -76,33 +84,68 @@ func (w *fakeWriter) Write(_ context.Context, tok store.TadoToken) error {
 	return nil
 }
 
-// fakeRepo is an in-memory TokenRepo. Its mutex is held for the whole
-// duration of WithLock's callback — including the HTTP round trip inside
-// it — which is exactly what SELECT ... FOR UPDATE gives the real
-// implementation: a second caller blocks until the first has committed.
+// fakeRepo is an in-memory TokenRepo holding one row per household, as
+// tado_token does. A row's mutex is held for the whole duration of WithLock's
+// callback — including the HTTP round trip inside it — which is exactly what
+// SELECT ... FOR UPDATE gives the real implementation: a second caller for
+// the same household blocks until the first has committed, while another
+// household's row stays free.
 type fakeRepo struct {
 	mu         sync.Mutex
-	row        store.TadoToken
+	rows       map[domain.HouseholdID]*fakeRow
 	loadErr    error
 	failCommit bool
 }
 
-func (r *fakeRepo) Load(context.Context) (store.TadoToken, error) {
+type fakeRow struct {
+	mu  sync.Mutex
+	tok store.TadoToken
+}
+
+// repoWith returns a repo whose only row is hhA's.
+func repoWith(tok store.TadoToken) *fakeRepo {
+	r := &fakeRepo{}
+	r.seed(hhA, tok)
+	return r
+}
+
+func (r *fakeRepo) seed(hh domain.HouseholdID, tok store.TadoToken) {
+	row := r.row(hh)
+	row.mu.Lock()
+	defer row.mu.Unlock()
+	row.tok = tok
+}
+
+// row creates a missing row as unlinked, which is what a household with no
+// tado_token row reads as and what WithLock inserts before locking.
+func (r *fakeRepo) row(hh domain.HouseholdID) *fakeRow {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.rows == nil {
+		r.rows = map[domain.HouseholdID]*fakeRow{}
+	}
+	row, ok := r.rows[hh]
+	if !ok {
+		row = &fakeRow{tok: store.TadoToken{State: store.TadoUnlinked}}
+		r.rows[hh] = row
+	}
+	return row
+}
+
+func (r *fakeRepo) Load(_ context.Context, hh domain.HouseholdID) (store.TadoToken, error) {
 	if r.loadErr != nil {
 		return store.TadoToken{}, r.loadErr
 	}
-	return r.row, nil
+	return r.snapshot(hh), nil
 }
 
-func (r *fakeRepo) WithLock(ctx context.Context, fn func(ctx context.Context, current store.TadoToken, w store.TadoTokenWriter) error) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (r *fakeRepo) WithLock(ctx context.Context, hh domain.HouseholdID, fn func(ctx context.Context, current store.TadoToken, w store.TadoTokenWriter) error) error {
+	row := r.row(hh)
+	row.mu.Lock()
+	defer row.mu.Unlock()
 
-	current := r.row
 	w := &fakeWriter{}
-	if err := fn(ctx, current, w); err != nil {
+	if err := fn(ctx, row.tok, w); err != nil {
 		return err
 	}
 	if r.failCommit {
@@ -111,19 +154,27 @@ func (r *fakeRepo) WithLock(ctx context.Context, fn func(ctx context.Context, cu
 		return errCommitFailed
 	}
 	if w.written {
-		r.row = w.value
+		row.tok = w.value
 	}
 	return nil
 }
 
-func (r *fakeRepo) snapshot() store.TadoToken {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.row
+func (r *fakeRepo) snapshot(hh domain.HouseholdID) store.TadoToken {
+	row := r.row(hh)
+	row.mu.Lock()
+	defer row.mu.Unlock()
+	return row.tok
 }
 
 func strp(s string) *string        { return &s }
 func timep(t time.Time) *time.Time { return &t }
+
+func str(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
 
 func writeJSON(t *testing.T, w http.ResponseWriter, status int, v map[string]interface{}) {
 	t.Helper()
@@ -233,14 +284,14 @@ func TestWaitForLink_PendingThenSuccess(t *testing.T) {
 		interval:        5 * time.Second,
 	}
 
-	if err := c.WaitForLink(context.Background(), dc); err != nil {
+	if err := c.WaitForLink(context.Background(), hhA, dc); err != nil {
 		t.Fatalf("WaitForLink: %v", err)
 	}
 	if got := atomic.LoadInt32(&pollCount); got != 2 {
 		t.Fatalf("poll count = %d, want 2", got)
 	}
 
-	row := repo.snapshot()
+	row := repo.snapshot(hhA)
 	if row.AccessToken == nil || *row.AccessToken != "at-1" {
 		t.Errorf("AccessToken = %v, want at-1", row.AccessToken)
 	}
@@ -290,7 +341,7 @@ func TestWaitForLink_SlowDownWidensInterval(t *testing.T) {
 		interval:   5 * time.Second,
 	}
 
-	if err := c.WaitForLink(context.Background(), dc); err != nil {
+	if err := c.WaitForLink(context.Background(), hhA, dc); err != nil {
 		t.Fatalf("WaitForLink: %v", err)
 	}
 
@@ -317,7 +368,7 @@ func TestWaitForLink_ExpiredToken(t *testing.T) {
 	c.sleep = (&fakeSleeper{}).sleep
 
 	dc := DeviceCode{ExpiresAt: c.clock.Now().Add(300 * time.Second), deviceCode: "dc-3", interval: 5 * time.Second}
-	err := c.WaitForLink(context.Background(), dc)
+	err := c.WaitForLink(context.Background(), hhA, dc)
 	if !errors.Is(err, ErrDeviceCodeExpired) {
 		t.Fatalf("err = %v, want ErrDeviceCodeExpired", err)
 	}
@@ -334,7 +385,7 @@ func TestWaitForLink_AccessDenied(t *testing.T) {
 	c.sleep = (&fakeSleeper{}).sleep
 
 	dc := DeviceCode{ExpiresAt: c.clock.Now().Add(300 * time.Second), deviceCode: "dc-4", interval: 5 * time.Second}
-	err := c.WaitForLink(context.Background(), dc)
+	err := c.WaitForLink(context.Background(), hhA, dc)
 	if !errors.Is(err, ErrAccessDenied) {
 		t.Fatalf("err = %v, want ErrAccessDenied", err)
 	}
@@ -352,7 +403,7 @@ func TestWaitForLink_ClientSideExpiryStopsPollingWithoutACall(t *testing.T) {
 	c.sleep = (&fakeSleeper{}).sleep
 
 	dc := DeviceCode{ExpiresAt: clk.Now().Add(-time.Second), deviceCode: "dc-5", interval: 5 * time.Second}
-	err := c.WaitForLink(context.Background(), dc)
+	err := c.WaitForLink(context.Background(), hhA, dc)
 	if !errors.Is(err, ErrDeviceCodeExpired) {
 		t.Fatalf("err = %v, want ErrDeviceCodeExpired", err)
 	}
@@ -371,9 +422,45 @@ func TestWaitForLink_ContextCancelled(t *testing.T) {
 	cancel()
 
 	dc := DeviceCode{ExpiresAt: c.clock.Now().Add(300 * time.Second), deviceCode: "dc-6", interval: 5 * time.Second}
-	err := c.WaitForLink(ctx, dc)
+	err := c.WaitForLink(ctx, hhA, dc)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+}
+
+func TestWaitForLink_LinksOnlyTheGivenHousehold(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, http.StatusOK, map[string]interface{}{
+			"access_token": "B-access-1", "refresh_token": "B-refresh-1", "expires_in": 600,
+		})
+	}))
+	defer srv.Close()
+
+	aBefore := store.TadoToken{
+		AccessToken:  strp("A-access"),
+		RefreshToken: strp("A-refresh"),
+		HomeID:       strp("home-A"),
+		State:        store.TadoLinked,
+	}
+	repo := repoWith(aBefore)
+	c := NewClient(repo, WithClock(newFakeClock(time.Now())))
+	c.baseURL = srv.URL
+	c.sleep = (&fakeSleeper{}).sleep
+
+	dc := DeviceCode{ExpiresAt: c.clock.Now().Add(300 * time.Second), deviceCode: "dc-b", interval: 5 * time.Second}
+	if err := c.WaitForLink(context.Background(), hhB, dc); err != nil {
+		t.Fatalf("WaitForLink: %v", err)
+	}
+
+	b := repo.snapshot(hhB)
+	if str(b.AccessToken) != "B-access-1" || str(b.RefreshToken) != "B-refresh-1" || b.State != store.TadoLinked {
+		t.Errorf("household B = access %q refresh %q state %q, want its new link", str(b.AccessToken), str(b.RefreshToken), b.State)
+	}
+	if b.HomeID != nil {
+		t.Errorf("household B HomeID = %q, want none: it has not asked Tado for its home yet", *b.HomeID)
+	}
+	if got := repo.snapshot(hhA); !reflect.DeepEqual(got, aBefore) {
+		t.Errorf("household A's row changed when B linked: %+v", c.Status(context.Background(), hhA))
 	}
 }
 
@@ -395,7 +482,7 @@ func TestWaitForLink_CommitFailureReturnsErrTokenLost(t *testing.T) {
 	c.sleep = (&fakeSleeper{}).sleep
 
 	dc := DeviceCode{ExpiresAt: c.clock.Now().Add(300 * time.Second), deviceCode: "dc-7", interval: 5 * time.Second}
-	err := c.WaitForLink(context.Background(), dc)
+	err := c.WaitForLink(context.Background(), hhA, dc)
 	if !errors.Is(err, ErrTokenLost) {
 		t.Fatalf("err = %v, want ErrTokenLost", err)
 	}
@@ -404,7 +491,7 @@ func TestWaitForLink_CommitFailureReturnsErrTokenLost(t *testing.T) {
 	if !errors.Is(err, errCommitFailed) {
 		t.Errorf("err = %v, want the commit cause to survive wrapping", err)
 	}
-	if row := repo.snapshot(); row.AccessToken != nil {
+	if row := repo.snapshot(hhA); row.AccessToken != nil {
 		t.Errorf("AccessToken = %v, want unchanged (nil, never linked)", row.AccessToken)
 	}
 }
@@ -429,23 +516,23 @@ func TestRefresh_SuccessRotatesToken(t *testing.T) {
 	defer srv.Close()
 
 	home := "home-1"
-	repo := &fakeRepo{row: store.TadoToken{
+	repo := repoWith(store.TadoToken{
 		AccessToken:       strp("old-access"),
 		AccessExpiresAt:   timep(time.Now()),
 		RefreshToken:      strp("old-refresh"),
 		RefreshObtainedAt: timep(time.Now().Add(-24 * time.Hour)),
 		HomeID:            &home,
 		State:             store.TadoLinked,
-	}}
+	})
 	clk := newFakeClock(time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC))
 	c := NewClient(repo, WithClock(clk))
 	c.baseURL = srv.URL
 
-	if err := c.Refresh(context.Background()); err != nil {
+	if err := c.Refresh(context.Background(), hhA); err != nil {
 		t.Fatalf("Refresh: %v", err)
 	}
 
-	row := repo.snapshot()
+	row := repo.snapshot(hhA)
 	if row.PreviousRefreshToken == nil || *row.PreviousRefreshToken != "old-refresh" {
 		t.Errorf("PreviousRefreshToken = %v, want old-refresh", row.PreviousRefreshToken)
 	}
@@ -472,28 +559,28 @@ func TestRefresh_InvalidGrantDrivesNeedsReauth(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	repo := &fakeRepo{row: store.TadoToken{
+	repo := repoWith(store.TadoToken{
 		RefreshToken: strp("old-refresh"),
 		State:        store.TadoLinked,
-	}}
+	})
 	c := NewClient(repo, WithClock(newFakeClock(time.Now())))
 	c.baseURL = srv.URL
 
-	err := c.Refresh(context.Background())
+	err := c.Refresh(context.Background(), hhA)
 	if !errors.Is(err, ErrNeedsReauth) {
 		t.Fatalf("err = %v, want ErrNeedsReauth", err)
 	}
-	if got := repo.snapshot().State; got != store.TadoNeedsReauth {
+	if got := repo.snapshot(hhA).State; got != store.TadoNeedsReauth {
 		t.Errorf("State = %q, want needs_reauth", got)
 	}
 }
 
 func TestRefresh_NoRefreshTokenOnRecord(t *testing.T) {
-	repo := &fakeRepo{row: store.TadoToken{State: store.TadoUnlinked}}
+	repo := repoWith(store.TadoToken{State: store.TadoUnlinked})
 	c := NewClient(repo, WithClock(newFakeClock(time.Now())))
 	c.baseURL = "http://unused.invalid"
 
-	if err := c.Refresh(context.Background()); err == nil {
+	if err := c.Refresh(context.Background(), hhA); err == nil {
 		t.Fatal("Refresh: want error when there is no refresh token, got nil")
 	}
 }
@@ -511,23 +598,21 @@ func TestRefresh_CommitFailureLeavesOldTokenInPlace(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	repo := &fakeRepo{
-		row: store.TadoToken{
-			AccessToken:  strp("old-access"),
-			RefreshToken: strp("old-refresh"),
-			State:        store.TadoLinked,
-		},
-		failCommit: true,
-	}
+	repo := repoWith(store.TadoToken{
+		AccessToken:  strp("old-access"),
+		RefreshToken: strp("old-refresh"),
+		State:        store.TadoLinked,
+	})
+	repo.failCommit = true
 	c := NewClient(repo, WithClock(newFakeClock(time.Now())))
 	c.baseURL = srv.URL
 
-	err := c.Refresh(context.Background())
+	err := c.Refresh(context.Background(), hhA)
 	if !errors.Is(err, ErrTokenLost) {
 		t.Fatalf("err = %v, want ErrTokenLost", err)
 	}
 
-	row := repo.snapshot()
+	row := repo.snapshot(hhA)
 	if row.AccessToken == nil || *row.AccessToken != "old-access" {
 		t.Errorf("AccessToken = %v, want unchanged old-access", row.AccessToken)
 	}
@@ -571,10 +656,10 @@ func TestRefresh_ConcurrentNoDoubleSpend(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	repo := &fakeRepo{row: store.TadoToken{
+	repo := repoWith(store.TadoToken{
 		RefreshToken: strp("refresh-0"),
 		State:        store.TadoLinked,
-	}}
+	})
 	c := NewClient(repo, WithClock(newFakeClock(time.Now())))
 	c.baseURL = srv.URL
 
@@ -584,7 +669,7 @@ func TestRefresh_ConcurrentNoDoubleSpend(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs[i] = c.Refresh(context.Background())
+			errs[i] = c.Refresh(context.Background(), hhA)
 		}(i)
 	}
 	wg.Wait()
@@ -607,9 +692,169 @@ func TestRefresh_ConcurrentNoDoubleSpend(t *testing.T) {
 		t.Fatalf("distinct refresh tokens spent = %d, want 2 (refresh-0, then whatever it rotated to)", distinct)
 	}
 
-	final := repo.snapshot()
+	final := repo.snapshot(hhA)
 	if final.AccessToken == nil || *final.AccessToken != "access-2" {
 		t.Errorf("final AccessToken = %v, want access-2 (both goroutines converge on the second rotation)", final.AccessToken)
+	}
+}
+
+// TestRefresh_TwoHouseholdsConcurrentlyKeepTheirOwnChain holds each
+// household's token request open at the server until the other's has arrived,
+// so the two rotations overlap, then proves neither spent, read or overwrote
+// the other's token. The server issues tokens named after the refresh token
+// it was shown, so a row ending with the neighbour's token is visible.
+func TestRefresh_TwoHouseholdsConcurrentlyKeepTheirOwnChain(t *testing.T) {
+	logs := captureLogs(t)
+
+	type chain struct {
+		hh                           domain.HouseholdID
+		access, refresh, home        string
+		nextAccess, nextRefreshToken string
+	}
+	chains := []chain{
+		{hh: hhA, access: "A-access-0", refresh: "A-refresh-0", home: "home-A", nextAccess: "A-access-1", nextRefreshToken: "A-refresh-1"},
+		{hh: hhB, access: "B-access-0", refresh: "B-refresh-0", home: "home-B", nextAccess: "B-access-1", nextRefreshToken: "B-refresh-1"},
+	}
+
+	var (
+		mu       sync.Mutex
+		spent    = map[string]int{}
+		inFlight atomic.Int32
+	)
+	bothArrived := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("parsing form: %v", err)
+		}
+		presented := r.FormValue("refresh_token")
+		mu.Lock()
+		spent[presented]++
+		firstSpend := spent[presented] == 1
+		mu.Unlock()
+
+		if inFlight.Add(1) == 2 {
+			close(bothArrived)
+		}
+		select {
+		case <-bothArrived:
+		case <-time.After(5 * time.Second):
+			t.Errorf("a refresh waited alone at the token endpoint: the two households did not overlap")
+		}
+
+		for _, ch := range chains {
+			if presented == ch.refresh && firstSpend {
+				writeJSON(t, w, http.StatusOK, map[string]interface{}{
+					"access_token": ch.nextAccess, "refresh_token": ch.nextRefreshToken, "expires_in": 600,
+				})
+				return
+			}
+		}
+		writeJSON(t, w, http.StatusBadRequest, map[string]interface{}{"error": "invalid_grant"})
+	}))
+	defer srv.Close()
+
+	repo := &fakeRepo{}
+	for _, ch := range chains {
+		repo.seed(ch.hh, store.TadoToken{
+			AccessToken:  strp(ch.access),
+			RefreshToken: strp(ch.refresh),
+			HomeID:       strp(ch.home),
+			State:        store.TadoLinked,
+		})
+	}
+	c := NewClient(repo, WithClock(newFakeClock(time.Now())))
+	c.baseURL = srv.URL
+
+	var wg sync.WaitGroup
+	errs := make([]error, len(chains))
+	for i, ch := range chains {
+		wg.Add(1)
+		go func(i int, hh domain.HouseholdID) {
+			defer wg.Done()
+			errs[i] = c.Refresh(context.Background(), hh)
+		}(i, ch.hh)
+	}
+	wg.Wait()
+
+	for i, ch := range chains {
+		if errs[i] != nil {
+			t.Fatalf("household %s: Refresh: %v", ch.hh, errs[i])
+		}
+		row := repo.snapshot(ch.hh)
+		if str(row.AccessToken) != ch.nextAccess || str(row.RefreshToken) != ch.nextRefreshToken {
+			t.Errorf("household %s ends holding access %q refresh %q, want its own %q / %q",
+				ch.hh, str(row.AccessToken), str(row.RefreshToken), ch.nextAccess, ch.nextRefreshToken)
+		}
+		if str(row.PreviousRefreshToken) != ch.refresh {
+			t.Errorf("household %s PreviousRefreshToken = %q, want the token it just spent, %q",
+				ch.hh, str(row.PreviousRefreshToken), ch.refresh)
+		}
+		if str(row.HomeID) != ch.home || row.State != store.TadoLinked {
+			t.Errorf("household %s = home %q state %q, want %q linked", ch.hh, str(row.HomeID), row.State, ch.home)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(spent) != len(chains) {
+		t.Errorf("refresh tokens presented = %v, want exactly one per household", spent)
+	}
+	for _, ch := range chains {
+		if spent[ch.refresh] != 1 {
+			t.Errorf("household %s's refresh token spent %d times, want exactly 1", ch.hh, spent[ch.refresh])
+		}
+		for _, token := range []string{ch.access, ch.refresh, ch.nextAccess, ch.nextRefreshToken} {
+			if strings.Contains(logs.String(), token) {
+				t.Errorf("log output contains household %s's token material", ch.hh)
+			}
+		}
+	}
+}
+
+func TestRefresh_InvalidGrantForOneHouseholdLeavesTheOtherLinked(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("parsing form: %v", err)
+		}
+		if r.FormValue("refresh_token") != "A-dead-refresh" {
+			t.Errorf("token endpoint was shown a refresh token that is not household A's")
+		}
+		writeJSON(t, w, http.StatusBadRequest, map[string]interface{}{"error": "invalid_grant"})
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	bBefore := store.TadoToken{
+		AccessToken:          strp("B-access"),
+		AccessExpiresAt:      timep(now.Add(10 * time.Minute)),
+		RefreshToken:         strp("B-refresh"),
+		PreviousRefreshToken: strp("B-previous-refresh"),
+		RefreshObtainedAt:    timep(now),
+		HomeID:               strp("home-B"),
+		State:                store.TadoLinked,
+	}
+	repo := repoWith(store.TadoToken{
+		AccessToken:  strp("A-access"),
+		RefreshToken: strp("A-dead-refresh"),
+		HomeID:       strp("home-A"),
+		State:        store.TadoLinked,
+	})
+	repo.seed(hhB, bBefore)
+	c := NewClient(repo, WithClock(newFakeClock(now)))
+	c.baseURL = srv.URL
+
+	if err := c.Refresh(context.Background(), hhA); !errors.Is(err, ErrNeedsReauth) {
+		t.Fatalf("err = %v, want ErrNeedsReauth", err)
+	}
+	if got := c.Status(context.Background(), hhA).State; got != climate.StateNeedsReauth {
+		t.Errorf("household A state = %q, want needs_reauth", got)
+	}
+	if got := c.Status(context.Background(), hhB).State; got != climate.StateLinked {
+		t.Errorf("household B state = %q, want linked", got)
+	}
+	if got := repo.snapshot(hhB); !reflect.DeepEqual(got, bBefore) {
+		t.Errorf("household B's row changed when A's refresh token was rejected")
 	}
 }
 
@@ -689,15 +934,15 @@ func TestStatus_MapsStoredToken(t *testing.T) {
 	home := "home-42"
 	accessExp := time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC)
 	refreshObtained := time.Date(2024, 1, 1, 9, 0, 0, 0, time.UTC)
-	repo := &fakeRepo{row: store.TadoToken{
+	repo := repoWith(store.TadoToken{
 		HomeID:            &home,
 		AccessExpiresAt:   &accessExp,
 		RefreshObtainedAt: &refreshObtained,
 		State:             store.TadoLinked,
-	}}
+	})
 	c := NewClient(repo, WithClock(newFakeClock(time.Now())))
 
-	got := c.Status(context.Background())
+	got := c.Status(context.Background(), hhA)
 	want := climate.LinkStatus{
 		State:             climate.StateLinked,
 		HomeID:            "home-42",
@@ -710,10 +955,10 @@ func TestStatus_MapsStoredToken(t *testing.T) {
 }
 
 func TestStatus_NilFieldsBecomeZeroValues(t *testing.T) {
-	repo := &fakeRepo{row: store.TadoToken{State: store.TadoUnlinked}}
+	repo := repoWith(store.TadoToken{State: store.TadoUnlinked})
 	c := NewClient(repo, WithClock(newFakeClock(time.Now())))
 
-	got := c.Status(context.Background())
+	got := c.Status(context.Background(), hhA)
 	want := climate.LinkStatus{State: climate.StateUnlinked}
 	if got != want {
 		t.Errorf("Status() = %+v, want %+v", got, want)
@@ -724,7 +969,7 @@ func TestStatus_LoadErrorReportsUnlinkedWithoutPanicOrError(t *testing.T) {
 	repo := &fakeRepo{loadErr: errors.New("db down")}
 	c := NewClient(repo, WithClock(newFakeClock(time.Now())))
 
-	got := c.Status(context.Background())
+	got := c.Status(context.Background(), hhA)
 	want := climate.LinkStatus{State: climate.StateUnlinked}
 	if got != want {
 		t.Errorf("Status() = %+v, want %+v", got, want)
@@ -733,49 +978,60 @@ func TestStatus_LoadErrorReportsUnlinkedWithoutPanicOrError(t *testing.T) {
 
 // --- no token leaks -----------------------------------------------------
 
-// TestNoTokenLeakInLogsOrErrors seeds a distinctive token value through both
-// the fake server and the stored row, forces the one error/log path that
-// exists in this package (a post-exchange commit failure), and asserts the
-// marker never appears in the returned error string, in Status(), or in any
-// log line.
+// TestNoTokenLeakInLogsOrErrors gives each household a distinctive token
+// value, in its stored row and in what the fake server issues it, forces the
+// one error/log path that exists in this package (a post-exchange commit
+// failure) for both, and asserts no marker appears in a returned error
+// string, in Status(), or in any log line.
 func TestNoTokenLeakInLogsOrErrors(t *testing.T) {
-	const secretMarker = "SEKRIT-TOKEN-VALUE-DO-NOT-LEAK"
-
-	var logBuf bytes.Buffer
-	prevLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
-	defer slog.SetDefault(prevLogger)
+	secrets := map[domain.HouseholdID]string{
+		hhA: "SEKRIT-TOKEN-OF-A-DO-NOT-LEAK",
+		hhB: "SEKRIT-TOKEN-OF-B-DO-NOT-LEAK",
+	}
+	leaks := func(text string) bool {
+		for _, secret := range secrets {
+			if strings.Contains(text, secret) {
+				return true
+			}
+		}
+		return false
+	}
+	logs := captureLogs(t)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("parsing form: %v", err)
+		}
+		presented := r.FormValue("refresh_token")
 		writeJSON(t, w, http.StatusOK, map[string]interface{}{
-			"access_token": secretMarker, "refresh_token": secretMarker, "expires_in": 600,
+			"access_token": presented + "-ACCESS", "refresh_token": presented + "-NEXT", "expires_in": 600,
 		})
 	}))
 	defer srv.Close()
 
-	repo := &fakeRepo{
-		row: store.TadoToken{
-			RefreshToken: strp(secretMarker),
-			State:        store.TadoLinked,
-		},
-		failCommit: true,
+	repo := &fakeRepo{failCommit: true}
+	for hh, secret := range secrets {
+		repo.seed(hh, store.TadoToken{RefreshToken: strp(secret), State: store.TadoLinked})
 	}
 	c := NewClient(repo, WithClock(newFakeClock(time.Now())))
 	c.baseURL = srv.URL
 
-	err := c.Refresh(context.Background())
-	if err == nil {
-		t.Fatal("Refresh: want an error from the forced commit failure, got nil")
+	for hh := range secrets {
+		err := c.Refresh(context.Background(), hh)
+		if !errors.Is(err, ErrTokenLost) {
+			t.Fatalf("household %s: err = %v, want ErrTokenLost from the forced commit failure", hh, err)
+		}
+		if leaks(err.Error()) {
+			t.Errorf("household %s: error string contains token material", hh)
+		}
+		if leaks(fmt.Sprintf("%+v", c.Status(context.Background(), hh))) {
+			t.Errorf("household %s: Status() contains token material", hh)
+		}
+		if !strings.Contains(logs.String(), "household_id="+hh.String()) {
+			t.Errorf("no log line names household %s:\n%s", hh, logs.String())
+		}
 	}
-	if strings.Contains(err.Error(), secretMarker) {
-		t.Errorf("error string contains token material: %v", err)
-	}
-	if strings.Contains(logBuf.String(), secretMarker) {
-		t.Errorf("log output contains token material:\n%s", logBuf.String())
-	}
-
-	status := c.Status(context.Background())
-	if strings.Contains(fmt.Sprintf("%+v", status), secretMarker) {
-		t.Errorf("Status() contains token material: %+v", status)
+	if leaks(logs.String()) {
+		t.Errorf("log output contains token material")
 	}
 }

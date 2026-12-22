@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -12,9 +13,13 @@ import (
 	"time"
 
 	"github.com/BartolottiLuca/plantation/internal/domain"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// home is the default household: every test that is not about isolation acts as it.
+var home = domain.DefaultHouseholdID
 
 func testDSN(t *testing.T) string {
 	t.Helper()
@@ -22,7 +27,46 @@ func testDSN(t *testing.T) string {
 	if dsn == "" {
 		t.Skip("PLANTATION_TEST_DSN unset")
 	}
+	if err := checkTestDatabase(dsn); err != nil {
+		t.Fatal(err)
+	}
 	return dsn
+}
+
+func checkTestDatabase(dsn string) error {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return fmt.Errorf("PLANTATION_TEST_DSN is not a usable DSN: %w", err)
+	}
+	if name := cfg.ConnConfig.Database; !strings.HasSuffix(name, "_test") {
+		return fmt.Errorf("PLANTATION_TEST_DSN names database %q: these tests truncate every table, so the name must end in _test", name)
+	}
+	return nil
+}
+
+func TestCheckTestDatabaseAcceptsOnlyNamesEndingInTest(t *testing.T) {
+	cases := []struct {
+		name string
+		dsn  string
+		ok   bool
+	}{
+		{"url", "postgres://u:p@localhost:5432/plantation_test", true},
+		{"url with parameters", "postgres://u:p@localhost:5432/plantation_test?sslmode=disable", true},
+		{"keyword form", "host=localhost user=u dbname=plantation_test", true},
+		{"the README's dev database", "postgres://plantation:plantation@localhost:5432/plantation", false},
+		{"test in the middle of the name", "postgres://u:p@localhost:5432/plantation_test_copy", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := checkTestDatabase(c.dsn)
+			if c.ok && err != nil {
+				t.Fatalf("refused a test database: %v", err)
+			}
+			if !c.ok && err == nil {
+				t.Fatal("accepted a database whose name does not end in _test")
+			}
+		})
+	}
 }
 
 func testLog() *slog.Logger {
@@ -56,20 +100,13 @@ func resetData(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	ctx := context.Background()
 	_, err := pool.Exec(ctx, `
-		TRUNCATE notifications, room_climate_samples, weather_daily,
+		TRUNCATE notifications, room_climate_samples, weather_daily, tado_token,
 			care_events, care_tasks, species_tasks, plants, species
-		RESTART IDENTITY CASCADE;
-		UPDATE tado_token SET
-			access_token = NULL,
-			access_expires_at = NULL,
-			refresh_token = NULL,
-			previous_refresh_token = NULL,
-			refresh_obtained_at = NULL,
-			home_id = NULL,
-			state = 'unlinked',
-			updated_at = now()
-		WHERE id = 1`)
+		RESTART IDENTITY CASCADE`)
 	if err != nil {
+		t.Fatalf("resetData: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM households WHERE id <> $1`, uuid.UUID(home)); err != nil {
 		t.Fatalf("resetData: %v", err)
 	}
 }

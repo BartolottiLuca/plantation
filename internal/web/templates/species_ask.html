@@ -1,8 +1,27 @@
-{{define "title"}}Add a species · Plantation{{end}}
+{{define "title"}}Add a species · Sillgrove{{end}}
 {{define "content"}}
 <h1>Add a species</h1>
-<p>Describe the plant and an AI model will draft its record — how thirsty it is, when it rests, what care it needs. It is saved straight away and you can check or edit it afterwards. Whether it lives indoors or out is set on each plant, so one species serves both.</p>
+<p>Describe the plant and an AI model will draft its record — how thirsty it is, when it rests, what care it needs. It is saved straight away unless the AI is unsure which plant you mean, and you can edit it afterwards. Whether it lives indoors or out is set on each plant, so one species serves both.</p>
 {{if .Error}}<p class="warn" role="alert">{{.Error}}</p>{{end}}
+{{if .Matches}}
+<section class="draft-note" aria-labelledby="matches-heading">
+  <h2 id="matches-heading">You may already have this</h2>
+  <p>Nothing has been drafted yet. Is it one of these?</p>
+  <ul class="alternatives">
+    {{range .Matches}}
+    <li><strong>{{.CommonName}}</strong> ({{.ScientificName}}):
+      {{if .Retired}}retired, so <a href="/species/{{.Slug}}/edit">bring it back</a> to use it{{else}}<a href="/plants/new?species={{.Slug}}">use it for a plant</a>{{end}}</li>
+    {{end}}
+  </ul>
+  <form method="post" action="/species/draft">
+    <input type="hidden" name="anyway" value="1">
+    <input type="hidden" name="name" value="{{.Name}}">
+    <input type="hidden" name="label_text" value="{{.LabelText}}">
+    <input type="hidden" name="notes" value="{{.Notes}}">
+    <button type="submit" class="link">None of these, draft {{.Name}} anyway</button>
+  </form>
+</section>
+{{end}}
 <form class="plant-form" method="post" action="/species/draft">
   <label for="name">What is it called?
     <input id="name" name="name" type="text" required maxlength="120" value="{{.Name}}" placeholder="monstera, or Ficus lyrata" autocomplete="off">
@@ -13,7 +32,7 @@
   </label>
 
   <label for="notes">Anything else <span class="meta">(optional)</span>
-    <textarea id="notes" name="notes" rows="3" maxlength="1000" placeholder="leaves, size, where you got it"></textarea>
+    <textarea id="notes" name="notes" rows="3" maxlength="1000" placeholder="leaves, size, where you got it">{{.Notes}}</textarea>
   </label>
 
   <button type="submit">Draft with AI</button>

@@ -21,14 +21,14 @@ func TestClaimReturnsFalseForExistingKey(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			first, err := repo.Claim(ctx, tc.key, tc.kind)
+			first, err := repo.Claim(ctx, home, tc.key, tc.kind)
 			if err != nil {
 				t.Fatalf("first Claim: %v", err)
 			}
 			if !first {
 				t.Fatal("first Claim = false, want true")
 			}
-			second, err := repo.Claim(ctx, tc.key, tc.kind)
+			second, err := repo.Claim(ctx, home, tc.key, tc.kind)
 			if err != nil {
 				t.Fatalf("second Claim: %v", err)
 			}
@@ -44,11 +44,11 @@ func TestStaleClaimsAndStatusTransitions(t *testing.T) {
 	repo := NewNotificationRepo(pool)
 	ctx := context.Background()
 
-	claimed, err := repo.Claim(ctx, "digest:2026-09-12", "digest")
+	claimed, err := repo.Claim(ctx, home, "digest:2026-09-12", "digest")
 	if err != nil || !claimed {
 		t.Fatalf("Claim: claimed=%v err=%v", claimed, err)
 	}
-	if err := repo.RecordSkipped(ctx, "digest:2026-09-12", "digest"); err != nil {
+	if err := repo.RecordSkipped(ctx, home, "digest:2026-09-12", "digest"); err != nil {
 		t.Fatalf("RecordSkipped on existing key: %v", err)
 	}
 
@@ -60,7 +60,7 @@ func TestStaleClaimsAndStatusTransitions(t *testing.T) {
 		t.Fatalf("StaleClaims = %+v, want the claimed digest", stale)
 	}
 
-	if err := repo.MarkSent(ctx, "digest:2026-09-12"); err != nil {
+	if err := repo.MarkSent(ctx, home, "digest:2026-09-12"); err != nil {
 		t.Fatalf("MarkSent: %v", err)
 	}
 	stale, err = repo.StaleClaims(ctx, time.Now().UTC().Add(time.Minute))

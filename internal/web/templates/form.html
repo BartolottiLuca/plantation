@@ -1,4 +1,4 @@
-{{define "title"}}{{.Heading}} · Plantation{{end}}
+{{define "title"}}{{.Heading}} · Sillgrove{{end}}
 {{define "content"}}
 <h1>{{.Heading}}</h1>
 {{with .Drafted}}<p class="warn" role="status">Added <strong>{{.CommonName}}</strong> ({{.ScientificName}}), drafted by AI ({{.AIModel}}) and saved without review. <a href="/species/{{.Slug}}/edit">Check or edit its numbers</a>.</p>{{end}}
@@ -59,6 +59,13 @@
     <input id="pot_diameter_cm" name="pot_diameter_cm" type="number" min="4" max="200" value="{{.Form.PotDiameterCM}}">
     {{with fieldErr .Form.Errors "pot_diameter_cm"}}<span class="error">{{.}}</span>{{end}}
   </label>
+
+  {{if .New}}
+  <label for="last_watered">Last watered
+    <input id="last_watered" name="last_watered" type="date" min="{{.OldestLastWatered}}" max="{{.Today}}" value="{{.Form.LastWatered}}">
+    {{with fieldErr .Form.Errors "last_watered"}}<span class="error">{{.}}</span>{{else}}<span class="meta">Watering reminders count from this day; empty means today.</span>{{end}}
+  </label>
+  {{end}}
 
   <fieldset>
     <legend>Exposure</legend>

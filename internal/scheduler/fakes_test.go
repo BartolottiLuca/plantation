@@ -1,8 +1,13 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"log/slog"
+	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/BartolottiLuca/plantation/internal/care"
@@ -11,6 +16,11 @@ import (
 	"github.com/BartolottiLuca/plantation/internal/notify"
 	"github.com/BartolottiLuca/plantation/internal/store"
 	"github.com/google/uuid"
+)
+
+var (
+	hhA = domain.HouseholdID(uuid.MustParse("0a000000-0000-0000-0000-00000000000a"))
+	hhB = domain.HouseholdID(uuid.MustParse("0b000000-0000-0000-0000-00000000000b"))
 )
 
 type testClock struct {
@@ -36,76 +46,113 @@ func (c *testClock) add(d time.Duration) {
 	c.mu.Unlock()
 }
 
+type fakeHouseholds struct {
+	mu    sync.Mutex
+	list  []domain.Household
+	err   error
+	calls int
+}
+
+func households(ids ...domain.HouseholdID) *fakeHouseholds {
+	h := &fakeHouseholds{}
+	for _, id := range ids {
+		h.list = append(h.list, domain.Household{ID: id, Name: id.String()})
+	}
+	return h
+}
+
+func (h *fakeHouseholds) List(context.Context) ([]domain.Household, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.calls++
+	if h.err != nil {
+		return nil, h.err
+	}
+	return h.list, nil
+}
+
+// sendKey mirrors the outbox's uniqueness: a dedupe key is unique within its
+// household, so two households each own their own digest:<today>.
+type sendKey struct {
+	hh  domain.HouseholdID
+	key string
+}
+
 type fakeNotify struct {
 	mu      sync.Mutex
-	sent    []string
-	kinds   map[string]string
-	bodies  map[string]notify.Message
+	sent    []sendKey
+	kinds   map[sendKey]string
+	bodies  map[sendKey]notify.Message
 	fail    error
 	failKey string
 }
 
 func newFakeNotify() *fakeNotify {
-	return &fakeNotify{kinds: map[string]string{}, bodies: map[string]notify.Message{}}
+	return &fakeNotify{kinds: map[sendKey]string{}, bodies: map[sendKey]notify.Message{}}
 }
 
-func (f *fakeNotify) SendOnce(_ context.Context, dedupeKey, kind string, msg notify.Message) error {
+func (f *fakeNotify) SendOnce(_ context.Context, hh domain.HouseholdID, dedupeKey, kind string, msg notify.Message) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.fail != nil && (f.failKey == "" || f.failKey == dedupeKey) {
 		return f.fail
 	}
-	if _, ok := f.kinds[dedupeKey]; ok {
+	k := sendKey{hh: hh, key: dedupeKey}
+	if _, ok := f.kinds[k]; ok {
 		return nil
 	}
 	if msg.Title == "" && msg.Description == "" {
-		f.kinds[dedupeKey] = "skipped"
-		f.sent = append(f.sent, dedupeKey)
+		f.kinds[k] = "skipped"
+		f.sent = append(f.sent, k)
 		return nil
 	}
-	f.kinds[dedupeKey] = kind
-	f.bodies[dedupeKey] = msg
-	f.sent = append(f.sent, dedupeKey)
+	f.kinds[k] = kind
+	f.bodies[k] = msg
+	f.sent = append(f.sent, k)
 	return nil
 }
 
-func (f *fakeNotify) keys(prefix string) []string {
+func (f *fakeNotify) keys(hh domain.HouseholdID, prefix string) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []string
 	for _, k := range f.sent {
-		if len(prefix) == 0 || len(k) >= len(prefix) && k[:len(prefix)] == prefix {
-			out = append(out, k)
+		if k.hh == hh && strings.HasPrefix(k.key, prefix) {
+			out = append(out, k.key)
 		}
 	}
 	return out
 }
 
-func (f *fakeNotify) digestSent() []string {
+func (f *fakeNotify) digestSent(hh domain.HouseholdID) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []string
 	for _, k := range f.sent {
-		if len(k) >= 7 && k[:7] == "digest:" && f.kinds[k] == "digest" {
-			out = append(out, k)
+		if k.hh == hh && strings.HasPrefix(k.key, "digest:") && f.kinds[k] == "digest" {
+			out = append(out, k.key)
 		}
 	}
 	return out
 }
 
-func (f *fakeNotify) has(key string) bool {
+func (f *fakeNotify) has(hh domain.HouseholdID, key string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	_, ok := f.kinds[key]
+	_, ok := f.kinds[sendKey{hh: hh, key: key}]
 	return ok
 }
 
-// bodyOf returns the message sent under key, so a test can check what the
-// digest actually said rather than only that something was sent.
-func (f *fakeNotify) bodyOf(key string) notify.Message {
+func (f *fakeNotify) kindOf(hh domain.HouseholdID, key string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.bodies[key]
+	return f.kinds[sendKey{hh: hh, key: key}]
+}
+
+func (f *fakeNotify) bodyOf(hh domain.HouseholdID, key string) notify.Message {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.bodies[sendKey{hh: hh, key: key}]
 }
 
 type fakeWeather struct {
@@ -142,48 +189,136 @@ func (a fakeAge) LastFetchedAt(context.Context, string) (time.Time, error) {
 }
 
 type fakePlants struct {
-	rows []store.PlantWithSpecies
-	err  error
+	byHH map[domain.HouseholdID][]store.PlantWithSpecies
+	fail map[domain.HouseholdID]error
 }
 
-func (p *fakePlants) List(context.Context) ([]store.PlantWithSpecies, error) {
-	if p.err != nil {
-		return nil, p.err
+func plantsIn(hh domain.HouseholdID, rows ...store.PlantWithSpecies) *fakePlants {
+	return &fakePlants{byHH: map[domain.HouseholdID][]store.PlantWithSpecies{hh: rows}}
+}
+
+func (p *fakePlants) List(_ context.Context, hh domain.HouseholdID) ([]store.PlantWithSpecies, error) {
+	if err := p.fail[hh]; err != nil {
+		return nil, err
 	}
-	return p.rows, nil
+	return p.byHH[hh], nil
 }
 
 type fakeEvents struct {
-	mu      sync.Mutex
-	byPlant map[uuid.UUID][]domain.CareEvent
-	err     error
+	mu   sync.Mutex
+	byHH map[domain.HouseholdID]map[uuid.UUID][]domain.CareEvent
+	err  error
 }
 
-func (e *fakeEvents) LatestByKind(_ context.Context, plantID uuid.UUID) ([]domain.CareEvent, error) {
+func (e *fakeEvents) LatestByKindForPlants(_ context.Context, hh domain.HouseholdID, plantIDs []uuid.UUID) (map[uuid.UUID][]domain.CareEvent, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.err != nil {
 		return nil, e.err
 	}
-	return e.byPlant[plantID], nil
+	out := map[uuid.UUID][]domain.CareEvent{}
+	for _, id := range plantIDs {
+		if ev, ok := e.byHH[hh][id]; ok {
+			out[id] = ev
+		}
+	}
+	return out, nil
+}
+
+type fakeTasks struct {
+	byHH map[domain.HouseholdID]map[uuid.UUID][]store.CareTask
+	err  error
+}
+
+func (f *fakeTasks) ListForPlants(_ context.Context, hh domain.HouseholdID, ids []uuid.UUID) (map[uuid.UUID][]store.CareTask, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	out := map[uuid.UUID][]store.CareTask{}
+	for _, id := range ids {
+		if r, ok := f.byHH[hh][id]; ok {
+			out[id] = r
+		}
+	}
+	return out, nil
 }
 
 type fakeSampler struct {
-	n      int
-	err    error
-	status climate.LinkStatus
+	mu     sync.Mutex
+	calls  []domain.HouseholdID
+	fail   map[domain.HouseholdID]error
+	status map[domain.HouseholdID]climate.LinkStatus
 }
 
-func (s *fakeSampler) Sample(context.Context) error {
-	s.n++
-	return s.err
+func (s *fakeSampler) Sample(_ context.Context, hh domain.HouseholdID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, hh)
+	return s.fail[hh]
 }
 
-func (s *fakeSampler) Status(context.Context) climate.LinkStatus {
-	if s.status.State == "" {
-		return climate.LinkStatus{State: climate.StateUnlinked}
+func (s *fakeSampler) Status(_ context.Context, hh domain.HouseholdID) climate.LinkStatus {
+	if st, ok := s.status[hh]; ok {
+		return st
 	}
-	return s.status
+	return climate.LinkStatus{State: climate.StateUnlinked}
+}
+
+type fakeTokens struct {
+	byHH map[domain.HouseholdID]store.TadoToken
+}
+
+func (t *fakeTokens) Load(_ context.Context, hh domain.HouseholdID) (store.TadoToken, error) {
+	if tok, ok := t.byHH[hh]; ok {
+		return tok, nil
+	}
+	return store.TadoToken{State: store.TadoUnlinked}, nil
+}
+
+func linkedTokens(ids ...domain.HouseholdID) *fakeTokens {
+	t := &fakeTokens{byHH: map[domain.HouseholdID]store.TadoToken{}}
+	for _, id := range ids {
+		t.byHH[id] = store.TadoToken{State: store.TadoLinked}
+	}
+	return t
+}
+
+// fakeAuth always wants a refresh, so every linked household reaches Refresh.
+type fakeAuth struct {
+	mu    sync.Mutex
+	calls []domain.HouseholdID
+	fail  map[domain.HouseholdID]error
+}
+
+func (a *fakeAuth) NeedsRefresh(store.TadoToken, time.Time) bool { return true }
+
+func (a *fakeAuth) Refresh(_ context.Context, hh domain.HouseholdID) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls = append(a.calls, hh)
+	return a.fail[hh]
+}
+
+type roomKey struct {
+	hh   domain.HouseholdID
+	room string
+}
+
+type fakeClimate struct {
+	means  map[roomKey][]store.ClimateDailyMean
+	latest map[roomKey]store.ClimateSample
+}
+
+func (c *fakeClimate) DailyMeans(_ context.Context, hh domain.HouseholdID, roomID string, _, _ domain.Date) ([]store.ClimateDailyMean, error) {
+	return c.means[roomKey{hh: hh, room: roomID}], nil
+}
+
+func (c *fakeClimate) LatestSample(_ context.Context, hh domain.HouseholdID, roomID string) (store.ClimateSample, error) {
+	s, ok := c.latest[roomKey{hh: hh, room: roomID}]
+	if !ok {
+		return store.ClimateSample{}, store.ErrNotFound
+	}
+	return s, nil
 }
 
 type fakeSweep struct {
@@ -209,6 +344,52 @@ func (r *fakeRetain) PurgeOlderThan(_ context.Context, before time.Time) error {
 	r.n++
 	r.before = before
 	return r.err
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) records(t *testing.T) []map[string]any {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(b.buf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line is not JSON: %q", line)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+// failures returns the activities logged as failed for hh.
+func (b *syncBuffer) failures(t *testing.T, hh domain.HouseholdID) []string {
+	t.Helper()
+	var out []string
+	for _, rec := range b.records(t) {
+		if rec["msg"] == "scheduler activity failed" && rec["household_id"] == hh.String() {
+			out = append(out, rec["activity"].(string))
+		}
+	}
+	return out
+}
+
+func captureLog() (*slog.Logger, *syncBuffer) {
+	buf := &syncBuffer{}
+	return slog.New(slog.NewJSONHandler(buf, nil)), buf
 }
 
 func testSpecies() domain.Species {
@@ -241,19 +422,4 @@ func testPlant(id uuid.UUID, watered time.Time) store.PlantWithSpecies {
 		},
 		Species: testSpecies(),
 	}
-}
-
-func (e *fakeEvents) LatestByKindForPlants(_ context.Context, plantIDs []uuid.UUID) (map[uuid.UUID][]domain.CareEvent, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.err != nil {
-		return nil, e.err
-	}
-	out := map[uuid.UUID][]domain.CareEvent{}
-	for _, id := range plantIDs {
-		if ev, ok := e.byPlant[id]; ok {
-			out[id] = ev
-		}
-	}
-	return out, nil
 }

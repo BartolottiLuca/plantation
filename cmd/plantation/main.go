@@ -16,11 +16,13 @@ import (
 
 	_ "time/tzdata"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/BartolottiLuca/plantation/internal/care"
 	"github.com/BartolottiLuca/plantation/internal/climate/tado"
 	"github.com/BartolottiLuca/plantation/internal/config"
+	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/BartolottiLuca/plantation/internal/notify"
 	"github.com/BartolottiLuca/plantation/internal/scheduler"
 	"github.com/BartolottiLuca/plantation/internal/species"
@@ -80,7 +82,7 @@ func run(args []string) int {
 	case "backfill-weather":
 		return backfillWeather(args[1:])
 	case "send-test-digest":
-		return sendTestDigest()
+		return sendTestDigest(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n", args[0])
 		return 2
@@ -227,6 +229,7 @@ func startRuntime(ctx context.Context, mux *http.ServeMux, pool *pgxpool.Pool, c
 		WeatherEnabled: cfg.WeatherEnabled,
 		TadoEnabled:    cfg.TadoEnabled,
 		Lock:           scheduler.PoolLocker{Pool: pool},
+		Households:     store.NewHouseholdRepo(pool),
 		Weather:        weatherSource(weatherSvc),
 		WAge:           weatherAge,
 		Sampler:        asSampler(sampler),
@@ -268,10 +271,16 @@ func startRuntime(ctx context.Context, mux *http.ServeMux, pool *pgxpool.Pool, c
 		Weather:     weatherSeries(weatherSvc),
 		LocationKey: locationKey,
 		Scheduler:   loop,
+		Household:   defaultHousehold,
 	})
 	ui.Register(mux)
 
 	go loop.Run(ctx)
+}
+
+// Sign-in (ROADMAP phase 3) replaces this resolver and nothing else (SPEC §17).
+func defaultHousehold(*http.Request) (domain.HouseholdID, error) {
+	return domain.DefaultHouseholdID, nil
 }
 
 func weatherSource(svc *weather.Service) scheduler.WeatherSource {
@@ -380,7 +389,12 @@ func backfillWeather(args []string) int {
 // operator can verify PLANTATION_DISCORD_WEBHOOK_URL end-to-end. It needs a
 // live pool because OutboxNotifier's claim row lives in Postgres, same as
 // the eventual scheduled sends.
-func sendTestDigest() int {
+func sendTestDigest(args []string) int {
+	hh, ok := parseHouseholdArg(args)
+	if !ok {
+		return 2
+	}
+
 	cfg, err := config.Load()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "config: %v\n", err)
@@ -407,14 +421,40 @@ func sendTestDigest() int {
 		return 1
 	}
 
+	if _, err := store.NewHouseholdRepo(pool).Get(ctx, hh); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			fmt.Fprintf(os.Stderr, "send-test-digest: no household with id %s\n", hh)
+			return 2
+		}
+		log.Error("get household", "household_id", hh.String(), "err", err)
+		return 1
+	}
+
 	notifier := notify.NewOutboxNotifier(store.NewNotificationRepo(pool), cfg.DiscordWebhook)
 	// Pass time.Now explicitly rather than relying on RunSendTestDigest's
 	// nil-fallback, so the clock read stays visibly owned by cmd (AGENTS.md:
 	// "no time.Now() outside cmd").
-	if err := notify.RunSendTestDigest(ctx, notifier, cfg.BaseURL, time.Now); err != nil {
-		log.Error("send test digest", "err", err)
+	if err := notify.RunSendTestDigest(ctx, notifier, hh, cfg.BaseURL, time.Now); err != nil {
+		log.Error("send test digest", "household_id", hh.String(), "err", err)
 		return 1
 	}
-	log.Info("test digest sent")
+	log.Info("test digest sent", "household_id", hh.String())
 	return 0
+}
+
+func parseHouseholdArg(args []string) (domain.HouseholdID, bool) {
+	switch len(args) {
+	case 0:
+		return domain.DefaultHouseholdID, true
+	case 1:
+		id, err := uuid.Parse(args[0])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "send-test-digest: household id must be a UUID, got %q\n", args[0])
+			return domain.HouseholdID{}, false
+		}
+		return domain.HouseholdID(id), true
+	default:
+		fmt.Fprintln(os.Stderr, "usage: plantation send-test-digest [household-id]")
+		return domain.HouseholdID{}, false
+	}
 }

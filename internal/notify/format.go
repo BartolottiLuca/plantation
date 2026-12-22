@@ -144,7 +144,7 @@ func FormatRainSkip(baseURL string, plantNames []string, date domain.Date) Messa
 // dedupe key's ops:<reason>:<date> shape stays legible in Discord too.
 func FormatOps(reason, detail string) Message {
 	return Message{
-		Title:       fmt.Sprintf("Plantation ops alert: %s", reason),
+		Title:       fmt.Sprintf("Sillgrove ops alert: %s", reason),
 		Description: detail,
 	}
 }

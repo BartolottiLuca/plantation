@@ -18,14 +18,15 @@ func NewCareTaskRepo(pool *pgxpool.Pool) *CareTaskRepo {
 	return &CareTaskRepo{pool: pool}
 }
 
-func (r *CareTaskRepo) List(ctx context.Context, plantID uuid.UUID) ([]CareTask, error) {
+func (r *CareTaskRepo) List(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID) ([]CareTask, error) {
 	var out []CareTask
 	err := Retry(ctx, func(ctx context.Context) error {
 		rows, err := r.pool.Query(ctx, `
-			SELECT id, plant_id, task_slug, enabled, interval_days_override, snoozed_until
-			FROM care_tasks
-			WHERE plant_id = $1
-			ORDER BY task_slug`, plantID)
+			SELECT `+careTaskColumnsPrefixed+`
+			FROM care_tasks t
+			JOIN plants p ON p.id = t.plant_id
+			WHERE t.plant_id = $1 AND p.household_id = $2
+			ORDER BY t.task_slug`, plantID, uuid.UUID(hh))
 		if err != nil {
 			return fmt.Errorf("listing care tasks: %w", err)
 		}
@@ -52,21 +53,23 @@ func (r *CareTaskRepo) List(ctx context.Context, plantID uuid.UUID) ([]CareTask,
 	return out, nil
 }
 
-func (r *CareTaskRepo) Upsert(ctx context.Context, t CareTask) (CareTask, error) {
+func (r *CareTaskRepo) Upsert(ctx context.Context, hh domain.HouseholdID, t CareTask) (CareTask, error) {
 	var out CareTask
 	err := Retry(ctx, func(ctx context.Context) error {
 		row := r.pool.QueryRow(ctx, `
 			INSERT INTO care_tasks (plant_id, task_slug, enabled, interval_days_override, snoozed_until)
-			VALUES ($1, $2, $3, $4, $5)
+			SELECT p.id, $3::text, $4::boolean, $5::int, $6::date
+			FROM plants p
+			WHERE p.id = $1 AND p.household_id = $2
 			ON CONFLICT (plant_id, task_slug) DO UPDATE SET
 				enabled = EXCLUDED.enabled,
 				interval_days_override = EXCLUDED.interval_days_override,
 				snoozed_until = EXCLUDED.snoozed_until
-			RETURNING id, plant_id, task_slug, enabled, interval_days_override, snoozed_until`,
-			t.PlantID, t.TaskSlug, t.Enabled, t.IntervalDaysOverride, dateArg(t.SnoozedUntil))
+			RETURNING `+careTaskColumns,
+			t.PlantID, uuid.UUID(hh), t.TaskSlug, t.Enabled, t.IntervalDaysOverride, dateArg(t.SnoozedUntil))
 		got, err := scanCareTask(row)
 		if err != nil {
-			return fmt.Errorf("upserting care task: %w", err)
+			return fmt.Errorf("upserting care task: %w", mapNoRows(err))
 		}
 		out = got
 		return nil
@@ -74,41 +77,55 @@ func (r *CareTaskRepo) Upsert(ctx context.Context, t CareTask) (CareTask, error)
 	return out, err
 }
 
-func (r *CareTaskRepo) Enable(ctx context.Context, plantID uuid.UUID, taskSlug string) error {
-	return r.setEnabled(ctx, plantID, taskSlug, true)
+func (r *CareTaskRepo) Enable(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID, taskSlug string) error {
+	return r.setEnabled(ctx, hh, plantID, taskSlug, true)
 }
 
-func (r *CareTaskRepo) Disable(ctx context.Context, plantID uuid.UUID, taskSlug string) error {
-	return r.setEnabled(ctx, plantID, taskSlug, false)
+func (r *CareTaskRepo) Disable(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID, taskSlug string) error {
+	return r.setEnabled(ctx, hh, plantID, taskSlug, false)
 }
 
-func (r *CareTaskRepo) setEnabled(ctx context.Context, plantID uuid.UUID, taskSlug string, enabled bool) error {
+func (r *CareTaskRepo) setEnabled(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID, taskSlug string, enabled bool) error {
 	return Retry(ctx, func(ctx context.Context) error {
-		_, err := r.pool.Exec(ctx, `
+		tag, err := r.pool.Exec(ctx, `
 			INSERT INTO care_tasks (plant_id, task_slug, enabled)
-			VALUES ($1, $2, $3)
+			SELECT p.id, $3::text, $4::boolean
+			FROM plants p
+			WHERE p.id = $1 AND p.household_id = $2
 			ON CONFLICT (plant_id, task_slug) DO UPDATE SET enabled = EXCLUDED.enabled`,
-			plantID, taskSlug, enabled)
+			plantID, uuid.UUID(hh), taskSlug, enabled)
 		if err != nil {
 			return fmt.Errorf("setting care task enabled: %w", err)
 		}
-		return nil
-	})
-}
-
-func (r *CareTaskRepo) Snooze(ctx context.Context, plantID uuid.UUID, taskSlug string, until *domain.Date) error {
-	return Retry(ctx, func(ctx context.Context) error {
-		_, err := r.pool.Exec(ctx, `
-			INSERT INTO care_tasks (plant_id, task_slug, snoozed_until)
-			VALUES ($1, $2, $3)
-			ON CONFLICT (plant_id, task_slug) DO UPDATE SET snoozed_until = EXCLUDED.snoozed_until`,
-			plantID, taskSlug, dateArg(until))
-		if err != nil {
-			return fmt.Errorf("snoozing care task: %w", err)
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
 		}
 		return nil
 	})
 }
+
+func (r *CareTaskRepo) Snooze(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID, taskSlug string, until *domain.Date) error {
+	return Retry(ctx, func(ctx context.Context) error {
+		tag, err := r.pool.Exec(ctx, `
+			INSERT INTO care_tasks (plant_id, task_slug, snoozed_until)
+			SELECT p.id, $3::text, $4::date
+			FROM plants p
+			WHERE p.id = $1 AND p.household_id = $2
+			ON CONFLICT (plant_id, task_slug) DO UPDATE SET snoozed_until = EXCLUDED.snoozed_until`,
+			plantID, uuid.UUID(hh), taskSlug, dateArg(until))
+		if err != nil {
+			return fmt.Errorf("snoozing care task: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
+const careTaskColumns = `id, plant_id, task_slug, enabled, interval_days_override, snoozed_until`
+
+const careTaskColumnsPrefixed = `t.id, t.plant_id, t.task_slug, t.enabled, t.interval_days_override, t.snoozed_until`
 
 func scanCareTask(row speciesScanner) (CareTask, error) {
 	var (
@@ -123,18 +140,20 @@ func scanCareTask(row speciesScanner) (CareTask, error) {
 }
 
 // ListForPlants is the batch form of List. The dashboard schedules every plant
-// on one render, so a per-plant query there is one round trip per plant.
-func (r *CareTaskRepo) ListForPlants(ctx context.Context, plantIDs []uuid.UUID) (map[uuid.UUID][]CareTask, error) {
+// on one render, so a per-plant query there is one round trip per plant. Ids of
+// plants outside hh are dropped without an error.
+func (r *CareTaskRepo) ListForPlants(ctx context.Context, hh domain.HouseholdID, plantIDs []uuid.UUID) (map[uuid.UUID][]CareTask, error) {
 	out := map[uuid.UUID][]CareTask{}
 	if len(plantIDs) == 0 {
 		return out, nil
 	}
 	err := Retry(ctx, func(ctx context.Context) error {
 		rows, err := r.pool.Query(ctx, `
-			SELECT id, plant_id, task_slug, enabled, interval_days_override, snoozed_until
-			FROM care_tasks
-			WHERE plant_id = ANY($1)
-			ORDER BY plant_id, task_slug`, plantIDs)
+			SELECT `+careTaskColumnsPrefixed+`
+			FROM care_tasks t
+			JOIN plants p ON p.id = t.plant_id
+			WHERE t.plant_id = ANY($1) AND p.household_id = $2
+			ORDER BY t.plant_id, t.task_slug`, plantIDs, uuid.UUID(hh))
 		if err != nil {
 			return fmt.Errorf("listing care tasks: %w", err)
 		}

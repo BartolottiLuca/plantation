@@ -2,107 +2,165 @@ package notify
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"time"
 
+	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/BartolottiLuca/plantation/internal/store"
+	"github.com/google/uuid"
 )
 
-// fakeRepo is an in-memory OutboxRepo for tests, standing in for
-// *store.NotificationRepo per the card's "depend on store only through a
-// small local interface" requirement.
+var (
+	hhHome  = domain.DefaultHouseholdID
+	hhOther = domain.HouseholdID(uuid.MustParse("00000000-0000-0000-0000-0000000000b2"))
+)
+
+var (
+	_ OutboxRepo = (*fakeRepo)(nil)
+	_ OutboxRepo = (*store.NotificationRepo)(nil)
+)
+
+// outboxKey mirrors the notifications table's unique (household_id, dedupe_key).
+type outboxKey struct {
+	hh        domain.HouseholdID
+	dedupeKey string
+}
+
+// fakeRepo is an in-memory notifications table behaving as
+// store.NotificationRepo does: inserts do nothing on a key its household
+// already holds, and marking a row that household does not hold is
+// store.ErrNotFound.
 type fakeRepo struct {
 	mu sync.Mutex
 
-	claimed    map[string]bool
+	rows       map[outboxKey]*store.Notification
 	claimCalls int
 
-	sent    []string
-	failed  []failedCall
-	skipped []skippedCall
-
-	// stale is returned verbatim by StaleClaims; tests seed it directly to
-	// simulate a claim that happened in a different (crashed) process.
-	stale []store.Notification
-}
-
-type failedCall struct {
-	dedupeKey string
-	lastError string
-}
-
-type skippedCall struct {
-	dedupeKey string
-	kind      string
+	// markErr fails MarkSent and MarkFailed for the households it names.
+	markErr map[domain.HouseholdID]error
 }
 
 func newFakeRepo() *fakeRepo {
-	return &fakeRepo{claimed: make(map[string]bool)}
+	return &fakeRepo{rows: make(map[outboxKey]*store.Notification)}
 }
 
-func (r *fakeRepo) Claim(_ context.Context, dedupeKey, _ string) (bool, error) {
+func (r *fakeRepo) insert(n store.Notification) bool {
+	k := outboxKey{n.HouseholdID, n.DedupeKey}
+	if _, exists := r.rows[k]; exists {
+		return false
+	}
+	r.rows[k] = &n
+	return true
+}
+
+func (r *fakeRepo) Claim(_ context.Context, hh domain.HouseholdID, dedupeKey, kind string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.claimCalls++
-	if r.claimed[dedupeKey] {
-		return false, nil
+	return r.insert(store.Notification{
+		HouseholdID: hh,
+		DedupeKey:   dedupeKey,
+		Kind:        kind,
+		Status:      store.NotificationClaimed,
+		ClaimedAt:   time.Now(),
+	}), nil
+}
+
+func (r *fakeRepo) MarkSent(_ context.Context, hh domain.HouseholdID, dedupeKey string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.markErr[hh]; err != nil {
+		return err
 	}
-	r.claimed[dedupeKey] = true
-	return true, nil
-}
-
-func (r *fakeRepo) MarkSent(_ context.Context, dedupeKey string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.sent = append(r.sent, dedupeKey)
+	row, ok := r.rows[outboxKey{hh, dedupeKey}]
+	if !ok {
+		return store.ErrNotFound
+	}
+	row.Status = store.NotificationSent
 	return nil
 }
 
-func (r *fakeRepo) MarkFailed(_ context.Context, dedupeKey, lastError string) error {
+func (r *fakeRepo) MarkFailed(_ context.Context, hh domain.HouseholdID, dedupeKey, lastError string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.failed = append(r.failed, failedCall{dedupeKey: dedupeKey, lastError: lastError})
+	if err := r.markErr[hh]; err != nil {
+		return err
+	}
+	row, ok := r.rows[outboxKey{hh, dedupeKey}]
+	if !ok {
+		return store.ErrNotFound
+	}
+	row.Status = store.NotificationFailed
+	row.LastError = lastError
+	row.Attempts++
 	return nil
 }
 
-func (r *fakeRepo) RecordSkipped(_ context.Context, dedupeKey, kind string) error {
+func (r *fakeRepo) RecordSkipped(_ context.Context, hh domain.HouseholdID, dedupeKey, kind string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.skipped = append(r.skipped, skippedCall{dedupeKey: dedupeKey, kind: kind})
+	r.insert(store.Notification{
+		HouseholdID: hh,
+		DedupeKey:   dedupeKey,
+		Kind:        kind,
+		Status:      store.NotificationSkipped,
+		ClaimedAt:   time.Now(),
+	})
 	return nil
 }
 
-func (r *fakeRepo) StaleClaims(_ context.Context, _ time.Time) ([]store.Notification, error) {
+func (r *fakeRepo) StaleClaims(_ context.Context, olderThan time.Time) ([]store.Notification, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]store.Notification, len(r.stale))
-	copy(out, r.stale)
+	out := []store.Notification{}
+	for _, row := range r.rows {
+		if row.Status == store.NotificationClaimed && row.ClaimedAt.Before(olderThan) {
+			out = append(out, *row)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].ClaimedAt.Equal(out[j].ClaimedAt) {
+			return out[i].ClaimedAt.Before(out[j].ClaimedAt)
+		}
+		return out[i].HouseholdID.String() < out[j].HouseholdID.String()
+	})
 	return out, nil
 }
 
-func (r *fakeRepo) sentCount() int {
+// seedCrashedClaim plants what a process leaves behind when it dies after
+// Claim: an hour-old 'claimed' row that no SendOnce in this test ever held.
+func (r *fakeRepo) seedCrashedClaim(hh domain.HouseholdID, dedupeKey, body string, attempts int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.sent)
+	r.insert(store.Notification{
+		HouseholdID: hh,
+		DedupeKey:   dedupeKey,
+		Kind:        "digest",
+		Status:      store.NotificationClaimed,
+		ClaimedAt:   time.Now().Add(-time.Hour),
+		Attempts:    attempts,
+		Body:        body,
+	})
 }
 
-func (r *fakeRepo) failedCount() int {
+// row returns a copy of hh's row for dedupeKey, or the zero Notification
+// (Status "") when that household holds none.
+func (r *fakeRepo) row(hh domain.HouseholdID, dedupeKey string) store.Notification {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.failed)
-}
-
-func (r *fakeRepo) lastFailedError() string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.failed) == 0 {
-		return ""
+	if row, ok := r.rows[outboxKey{hh, dedupeKey}]; ok {
+		return *row
 	}
-	return r.failed[len(r.failed)-1].lastError
+	return store.Notification{}
 }
 
-func (r *fakeRepo) skippedCount() int {
+func (r *fakeRepo) all() []store.Notification {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.skipped)
+	out := make([]store.Notification, 0, len(r.rows))
+	for _, row := range r.rows {
+		out = append(out, *row)
+	}
+	return out
 }

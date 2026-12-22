@@ -20,7 +20,7 @@ func TestPurgeOlderThanRemovesTelemetryKeepsCareEvents(t *testing.T) {
 	retain := NewRetentionRepo(pool)
 	mustSpecies(t, species, "monstera-deliciosa")
 
-	p, err := plants.Create(ctx, domain.Plant{
+	p, err := plants.Create(ctx, home, domain.Plant{
 		Name:          "Hallway",
 		SpeciesSlug:   "monstera-deliciosa",
 		Location:      domain.Indoor,
@@ -45,17 +45,17 @@ func TestPurgeOlderThanRemovesTelemetryKeepsCareEvents(t *testing.T) {
 
 	oldSample := time.Date(2026, time.August, 18, 12, 0, 0, 0, time.UTC)
 	keepSample := time.Date(2026, time.August, 20, 12, 0, 0, 0, time.UTC)
-	if err := climate.AddSamples(ctx, []ClimateSample{
+	if err := climate.AddSamples(ctx, home, []ClimateSample{
 		{RoomID: "living", ObservedAt: oldSample, TempC: 21, HumidityPct: 50},
 		{RoomID: "living", ObservedAt: keepSample, TempC: 22, HumidityPct: 51},
 	}); err != nil {
 		t.Fatalf("AddSamples: %v", err)
 	}
 
-	if _, err := notes.Claim(ctx, "digest:2026-08-18", "digest"); err != nil {
+	if _, err := notes.Claim(ctx, home, "digest:2026-08-18", "digest"); err != nil {
 		t.Fatalf("Claim old: %v", err)
 	}
-	if _, err := notes.Claim(ctx, "digest:2026-08-20", "digest"); err != nil {
+	if _, err := notes.Claim(ctx, home, "digest:2026-08-20", "digest"); err != nil {
 		t.Fatalf("Claim keep: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE notifications SET claimed_at = $1 WHERE dedupe_key = $2`,
@@ -64,7 +64,7 @@ func TestPurgeOlderThanRemovesTelemetryKeepsCareEvents(t *testing.T) {
 	}
 
 	doneAt := time.Date(2026, time.July, 1, 12, 0, 0, 0, time.UTC)
-	if _, err := events.Add(ctx, domain.CareEvent{
+	if _, err := events.Add(ctx, home, domain.CareEvent{
 		PlantID: p.ID, Kind: domain.Water, DoneAt: doneAt, Source: "web",
 	}); err != nil {
 		t.Fatalf("Add event: %v", err)

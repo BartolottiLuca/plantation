@@ -1,15 +1,18 @@
-# Plantation
+# Sillgrove
 
-Household plant care tracker. Says what needs watering, pruning, fertilizing or repotting
-today, and sends a morning digest to Discord — but only when there is actually something
-to do.
+Sillgrove is a household plant care tracker. It says what needs watering, pruning,
+fertilizing or repotting today, and sends a morning digest to Discord — but only when
+there is actually something to do.
 
 Outdoor plants are scheduled from real weather: the app tracks a soil-moisture deficit
 from evapotranspiration minus rainfall, and defers watering when enough rain is forecast
 in the next two days. Indoor plants are scheduled from the actual temperature and
 humidity of the room they sit in, read from a Tado X thermostat.
 
-Single Go binary, Postgres, one pod. No accounts, no app, no cloud service.
+Single Go binary, Postgres, one pod, one household per deployment today; where it is
+going — a hosted service for many households, with an Android app — is in
+[ROADMAP.md](ROADMAP.md). Code identifiers keep the old name, `plantation`, which is why
+the commands, variables and paths below still say it; [SPEC.md](SPEC.md) §1 lists which.
 
 ## Status
 
@@ -34,7 +37,8 @@ due today; 8 mm rain forecast Thursday at 80 %, so deferred to Friday."*
 
 Species live in the database, and a fresh one starts empty. You add them in the app
 (**Add → Add a species**), either by hand or by describing the plant
-and letting an OpenAI model draft it, which saves it straight away (check or edit it afterwards) — see
+and letting an OpenAI model draft it, which saves it straight away unless the model is
+unsure which plant it is (check or edit it afterwards) — see
 [SPEC.md](SPEC.md) §16. Drafting is optional and off unless an API key is configured.
 
 ## Running locally
@@ -56,6 +60,18 @@ its species' base interval, which is a working app rather than a stub. Point
 `go run ./cmd/plantation send-test-digest` to see a digest without waiting for morning.
 
 Full config table: [SPEC.md](SPEC.md) §12.
+
+### Tests
+
+The store tests need Postgres and empty every table they use, so they get their own
+database. They refuse any database whose name does not end in `_test`, and skip when
+`PLANTATION_TEST_DSN` is unset.
+
+```sh
+docker compose exec postgres createdb -U plantation plantation_test   # once
+export PLANTATION_TEST_DSN=postgres://plantation:plantation@localhost:5432/plantation_test
+go test ./... -race
+```
 
 ## Deploying
 

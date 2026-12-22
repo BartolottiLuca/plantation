@@ -37,8 +37,8 @@ const (
 // *tado.Client satisfies it; cmd wires the concrete client.
 type TadoLinker interface {
 	StartDeviceFlow(ctx context.Context) (tado.DeviceCode, error)
-	WaitForLink(ctx context.Context, dc tado.DeviceCode) error
-	Status(ctx context.Context) climate.LinkStatus
+	WaitForLink(ctx context.Context, hh domain.HouseholdID, dc tado.DeviceCode) error
+	Status(ctx context.Context, hh domain.HouseholdID) climate.LinkStatus
 }
 
 var _ TadoLinker = (*tado.Client)(nil)
@@ -74,7 +74,7 @@ type NotificationSnapshot struct {
 }
 
 // DeviceCode.device_code is unexported, so it cannot go in HTML, cookies, or
-// JSON. This single in-process slot is the only place a pending code lives.
+// JSON. A household's slot in tadoFlows is the only place its pending code lives.
 type tadoFlowState struct {
 	mu      sync.Mutex
 	gen     uint64
@@ -84,20 +84,49 @@ type tadoFlowState struct {
 	errText string
 }
 
+// A device code is not bound to a household: WaitForLink links whichever one it
+// is handed, so a pending code is kept under the household that started it.
+type tadoFlows struct {
+	mu    sync.Mutex
+	flows map[domain.HouseholdID]*tadoFlowState
+}
+
+func newTadoFlows() *tadoFlows {
+	return &tadoFlows{flows: map[domain.HouseholdID]*tadoFlowState{}}
+}
+
+func (f *tadoFlows) of(hh domain.HouseholdID) *tadoFlowState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	flow, ok := f.flows[hh]
+	if !ok {
+		flow = &tadoFlowState{}
+		f.flows[hh] = flow
+	}
+	return flow
+}
+
+func (f *tadoFlows) snapshot(hh domain.HouseholdID, now time.Time) (phase, errText string, dc tado.DeviceCode) {
+	f.mu.Lock()
+	flow := f.flows[hh]
+	f.mu.Unlock()
+	return flow.snapshot(now)
+}
+
 func (s *Server) registerSettings(mux *http.ServeMux) {
-	mux.HandleFunc("GET /settings/tado", noIndex(s.settingsTadoGET))
-	mux.HandleFunc("POST /settings/tado", s.requireWrite(s.settingsTadoPOST))
-	mux.HandleFunc("GET /settings/tado/status", noIndex(s.settingsTadoStatus))
-	mux.HandleFunc("GET /settings/diagnostics", noIndex(s.settingsDiagnostics))
-	mux.HandleFunc("POST /settings/test-notification", s.requireWrite(s.settingsTestNotification))
+	mux.HandleFunc("GET /settings/tado", s.read(s.settingsTadoGET))
+	mux.HandleFunc("POST /settings/tado", s.write(s.settingsTadoPOST))
+	mux.HandleFunc("GET /settings/tado/status", s.read(s.settingsTadoStatus))
+	mux.HandleFunc("GET /settings/diagnostics", s.read(s.settingsDiagnostics))
+	mux.HandleFunc("POST /settings/test-notification", s.write(s.settingsTestNotification))
 }
 
-func (s *Server) settingsTadoGET(w http.ResponseWriter, r *http.Request) {
-	s.render(w, http.StatusOK, "settings_tado.html", s.tadoPage(r, ""))
+func (s *Server) settingsTadoGET(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+	s.render(w, http.StatusOK, "settings_tado.html", s.tadoPage(r, hh, ""))
 }
 
-func (s *Server) settingsTadoPOST(w http.ResponseWriter, r *http.Request) {
-	data := s.startTadoFlow(r)
+func (s *Server) settingsTadoPOST(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+	data := s.startTadoFlow(r, hh)
 	if isHTMX(r) {
 		s.renderPartial(w, http.StatusOK, "settings_tado.html", "tado-status", data)
 		return
@@ -105,27 +134,27 @@ func (s *Server) settingsTadoPOST(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "settings_tado.html", data)
 }
 
-func (s *Server) settingsTadoStatus(w http.ResponseWriter, r *http.Request) {
-	s.renderPartial(w, http.StatusOK, "settings_tado.html", "tado-status", s.tadoPage(r, ""))
+func (s *Server) settingsTadoStatus(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+	s.renderPartial(w, http.StatusOK, "settings_tado.html", "tado-status", s.tadoPage(r, hh, ""))
 }
 
-func (s *Server) startTadoFlow(r *http.Request) tadoPageData {
+func (s *Server) startTadoFlow(r *http.Request, hh domain.HouseholdID) tadoPageData {
 	if s.Tado == nil {
-		return s.tadoPage(r, "")
+		return s.tadoPage(r, hh, "")
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), tadoFlowHTTPTimeout)
 	defer cancel()
 	dc, err := s.Tado.StartDeviceFlow(ctx)
 	if err != nil {
-		slog.Error("starting tado device flow", "err", err)
-		return s.tadoPage(r, publicError(err.Error()))
+		slog.Error("starting tado device flow", "household_id", hh.String(), "err", err)
+		return s.tadoPage(r, hh, publicError(err.Error()))
 	}
-	s.watchTadoLink(dc)
-	return s.tadoPage(r, "")
+	s.watchTadoLink(hh, dc)
+	return s.tadoPage(r, hh, "")
 }
 
-func (s *Server) watchTadoLink(dc tado.DeviceCode) {
-	if s.Tado == nil || s.tadoFlow == nil {
+func (s *Server) watchTadoLink(hh domain.HouseholdID, dc tado.DeviceCode) {
+	if s.Tado == nil {
 		return
 	}
 	timeout := tadoDefaultWait + tadoWaitSlack
@@ -138,11 +167,12 @@ func (s *Server) watchTadoLink(dc tado.DeviceCode) {
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	gen := s.tadoFlow.begin(dc, cancel)
+	flow := s.tadoFlows.of(hh)
+	gen := flow.begin(dc, cancel)
 	go func() {
-		err := s.Tado.WaitForLink(ctx, dc)
+		err := s.Tado.WaitForLink(ctx, hh, dc)
 		phase, errText := classifyTadoWait(err)
-		s.tadoFlow.finish(gen, phase, errText)
+		flow.finish(gen, phase, errText)
 	}()
 }
 
@@ -219,14 +249,14 @@ type tadoFlowView struct {
 	Poll            bool
 }
 
-func (s *Server) tadoPage(r *http.Request, startErr string) tadoPageData {
+func (s *Server) tadoPage(r *http.Request, hh domain.HouseholdID, startErr string) tadoPageData {
 	data := tadoPageData{
-		page:       s.page(r, "settings"),
+		page:       s.page(r, hh, "settings"),
 		Disabled:   s.Tado == nil,
 		StartError: startErr,
 	}
 	now := s.Clock.Now()
-	phase, errText, dc := s.tadoFlow.snapshot(now)
+	phase, errText, dc := s.tadoFlows.snapshot(hh, now)
 	data.Flow = tadoFlowView{
 		Phase:           phase,
 		UserCode:        dc.UserCode,
@@ -239,11 +269,11 @@ func (s *Server) tadoPage(r *http.Request, startErr string) tadoPageData {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), tadoFlowHTTPTimeout)
 	defer cancel()
-	st := s.Tado.Status(ctx)
+	st := s.Tado.Status(ctx, hh)
 	data.State = st.State
 	data.HomeID = st.HomeID
 	if st.State == climate.StateLinked || phase == flowLinked {
-		data.Rooms = s.listRooms(ctx)
+		data.Rooms = s.listRooms(ctx, hh)
 	}
 	return data
 }
@@ -276,26 +306,26 @@ func flowMessage(phase, errText string) string {
 	}
 }
 
-func (s *Server) settingsDiagnostics(w http.ResponseWriter, r *http.Request) {
-	s.render(w, http.StatusOK, "settings_diagnostics.html", s.diagPage(r, testNotifyView{}))
+func (s *Server) settingsDiagnostics(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+	s.render(w, http.StatusOK, "settings_diagnostics.html", s.diagPage(r, hh, testNotifyView{}))
 }
 
-func (s *Server) settingsTestNotification(w http.ResponseWriter, r *http.Request) {
-	result := s.sendTestNotification(r.Context())
+func (s *Server) settingsTestNotification(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+	result := s.sendTestNotification(r.Context(), hh)
 	if isHTMX(r) {
 		s.renderPartial(w, http.StatusOK, "settings_diagnostics.html", "test-notification-result", result)
 		return
 	}
-	s.render(w, http.StatusOK, "settings_diagnostics.html", s.diagPage(r, result))
+	s.render(w, http.StatusOK, "settings_diagnostics.html", s.diagPage(r, hh, result))
 }
 
-func (s *Server) sendTestNotification(ctx context.Context) testNotifyView {
+func (s *Server) sendTestNotification(ctx context.Context, hh domain.HouseholdID) testNotifyView {
 	if s.Notifier == nil {
 		return testNotifyView{Attempted: true, NoWebhook: true}
 	}
 	ctx, cancel := context.WithTimeout(ctx, diagIOTimeout)
 	defer cancel()
-	err := notify.RunSendTestDigest(ctx, s.Notifier, s.BaseURL, s.Clock.Now)
+	err := notify.RunSendTestDigest(ctx, s.Notifier, hh, s.BaseURL, s.Clock.Now)
 	if err != nil {
 		return testNotifyView{Attempted: true, Error: publicError(err.Error())}
 	}
@@ -358,13 +388,13 @@ type testNotifyView struct {
 	Error     string
 }
 
-func (s *Server) diagPage(r *http.Request, test testNotifyView) diagData {
+func (s *Server) diagPage(r *http.Request, hh domain.HouseholdID, test testNotifyView) diagData {
 	ctx := r.Context()
 	return diagData{
-		page:    s.page(r, "settings"),
+		page:    s.page(r, hh, "settings"),
 		Weather: s.weatherDiag(ctx),
-		Tado:    s.tadoDiag(ctx),
-		Notify:  s.notifyDiag(ctx),
+		Tado:    s.tadoDiag(ctx, hh),
+		Notify:  s.notifyDiag(ctx, hh),
 		Catalog: s.catalogDiag(ctx),
 		Sched:   s.schedDiag(),
 		Test:    test,
@@ -413,13 +443,13 @@ func (s *Server) weatherDiag(ctx context.Context) weatherDiagView {
 	return view
 }
 
-func (s *Server) tadoDiag(ctx context.Context) tadoDiagView {
+func (s *Server) tadoDiag(ctx context.Context, hh domain.HouseholdID) tadoDiagView {
 	if s.Tado == nil {
 		return tadoDiagView{Disabled: true}
 	}
 	ctx, cancel := context.WithTimeout(ctx, tadoFlowHTTPTimeout)
 	defer cancel()
-	st := s.Tado.Status(ctx)
+	st := s.Tado.Status(ctx, hh)
 	now := s.Clock.Now()
 	view := tadoDiagView{State: st.State}
 	if !st.AccessExpiresAt.IsZero() {
@@ -438,9 +468,9 @@ func (s *Server) tadoDiag(ctx context.Context) tadoDiagView {
 	return view
 }
 
-func (s *Server) notifyDiag(ctx context.Context) notifyDiagView {
+func (s *Server) notifyDiag(ctx context.Context, hh domain.HouseholdID) notifyDiagView {
 	view := notifyDiagView{
-		LastDigestFailed: s.digestFailed(ctx),
+		LastDigestFailed: s.digestFailed(ctx, hh),
 		NoWebhook:        s.Notifier == nil,
 	}
 	if s.LastNotifications == nil {
@@ -449,9 +479,9 @@ func (s *Server) notifyDiag(ctx context.Context) notifyDiagView {
 	}
 	ctx, cancel := context.WithTimeout(ctx, diagIOTimeout)
 	defer cancel()
-	snap, err := s.LastNotifications(ctx)
+	snap, err := s.LastNotifications(ctx, hh)
 	if err != nil {
-		slog.Error("reading notification snapshot", "err", err)
+		slog.Error("reading notification snapshot", "household_id", hh.String(), "err", err)
 		view.HistoryUnknown = true
 		return view
 	}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/BartolottiLuca/plantation/internal/domain"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -18,15 +20,15 @@ func NewNotificationRepo(pool *pgxpool.Pool) *NotificationRepo {
 	return &NotificationRepo{pool: pool}
 }
 
-func (r *NotificationRepo) Claim(ctx context.Context, dedupeKey, kind string) (bool, error) {
+func (r *NotificationRepo) Claim(ctx context.Context, hh domain.HouseholdID, dedupeKey, kind string) (bool, error) {
 	var claimed bool
 	err := Retry(ctx, func(ctx context.Context) error {
 		var id int64
 		err := r.pool.QueryRow(ctx, `
-			INSERT INTO notifications (dedupe_key, kind, status)
-			VALUES ($1, $2, 'claimed')
-			ON CONFLICT (dedupe_key) DO NOTHING
-			RETURNING id`, dedupeKey, kind).Scan(&id)
+			INSERT INTO notifications (household_id, dedupe_key, kind, status)
+			VALUES ($1, $2, $3, 'claimed')
+			ON CONFLICT (household_id, dedupe_key) DO NOTHING
+			RETURNING id`, uuid.UUID(hh), dedupeKey, kind).Scan(&id)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				claimed = false
@@ -40,11 +42,11 @@ func (r *NotificationRepo) Claim(ctx context.Context, dedupeKey, kind string) (b
 	return claimed, err
 }
 
-func (r *NotificationRepo) MarkSent(ctx context.Context, dedupeKey string) error {
+func (r *NotificationRepo) MarkSent(ctx context.Context, hh domain.HouseholdID, dedupeKey string) error {
 	return Retry(ctx, func(ctx context.Context) error {
 		tag, err := r.pool.Exec(ctx, `
 			UPDATE notifications SET status = 'sent', sent_at = now()
-			WHERE dedupe_key = $1`, dedupeKey)
+			WHERE household_id = $1 AND dedupe_key = $2`, uuid.UUID(hh), dedupeKey)
 		if err != nil {
 			return fmt.Errorf("marking notification sent: %w", err)
 		}
@@ -55,12 +57,12 @@ func (r *NotificationRepo) MarkSent(ctx context.Context, dedupeKey string) error
 	})
 }
 
-func (r *NotificationRepo) MarkFailed(ctx context.Context, dedupeKey, lastError string) error {
+func (r *NotificationRepo) MarkFailed(ctx context.Context, hh domain.HouseholdID, dedupeKey, lastError string) error {
 	return Retry(ctx, func(ctx context.Context) error {
 		tag, err := r.pool.Exec(ctx, `
 			UPDATE notifications
-			SET status = 'failed', last_error = $2, attempts = attempts + 1
-			WHERE dedupe_key = $1`, dedupeKey, lastError)
+			SET status = 'failed', last_error = $3, attempts = attempts + 1
+			WHERE household_id = $1 AND dedupe_key = $2`, uuid.UUID(hh), dedupeKey, lastError)
 		if err != nil {
 			return fmt.Errorf("marking notification failed: %w", err)
 		}
@@ -71,12 +73,12 @@ func (r *NotificationRepo) MarkFailed(ctx context.Context, dedupeKey, lastError 
 	})
 }
 
-func (r *NotificationRepo) RecordSkipped(ctx context.Context, dedupeKey, kind string) error {
+func (r *NotificationRepo) RecordSkipped(ctx context.Context, hh domain.HouseholdID, dedupeKey, kind string) error {
 	return Retry(ctx, func(ctx context.Context) error {
 		_, err := r.pool.Exec(ctx, `
-			INSERT INTO notifications (dedupe_key, kind, status)
-			VALUES ($1, $2, 'skipped')
-			ON CONFLICT (dedupe_key) DO NOTHING`, dedupeKey, kind)
+			INSERT INTO notifications (household_id, dedupe_key, kind, status)
+			VALUES ($1, $2, $3, 'skipped')
+			ON CONFLICT (household_id, dedupe_key) DO NOTHING`, uuid.UUID(hh), dedupeKey, kind)
 		if err != nil {
 			return fmt.Errorf("recording skipped notification: %w", err)
 		}
@@ -84,11 +86,13 @@ func (r *NotificationRepo) RecordSkipped(ctx context.Context, dedupeKey, kind st
 	})
 }
 
+// StaleClaims is deployment-wide (SPEC §17); each row carries its household so
+// the sweep settles it for its owner.
 func (r *NotificationRepo) StaleClaims(ctx context.Context, olderThan time.Time) ([]Notification, error) {
 	var out []Notification
 	err := Retry(ctx, func(ctx context.Context) error {
 		rows, err := r.pool.Query(ctx, `
-			SELECT id, dedupe_key, kind, status, claimed_at, sent_at, attempts, body, last_error
+			SELECT id, household_id, dedupe_key, kind, status, claimed_at, sent_at, attempts, body, last_error
 			FROM notifications
 			WHERE status = 'claimed' AND claimed_at < $1
 			ORDER BY claimed_at ASC`, olderThan)
@@ -119,10 +123,14 @@ func (r *NotificationRepo) StaleClaims(ctx context.Context, olderThan time.Time)
 }
 
 func scanNotification(row speciesScanner) (Notification, error) {
-	var n Notification
+	var (
+		n  Notification
+		hh uuid.UUID
+	)
 	err := row.Scan(
-		&n.ID, &n.DedupeKey, &n.Kind, &n.Status, &n.ClaimedAt, &n.SentAt,
+		&n.ID, &hh, &n.DedupeKey, &n.Kind, &n.Status, &n.ClaimedAt, &n.SentAt,
 		&n.Attempts, &n.Body, &n.LastError,
 	)
+	n.HouseholdID = domain.HouseholdID(hh)
 	return n, err
 }

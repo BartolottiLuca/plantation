@@ -71,6 +71,47 @@ considered and accepted for a single-user service behind Cloudflare Access.
 Listed so the choice stays explicit rather than becoming an accident. Renovate
 understands SHA-pinned actions if that changes.
 
+## The failed-digest banner and the notification history are never wired
+
+SPEC §8 says a digest that fails three times surfaces a banner in the web UI, and §11's
+diagnostics page reports the last digest. `web.Server` has the seams for both —
+`LastDigestFailed` and `LastNotifications` — and `digestFailed` in
+[internal/web/server.go](internal/web/server.go) returns false when the first is nil.
+`startRuntime` in [cmd/plantation/main.go](cmd/plantation/main.go) sets neither:
+`grep -rn 'LastDigestFailed\|LastNotifications' cmd` prints nothing. So the banner
+cannot appear, and the diagnostics page reports the history as unknown.
+
+Closing it needs a read the store does not have: `NotificationRepo` has no "latest row
+of a kind" query. Found on 2026-12-15 while mapping the code for the households phase,
+and left out of C20–C26 because it is a gap in P2, not part of tenancy. C24 gives both
+seams a household parameter, so whoever wires them wires them scoped.
+
+## A lost Tado token alerts every day until the process restarts
+
+When a refresh comes back as `tado.ErrTokenLost`, the scheduler sets a lost-token flag
+and the digest run sends `ops:tado_token_lost` while it is set. Nothing clears it:
+`setTokenLost` in [internal/scheduler/activities.go](internal/scheduler/activities.go)
+only ever sets, and did before households (`git show ebf6ef3:internal/scheduler/activities.go`
+has one call, with `true`). So relinking Tado does not stop the alert; a pod restart
+does. Reported by the C23 session on 2026-12-16 and confirmed against that commit. C23
+made the flag per household and left the behaviour alone.
+
+## Per-household state that is fine for one household and not for many
+
+Found while scoping in-memory state in C21, C23 and C24. None of it matters while a
+deployment serves one household (SPEC §17); all of it needs settling before sign-up
+(ROADMAP phase 3):
+
+- **No eviction.** The Tado raw-response ring keeps up to 5 bodies of 8 KiB per
+  household that has ever made a request, each household's device-flow entry stays after
+  the flow ends, and the lost-token map only grows. All three last the life of the
+  process.
+- **Deployment-wide alerts are sent once per household.** Stale weather is one fact
+  about the deployment, and every household gets its own `ops:weather_stale:<day>`.
+  With one shared webhook that is one copy per household in the same channel.
+- **A tick is serial.** Each household's three runs get a 20 s timeout apiece and no
+  test makes one hang, so the worst case for a tick grows with the number of households.
+
 ---
 
 # Addressed

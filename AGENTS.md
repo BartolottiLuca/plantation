@@ -1,7 +1,8 @@
 # Agent instructions
 
 Conventions for anyone — human or agent — implementing a card from [tasks/](tasks/).
-The behavioural contract is [SPEC.md](SPEC.md); the order of work is [PLAN.md](PLAN.md).
+The behavioural contract is [SPEC.md](SPEC.md). The order of work is
+[ROADMAP.md](ROADMAP.md) from C20 on, and [PLAN.md](PLAN.md) for the cards before it.
 
 ## Before you start
 
@@ -62,6 +63,8 @@ fDry = clamp(fDry, 0.5, 2.0)
 - HTTP clients are tested against `httptest` with recorded fixtures in `testdata/`. Record
   a real response once, strip anything identifying, commit it.
 - Integration tests needing Postgres read `PLANTATION_TEST_DSN` and `t.Skip` when unset.
+  Point it at a database whose name ends in `_test`: the store tests truncate every
+  table and fail on any other name.
 - Do not test getters. Do test every branch of the care engine — that is where wrong
   answers are plausible enough to survive review.
 
@@ -71,11 +74,14 @@ Species are rows in the `species` table; there is no file to edit, nothing is lo
 boot and nothing is seeded — a fresh database starts with an empty catalog.
 
 1. In the app: add a plant, choose "not in the list?", and describe it. Where an OpenAI
-   API key is configured, the app drafts the record and saves it straight away if it
-   validates; without one, the same screen is a blank form.
-2. Check the numbers afterwards on the species' edit page — a drafted species is saved
-   without review. `SPEC.md` §7.2 lists what each constant means and the value ranges;
-   pick the closest archetype rather than inventing a number.
+   API key is configured, the app first offers any species the name already matches, then
+   drafts the record and saves it straight away if it validates and the model's confidence
+   is not low; a low-confidence draft waits on the form for review. Without a key, the
+   same screen is a blank form.
+2. Check the numbers afterwards on the species' edit page — a high- or
+   medium-confidence draft is saved without review. `SPEC.md` §7.2 lists what each
+   constant means and the value ranges; pick the closest archetype rather than inventing
+   a number.
 3. Saving runs `catalog.Validate`, which rejects out-of-range constants, task kinds a
    species cannot declare, and a `base_interval_days` more than 40 % away from what the
    physics produces — that last check is a genuine sanity test on the entry, not a

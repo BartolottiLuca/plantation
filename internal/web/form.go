@@ -33,16 +33,21 @@ type plantForm struct {
 	BaseInterval  string
 	MinInterval   string
 	MaxInterval   string
+	LastWatered   string
 	Errors        map[string]string
 }
 
-func blankForm() plantForm {
+// No watering interval exceeds 365 days, so an older date schedules the same; the bound catches a mistyped year.
+const lastWateredMaxAgeDays = 365
+
+func blankForm(today domain.Date) plantForm {
 	return plantForm{
 		Location:      string(domain.Indoor),
 		Container:     "pot",
 		FExposure:     "1.0",
 		FRain:         "0.0",
 		PotDiameterCM: "18",
+		LastWatered:   today.String(),
 		Errors:        map[string]string{},
 	}
 }
@@ -105,8 +110,33 @@ func parsePlantForm(r *http.Request) plantForm {
 		BaseInterval:  strings.TrimSpace(r.FormValue("base_interval_days_override")),
 		MinInterval:   strings.TrimSpace(r.FormValue("min_interval_days_override")),
 		MaxInterval:   strings.TrimSpace(r.FormValue("max_interval_days_override")),
+		LastWatered:   strings.TrimSpace(r.FormValue("last_watered")),
 		Errors:        map[string]string{},
 	}
+}
+
+// lastWatered returns nil for blank or today: the schedule already starts on the day the plant is added.
+func (f *plantForm) lastWatered(today domain.Date, loc *time.Location) *time.Time {
+	if f.LastWatered == "" {
+		return nil
+	}
+	d, err := parseISODate(f.LastWatered)
+	switch {
+	case err != nil:
+		f.Errors["last_watered"] = "Enter a date as YYYY-MM-DD"
+		return nil
+	case today.Before(d):
+		f.Errors["last_watered"] = "Last watered cannot be in the future"
+		return nil
+	case d.Before(today.AddDays(-lastWateredMaxAgeDays)):
+		f.Errors["last_watered"] = "Last watered must be within the last year"
+		return nil
+	case d == today:
+		return nil
+	}
+	// Noon keeps the civil date intact in any zone within 11 hours of loc.
+	at := time.Date(d.Year, d.Month, d.Day, 12, 0, 0, 0, loc)
+	return &at
 }
 
 func (f *plantForm) apply(p *domain.Plant) {
@@ -272,15 +302,15 @@ func (s *Server) pickerSpecies(ctx context.Context, keepSlug string) ([]domain.S
 	return out, nil
 }
 
-func (s *Server) listRooms(ctx context.Context) []climate.RoomClimate {
+func (s *Server) listRooms(ctx context.Context, hh domain.HouseholdID) []climate.RoomClimate {
 	if s.Rooms == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, roomListTimeout)
 	defer cancel()
-	rooms, err := s.Rooms.Rooms(ctx)
+	rooms, err := s.Rooms.Rooms(ctx, hh)
 	if err != nil {
-		slog.Error("listing rooms", "err", err)
+		slog.Error("listing rooms", "household_id", hh.String(), "err", err)
 		return nil
 	}
 	return rooms
@@ -293,8 +323,8 @@ func soleTadoRoom(rooms []climate.RoomClimate) (string, bool) {
 	return rooms[0].RoomID, true
 }
 
-func (s *Server) bindSoleTadoRoom(ctx context.Context, p *domain.Plant) {
-	id, ok := soleTadoRoom(s.listRooms(ctx))
+func (s *Server) bindSoleTadoRoom(ctx context.Context, hh domain.HouseholdID, p *domain.Plant) {
+	id, ok := soleTadoRoom(s.listRooms(ctx, hh))
 	if !ok {
 		return
 	}

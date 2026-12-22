@@ -28,7 +28,7 @@ func TestSpeciesPlantAndCareRoundTrip(t *testing.T) {
 		t.Fatalf("species = %+v", got)
 	}
 
-	p, err := plants.Create(ctx, domain.Plant{
+	p, err := plants.Create(ctx, home, domain.Plant{
 		Name:          "Hallway Monstera",
 		SpeciesSlug:   "monstera-deliciosa",
 		Location:      domain.Indoor,
@@ -44,19 +44,19 @@ func TestSpeciesPlantAndCareRoundTrip(t *testing.T) {
 		t.Fatalf("created plant = %+v", p)
 	}
 
-	if err := tasks.Enable(ctx, p.ID, domain.WaterSlug); err != nil {
+	if err := tasks.Enable(ctx, home, p.ID, domain.WaterSlug); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
 	until := domain.Date{Year: 2026, Month: time.September, Day: 20}
-	if err := tasks.Snooze(ctx, p.ID, domain.WaterSlug, &until); err != nil {
+	if err := tasks.Snooze(ctx, home, p.ID, domain.WaterSlug, &until); err != nil {
 		t.Fatalf("Snooze: %v", err)
 	}
-	list, err := tasks.List(ctx, p.ID)
+	list, err := tasks.List(ctx, home, p.ID)
 	if err != nil || len(list) != 1 || !list[0].Enabled || list[0].SnoozedUntil == nil {
 		t.Fatalf("List tasks = %+v err=%v", list, err)
 	}
 
-	ev, err := events.Add(ctx, domain.CareEvent{
+	ev, err := events.Add(ctx, home, domain.CareEvent{
 		PlantID: p.ID,
 		Kind:    domain.Water,
 		DoneAt:  time.Date(2026, time.September, 1, 9, 0, 0, 0, time.UTC),
@@ -66,22 +66,22 @@ func TestSpeciesPlantAndCareRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Add: %v", err)
 	}
-	latest, err := events.LatestByKind(ctx, p.ID)
+	latest, err := events.LatestByKind(ctx, home, p.ID)
 	if err != nil || len(latest) != 1 || latest[0].ID != ev.ID {
 		t.Fatalf("LatestByKind = %+v err=%v", latest, err)
 	}
-	if err := events.Void(ctx, ev.ID); err != nil {
+	if err := events.Void(ctx, home, ev.ID); err != nil {
 		t.Fatalf("Void: %v", err)
 	}
-	latest, err = events.LatestByKind(ctx, p.ID)
+	latest, err = events.LatestByKind(ctx, home, p.ID)
 	if err != nil || len(latest) != 0 {
 		t.Fatalf("LatestByKind after void = %+v err=%v", latest, err)
 	}
 
-	if err := plants.Delete(ctx, p.ID); err != nil {
+	if err := plants.Delete(ctx, home, p.ID); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	gone, err := plants.Get(ctx, p.ID)
+	gone, err := plants.Get(ctx, home, p.ID)
 	if err != nil {
 		t.Fatalf("Get after delete: %v", err)
 	}
@@ -89,23 +89,23 @@ func TestSpeciesPlantAndCareRoundTrip(t *testing.T) {
 		t.Fatal("soft delete left plant active")
 	}
 
-	joined, err := plants.List(ctx)
+	joined, err := plants.List(ctx, home)
 	if err != nil || len(joined) != 1 || joined[0].Species.Slug != "monstera-deliciosa" {
 		t.Fatalf("List joined = %+v err=%v", joined, err)
 	}
 
 	room := "living"
-	if err := climate.AddSamples(ctx, []ClimateSample{{
+	if err := climate.AddSamples(ctx, home, []ClimateSample{{
 		RoomID: room, ObservedAt: time.Date(2026, 9, 11, 12, 0, 0, 0, time.UTC),
 		TempC: 21.5, HumidityPct: 48,
 	}}); err != nil {
 		t.Fatalf("AddSamples: %v", err)
 	}
-	sample, err := climate.LatestSample(ctx, room)
+	sample, err := climate.LatestSample(ctx, home, room)
 	if err != nil || sample.TempC != 21.5 {
 		t.Fatalf("LatestSample = %+v err=%v", sample, err)
 	}
-	means, err := climate.DailyMeans(ctx, room,
+	means, err := climate.DailyMeans(ctx, home, room,
 		domain.Date{Year: 2026, Month: time.September, Day: 11},
 		domain.Date{Year: 2026, Month: time.September, Day: 11})
 	if err != nil || len(means) != 1 {
@@ -125,7 +125,7 @@ func TestInGroundPlantStoresNullPotDiameter(t *testing.T) {
 	plants := NewPlantRepo(pool)
 	mustSpecies(t, species, "monstera-deliciosa")
 
-	p, err := plants.Create(ctx, domain.Plant{
+	p, err := plants.Create(ctx, home, domain.Plant{
 		Name:        "Bed lavender",
 		SpeciesSlug: "monstera-deliciosa",
 		Location:    domain.Outdoor,
@@ -137,14 +137,14 @@ func TestInGroundPlantStoresNullPotDiameter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	got, err := plants.Get(ctx, p.ID)
+	got, err := plants.Get(ctx, home, p.ID)
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
 	if !got.InGround || got.PotDiameterCM != 0 {
 		t.Fatalf("got %+v", got)
 	}
-	listed, err := plants.List(ctx)
+	listed, err := plants.List(ctx, home)
 	if err != nil || len(listed) != 1 || !listed[0].Plant.InGround {
 		t.Fatalf("List = %+v err=%v", listed, err)
 	}
@@ -157,7 +157,7 @@ func TestInGroundIndoorRejectedByCheck(t *testing.T) {
 	plants := NewPlantRepo(pool)
 	mustSpecies(t, species, "monstera-deliciosa")
 
-	_, err := plants.Create(ctx, domain.Plant{
+	_, err := plants.Create(ctx, home, domain.Plant{
 		Name:        "Indoor bed",
 		SpeciesSlug: "monstera-deliciosa",
 		Location:    domain.Indoor,
@@ -185,7 +185,7 @@ func TestBatchReadsMatchPerPlantReads(t *testing.T) {
 
 	var ids []uuid.UUID
 	for _, name := range []string{"Batch A", "Batch B", "Batch C"} {
-		p, err := plants.Create(ctx, domain.Plant{
+		p, err := plants.Create(ctx, home, domain.Plant{
 			Name: name, SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
 			PotDiameterCM: 18, FExposure: 1.0, Active: true,
 		})
@@ -200,13 +200,13 @@ func TestBatchReadsMatchPerPlantReads(t *testing.T) {
 	older := time.Date(2026, time.September, 1, 9, 0, 0, 0, time.UTC)
 	newer := time.Date(2026, time.September, 10, 9, 0, 0, 0, time.UTC)
 	for _, at := range []time.Time{older, newer} {
-		if _, err := events.Add(ctx, domain.CareEvent{
+		if _, err := events.Add(ctx, home, domain.CareEvent{
 			PlantID: ids[0], Kind: domain.Water, DoneAt: at, Source: "cli",
 		}); err != nil {
 			t.Fatalf("Add event: %v", err)
 		}
 	}
-	voided, err := events.Add(ctx, domain.CareEvent{
+	voided, err := events.Add(ctx, home, domain.CareEvent{
 		PlantID: ids[1], Kind: domain.Water,
 		DoneAt: time.Date(2026, time.September, 5, 9, 0, 0, 0, time.UTC),
 		Source: "cli",
@@ -214,20 +214,20 @@ func TestBatchReadsMatchPerPlantReads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Add voided event: %v", err)
 	}
-	if err := events.Void(ctx, voided.ID); err != nil {
+	if err := events.Void(ctx, home, voided.ID); err != nil {
 		t.Fatalf("Void: %v", err)
 	}
 
 	until := domain.Date{Year: 2026, Month: time.October, Day: 1}
-	if err := tasks.Snooze(ctx, ids[2], "prune", &until); err != nil {
+	if err := tasks.Snooze(ctx, home, ids[2], "prune", &until); err != nil {
 		t.Fatalf("Snooze: %v", err)
 	}
 
-	gotEvents, err := events.LatestByKindForPlants(ctx, ids)
+	gotEvents, err := events.LatestByKindForPlants(ctx, home, ids)
 	if err != nil {
 		t.Fatalf("LatestByKindForPlants: %v", err)
 	}
-	gotTasks, err := tasks.ListForPlants(ctx, ids)
+	gotTasks, err := tasks.ListForPlants(ctx, home, ids)
 	if err != nil {
 		t.Fatalf("ListForPlants: %v", err)
 	}
@@ -235,14 +235,14 @@ func TestBatchReadsMatchPerPlantReads(t *testing.T) {
 	// Batch and per-plant must agree for every plant; that equivalence is the
 	// whole contract, since the two are used interchangeably.
 	for _, id := range ids {
-		wantEvents, err := events.LatestByKind(ctx, id)
+		wantEvents, err := events.LatestByKind(ctx, home, id)
 		if err != nil {
 			t.Fatalf("LatestByKind: %v", err)
 		}
 		if len(gotEvents[id]) != len(wantEvents) {
 			t.Errorf("plant %s: batch returned %d events, per-plant %d", id, len(gotEvents[id]), len(wantEvents))
 		}
-		wantTasks, err := tasks.List(ctx, id)
+		wantTasks, err := tasks.List(ctx, home, id)
 		if err != nil {
 			t.Fatalf("List: %v", err)
 		}
@@ -264,7 +264,7 @@ func TestBatchReadsMatchPerPlantReads(t *testing.T) {
 		t.Errorf("plant C has %d task rows, want 1", n)
 	}
 
-	empty, err := events.LatestByKindForPlants(ctx, nil)
+	empty, err := events.LatestByKindForPlants(ctx, home, nil)
 	if err != nil || len(empty) != 0 {
 		t.Errorf("empty id list = %v, %v; want an empty map and no error", empty, err)
 	}
@@ -358,7 +358,7 @@ func TestTwoTasksOfOneKindTrackIndependentLastDone(t *testing.T) {
 	events := NewCareEventRepo(pool)
 
 	mustSpecies(t, speciesRepo, "lavandula-angustifolia")
-	p, err := plants.Create(ctx, domain.Plant{
+	p, err := plants.Create(ctx, home, domain.Plant{
 		Name: "Bed lavender", SpeciesSlug: "lavandula-angustifolia",
 		Location: domain.Outdoor, InGround: true, FExposure: 1.0, FRain: 0.9, Active: true,
 	})
@@ -370,18 +370,18 @@ func TestTwoTasksOfOneKindTrackIndependentLastDone(t *testing.T) {
 	trimSlug := "trim-after-flowering"
 	march := time.Date(2026, time.March, 15, 9, 0, 0, 0, time.UTC)
 	august := time.Date(2026, time.August, 20, 9, 0, 0, 0, time.UTC)
-	if _, err := events.Add(ctx, domain.CareEvent{
+	if _, err := events.Add(ctx, home, domain.CareEvent{
 		PlantID: p.ID, Kind: domain.Prune, TaskSlug: &hardSlug, DoneAt: march, Source: "web",
 	}); err != nil {
 		t.Fatalf("Add hard prune: %v", err)
 	}
-	if _, err := events.Add(ctx, domain.CareEvent{
+	if _, err := events.Add(ctx, home, domain.CareEvent{
 		PlantID: p.ID, Kind: domain.Prune, TaskSlug: &trimSlug, DoneAt: august, Source: "web",
 	}); err != nil {
 		t.Fatalf("Add trim: %v", err)
 	}
 
-	latest, err := events.LatestByKind(ctx, p.ID)
+	latest, err := events.LatestByKind(ctx, home, p.ID)
 	if err != nil {
 		t.Fatalf("LatestByKind: %v", err)
 	}
@@ -403,7 +403,7 @@ func TestTwoTasksOfOneKindTrackIndependentLastDone(t *testing.T) {
 		t.Errorf("%s last done %s, want %s", trimSlug, bySlug[trimSlug].DoneAt, august)
 	}
 
-	batch, err := events.LatestByKindForPlants(ctx, []uuid.UUID{p.ID})
+	batch, err := events.LatestByKindForPlants(ctx, home, []uuid.UUID{p.ID})
 	if err != nil {
 		t.Fatalf("LatestByKindForPlants: %v", err)
 	}

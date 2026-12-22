@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/BartolottiLuca/plantation/internal/store"
 )
 
@@ -16,10 +17,11 @@ import (
 // fake and keeps the dependency direction explicit: notify depends on
 // store's public API and its Notification value type, never the reverse.
 type OutboxRepo interface {
-	Claim(ctx context.Context, dedupeKey, kind string) (bool, error)
-	MarkSent(ctx context.Context, dedupeKey string) error
-	MarkFailed(ctx context.Context, dedupeKey, lastError string) error
-	RecordSkipped(ctx context.Context, dedupeKey, kind string) error
+	Claim(ctx context.Context, hh domain.HouseholdID, dedupeKey, kind string) (bool, error)
+	MarkSent(ctx context.Context, hh domain.HouseholdID, dedupeKey string) error
+	MarkFailed(ctx context.Context, hh domain.HouseholdID, dedupeKey, lastError string) error
+	RecordSkipped(ctx context.Context, hh domain.HouseholdID, dedupeKey, kind string) error
+	// StaleClaims is deployment-wide (SPEC.md §17): it returns every household's rows.
 	StaleClaims(ctx context.Context, olderThan time.Time) ([]store.Notification, error)
 }
 
@@ -82,42 +84,46 @@ func isEmptyMessage(msg Message) bool {
 	return msg.Title == "" && msg.Description == ""
 }
 
-// SendOnce implements the four-step protocol from SPEC.md §8: skip empty
-// content, claim, POST, mark the outcome. A crash between Claim and the
-// POST resolving leaves the row 'claimed' for SweepStale to find later; see
-// SweepStale's doc comment for exactly what recovery is possible.
-func (n *OutboxNotifier) SendOnce(ctx context.Context, dedupeKey, kind string, msg Message) error {
+// SendOnce implements the four-step protocol from SPEC.md §8 for household
+// hh: skip empty content, claim, POST, mark the outcome. A crash between
+// Claim and the POST resolving leaves the row 'claimed' for SweepStale to
+// find later; see SweepStale's doc comment for exactly what recovery is
+// possible.
+func (n *OutboxNotifier) SendOnce(ctx context.Context, hh domain.HouseholdID, dedupeKey, kind string, msg Message) error {
 	if isEmptyMessage(msg) {
-		return n.repo.RecordSkipped(ctx, dedupeKey, kind)
+		return n.repo.RecordSkipped(ctx, hh, dedupeKey, kind)
 	}
 
-	claimed, err := n.repo.Claim(ctx, dedupeKey, kind)
+	claimed, err := n.repo.Claim(ctx, hh, dedupeKey, kind)
 	if err != nil {
 		return fmt.Errorf("claiming notification %s: %w", kind, err)
 	}
 	if !claimed {
-		// Already claimed by an earlier call (this tick, a previous tick, or
-		// another replica caught by the scheduler's advisory lock): at-most-
-		// once means we stop here rather than risk a second Discord post.
+		// Already claimed for this household by an earlier call (this tick, a
+		// previous tick, or another replica caught by the scheduler's advisory
+		// lock): at-most-once means we stop here rather than risk a second
+		// Discord post.
 		return nil
 	}
 
 	if err := n.client.send(ctx, msg); err != nil {
 		lastError := err.Error() // already sanitized by discordClient
-		if markErr := n.repo.MarkFailed(ctx, dedupeKey, lastError); markErr != nil {
+		if markErr := n.repo.MarkFailed(ctx, hh, dedupeKey, lastError); markErr != nil {
 			return fmt.Errorf("marking notification failed (send error: %s): %w", lastError, markErr)
 		}
 		return fmt.Errorf("sending discord notification: %w", err)
 	}
 
-	if err := n.repo.MarkSent(ctx, dedupeKey); err != nil {
+	if err := n.repo.MarkSent(ctx, hh, dedupeKey); err != nil {
 		return fmt.Errorf("marking notification sent: %w", err)
 	}
 	return nil
 }
 
 // SweepStale retries rows still 'claimed' after olderThan, per SPEC.md §8's
-// "sweep hourly, retry while attempts<3" recovery rule.
+// "sweep hourly, retry while attempts<3" recovery rule. It is deployment-wide
+// (SPEC.md §17): one call covers every household, and each row is settled
+// under the household that owns it.
 //
 // THE GAP, stated precisely: store.NotificationRepo.Claim
 // (internal/store/notification.go) inserts a row with `body` left at its
@@ -169,7 +175,7 @@ func (n *OutboxNotifier) SendOnce(ctx context.Context, dedupeKey, kind string, m
 //     event for the NEXT period only (which is already how the per-day key
 //     behaves) and accepts that a same-day resend needs (a).
 //   - Simpler alternative: C02 adds a body-at-claim-time write (e.g.
-//     `ClaimWithBody(ctx, dedupeKey, kind, body string) (bool, error)`) and
+//     `ClaimWithBody(ctx, hh, dedupeKey, kind, body string) (bool, error)`) and
 //     SendOnce calls it with json.Marshal(msg); SweepStale's JSON-decode
 //     branch above then starts firing for real, with no timing coordination
 //     with C09 required.
@@ -196,23 +202,24 @@ func (n *OutboxNotifier) SweepStale(ctx context.Context, olderThan time.Duration
 }
 
 func (n *OutboxNotifier) retryStale(ctx context.Context, row store.Notification) error {
+	hh := row.HouseholdID
 	msg, ok := decodeBody(row.Body)
 	if !ok {
 		const reason = "stale claim has no recoverable message body (process restarted before send)"
-		if err := n.repo.MarkFailed(ctx, row.DedupeKey, reason); err != nil {
-			return fmt.Errorf("marking unrecoverable stale claim %q failed: %w", row.Kind, err)
+		if err := n.repo.MarkFailed(ctx, hh, row.DedupeKey, reason); err != nil {
+			return fmt.Errorf("marking unrecoverable stale claim %q of household %s failed: %w", row.Kind, hh, err)
 		}
 		return nil
 	}
 
 	if err := n.client.send(ctx, msg); err != nil {
-		if markErr := n.repo.MarkFailed(ctx, row.DedupeKey, err.Error()); markErr != nil {
-			return fmt.Errorf("marking retried claim %q failed: %w", row.Kind, markErr)
+		if markErr := n.repo.MarkFailed(ctx, hh, row.DedupeKey, err.Error()); markErr != nil {
+			return fmt.Errorf("marking retried claim %q of household %s failed: %w", row.Kind, hh, markErr)
 		}
 		return nil
 	}
-	if err := n.repo.MarkSent(ctx, row.DedupeKey); err != nil {
-		return fmt.Errorf("marking retried claim %q sent: %w", row.Kind, err)
+	if err := n.repo.MarkSent(ctx, hh, row.DedupeKey); err != nil {
+		return fmt.Errorf("marking retried claim %q of household %s sent: %w", row.Kind, hh, err)
 	}
 	return nil
 }

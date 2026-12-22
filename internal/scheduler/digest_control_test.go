@@ -12,24 +12,6 @@ import (
 	"github.com/google/uuid"
 )
 
-type fakeTasks struct {
-	rows map[uuid.UUID][]store.CareTask
-	err  error
-}
-
-func (f *fakeTasks) ListForPlants(_ context.Context, ids []uuid.UUID) (map[uuid.UUID][]store.CareTask, error) {
-	if f.err != nil {
-		return nil, f.err
-	}
-	out := map[uuid.UUID][]store.CareTask{}
-	for _, id := range ids {
-		if r, ok := f.rows[id]; ok {
-			out[id] = r
-		}
-	}
-	return out, nil
-}
-
 var controlPlantID = uuid.MustParse("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
 
 // digestLoop parks the clock just past the digest hour with one long-overdue
@@ -47,8 +29,9 @@ func digestLoop(t *testing.T, tasks TaskLister) (*Loop, *fakeNotify) {
 		DigestHour: 9,
 		BaseURL:    "https://plantation.example.invalid",
 		Lock:       AlwaysLock{},
-		Plants:     &fakePlants{rows: []store.PlantWithSpecies{plantRow(controlPlantID, watered)}},
-		Events:     &fakeEvents{byPlant: map[uuid.UUID][]domain.CareEvent{}},
+		Households: households(hhA),
+		Plants:     plantsIn(hhA, plantRow(controlPlantID, watered)),
+		Events:     &fakeEvents{},
 		Tasks:      tasks,
 		Notify:     n,
 		Log:        discardLog(),
@@ -59,7 +42,9 @@ func digestLoop(t *testing.T, tasks TaskLister) (*Loop, *fakeNotify) {
 func waterControl(t store.CareTask) TaskLister {
 	t.PlantID = controlPlantID
 	t.TaskSlug = domain.WaterSlug
-	return &fakeTasks{rows: map[uuid.UUID][]store.CareTask{controlPlantID: {t}}}
+	return &fakeTasks{byHH: map[domain.HouseholdID]map[uuid.UUID][]store.CareTask{
+		hhA: {controlPlantID: {t}},
+	}}
 }
 
 // The README promises the dashboard and the digest can never disagree. The web
@@ -85,14 +70,14 @@ func TestDigestHonoursTaskControls(t *testing.T) {
 			loop, n := digestLoop(t, tc.tasks)
 			loop.Tick(context.Background())
 
-			sent := len(n.digestSent()) == 1
+			sent := len(n.digestSent(hhA)) == 1
 			if sent != tc.want {
-				t.Fatalf("digest sent = %v, want %v (keys: %v)", sent, tc.want, n.keys("digest:"))
+				t.Fatalf("digest sent = %v, want %v (keys: %v)", sent, tc.want, n.keys(hhA, "digest:"))
 			}
 			// Either way the day must be recorded, so the model is not
 			// re-evaluated on every tick (SPEC §8).
-			if !n.has(key) {
-				t.Errorf("day not recorded at all; keys = %v", n.keys("digest:"))
+			if !n.has(hhA, key) {
+				t.Errorf("day not recorded at all; keys = %v", n.keys(hhA, "digest:"))
 			}
 		})
 	}
@@ -101,7 +86,7 @@ func TestDigestHonoursTaskControls(t *testing.T) {
 func TestDigestSurvivesATaskListerFailure(t *testing.T) {
 	loop, n := digestLoop(t, &fakeTasks{err: context.DeadlineExceeded})
 	loop.Tick(context.Background())
-	if len(n.digestSent()) != 0 {
+	if len(n.digestSent(hhA)) != 0 {
 		t.Error("digest sent from task controls that failed to load")
 	}
 	// The tick must not panic and the loop must stay usable.
@@ -122,12 +107,13 @@ func TestHeatwaveAlertOncePerForecastDay(t *testing.T) {
 		DigestHour: 9,
 		BaseURL:    "https://plantation.example.invalid",
 		Lock:       AlwaysLock{},
+		Households: households(hhA),
 		Weather: &fakeWeather{series: care.EnvSeries{Days: []care.DayEnv{
 			{Date: hot, TMaxC: 34, Observed: false},
 			{Date: mild, TMaxC: 24, Observed: false},
 		}}},
-		Plants: &fakePlants{rows: []store.PlantWithSpecies{plantRow(id, time.Date(2026, 6, 28, 9, 0, 0, 0, loc))}},
-		Events: &fakeEvents{byPlant: map[uuid.UUID][]domain.CareEvent{}},
+		Plants: plantsIn(hhA, plantRow(id, time.Date(2026, 6, 28, 9, 0, 0, 0, loc))),
+		Events: &fakeEvents{},
 		Notify: n,
 		Log:    discardLog(),
 	})
@@ -136,7 +122,7 @@ func TestHeatwaveAlertOncePerForecastDay(t *testing.T) {
 		loop.Tick(context.Background())
 	}
 
-	keys := n.keys("heatwave:")
+	keys := n.keys(hhA, "heatwave:")
 	if len(keys) != 1 {
 		t.Fatalf("heatwave keys = %v, want exactly one across 5 polls", keys)
 	}
@@ -186,18 +172,19 @@ func TestDigestUsesTaskLabelsNotKindNames(t *testing.T) {
 		DigestHour: 9,
 		BaseURL:    "https://plantation.example.invalid",
 		Lock:       AlwaysLock{},
-		Plants:     &fakePlants{rows: []store.PlantWithSpecies{row}},
-		Events:     &fakeEvents{byPlant: events},
+		Households: households(hhA),
+		Plants:     plantsIn(hhA, row),
+		Events:     &fakeEvents{byHH: map[domain.HouseholdID]map[uuid.UUID][]domain.CareEvent{hhA: events}},
 		Notify:     n,
 		Log:        discardLog(),
 	})
 	loop.Tick(context.Background())
 
-	sent := n.digestSent()
+	sent := n.digestSent(hhA)
 	if len(sent) != 1 {
 		t.Fatalf("digest keys = %v, want exactly one", sent)
 	}
-	body := n.bodyOf(sent[0]).Description
+	body := n.bodyOf(hhA, sent[0]).Description
 	if !strings.Contains(body, "Tidy after winter") || !strings.Contains(body, "Cut back after flowering") {
 		t.Fatalf("digest body missing one or both task labels:\n%s", body)
 	}
