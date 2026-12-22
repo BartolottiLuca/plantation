@@ -100,3 +100,11 @@ overlay, referenced by `openai.existingSecretName`; see [deploy/README.md](deplo
 
 The species catalog is only in the database, so the database backup is its recovery path:
 `backup.enabled` is off by default in the chart, so turn it on in the overlay.
+
+## Licence
+
+Sillgrove is source-available under the [Functional Source License, Version 1.1, ALv2
+Future License](LICENSE.md) (`FSL-1.1-ALv2`). You may use, change, share and self-host it
+for any purpose except offering it to others as a competing commercial product or
+service. Each version becomes available under the Apache License 2.0 two years after it is
+published. This is a summary; the licence text is what applies.
