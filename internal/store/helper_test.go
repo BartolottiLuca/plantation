@@ -5,16 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"io"
-	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -69,31 +67,84 @@ func TestCheckTestDatabaseAcceptsOnlyNamesEndingInTest(t *testing.T) {
 	}
 }
 
-func testLog() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
+// owner is an ordinary role that owns every test database. The DSN's role is
+// usually a superuser, which row-level security does not bind (SPEC §17).
+const owner = "plantation_store_test"
+
+var shared struct {
+	sync.Once
+	name string
 }
 
-func openPool(t *testing.T, dsn string) *pgxpool.Pool {
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if shared.name != "" {
+		if admin, err := pgxpool.New(context.Background(), os.Getenv("PLANTATION_TEST_DSN")); err == nil {
+			_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+shared.name+" WITH (FORCE)")
+			admin.Close()
+		}
+	}
+	os.Exit(code)
+}
+
+// connect opens database as role, or as the DSN's own role when that is empty.
+func connect(t *testing.T, database, role string) *pgxpool.Pool {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	t.Cleanup(cancel)
-	pool, err := Open(ctx, dsn, testLog())
+	cfg, err := pgxpool.ParseConfig(testDSN(t))
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	if database != "" {
+		cfg.ConnConfig.Database = database
+	}
+	if role != "" {
+		cfg.ConnConfig.RuntimeParams["role"] = role
+	}
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("connecting: %v", err)
 	}
 	t.Cleanup(pool.Close)
 	return pool
 }
 
+func createDatabase(t *testing.T) string {
+	t.Helper()
+	admin := connect(t, "", "")
+	ctx := context.Background()
+	if _, err := admin.Exec(ctx, `DO $$ BEGIN CREATE ROLE `+owner+`;
+		EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$`); err != nil {
+		t.Fatalf("creating the owner role: %v", err)
+	}
+	var raw [6]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	name := "plantation_store_" + hex.EncodeToString(raw[:]) + "_test"
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name+" OWNER "+owner); err != nil {
+		t.Fatalf("CREATE DATABASE: %v", err)
+	}
+	return name
+}
+
+// migratedPool is an empty, current database, as the app would connect to it.
 func migratedPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	pool := openPool(t, testDSN(t))
-	ctx := context.Background()
-	if err := Migrate(ctx, pool); err != nil {
+	testDSN(t)
+	shared.Do(func() { shared.name = createDatabase(t) })
+	pool := connect(t, shared.name, owner)
+	if err := Migrate(context.Background(), pool); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	resetData(t, pool)
+	resetData(t, raw(t, pool))
 	return pool
+}
+
+// raw is the same database seen whole, for seeding and checking rows that the
+// repositories do not return.
+func raw(t *testing.T, pool *pgxpool.Pool) *pgxpool.Pool {
+	t.Helper()
+	return connect(t, pool.Config().ConnConfig.Database, "")
 }
 
 func resetData(t *testing.T, pool *pgxpool.Pool) {
@@ -101,12 +152,10 @@ func resetData(t *testing.T, pool *pgxpool.Pool) {
 	ctx := context.Background()
 	_, err := pool.Exec(ctx, `
 		TRUNCATE notifications, room_climate_samples, weather_daily, tado_token,
-			care_events, care_tasks, species_tasks, plants, species
+			care_events, care_tasks, species_tasks, plants, species,
+			household_settings, notification_targets, sessions, sign_in_links, invitations, memberships, users
 		RESTART IDENTITY CASCADE`)
 	if err != nil {
-		t.Fatalf("resetData: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `TRUNCATE household_settings, notification_targets`); err != nil {
 		t.Fatalf("resetData: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `DELETE FROM households WHERE id <> $1`, uuid.UUID(home)); err != nil {
@@ -126,66 +175,21 @@ func settingsIn(t *testing.T, zone string) domain.HouseholdSettings {
 	return domain.HouseholdSettings{Zone: loc, DigestHour: 9}
 }
 
+// openFreshDB is a database with nothing in it, for tests of migrations.
 func openFreshDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dsn := testDSN(t)
-	ctx := context.Background()
-
-	cfg, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		t.Fatalf("ParseConfig: %v", err)
-	}
-	adminCfg := cfg.Copy()
-	adminCfg.ConnConfig.Database = "postgres"
-	admin, err := pgxpool.NewWithConfig(ctx, adminCfg)
-	if err != nil {
-		t.Fatalf("admin pool: %v", err)
-	}
-
-	var raw [6]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		admin.Close()
-		t.Fatalf("rand: %v", err)
-	}
-	name := "pl_c02_" + hex.EncodeToString(raw[:])
-	ident := pgx.Identifier{name}.Sanitize()
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+ident); err != nil {
-		admin.Close()
-		t.Fatalf("CREATE DATABASE: %v", err)
-	}
-
-	testCfg := cfg.Copy()
-	testCfg.ConnConfig.Database = name
-	testCfg.HealthCheckPeriod = poolHealthCheckPeriod
-	testCfg.MaxConnLifetime = poolMaxConnLifetime
-	testCfg.ConnConfig.ConnectTimeout = poolConnectTimeout
-	pool, err := pgxpool.NewWithConfig(ctx, testCfg)
-	if err != nil {
-		_, _ = admin.Exec(ctx, "DROP DATABASE IF EXISTS "+ident)
-		admin.Close()
-		t.Fatalf("test pool: %v", err)
-	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		_, _ = admin.Exec(ctx, "DROP DATABASE IF EXISTS "+ident)
-		admin.Close()
-		t.Fatalf("test ping: %v", err)
-	}
-
+	name := createDatabase(t)
+	admin := connect(t, "", "")
 	t.Cleanup(func() {
-		pool.Close()
-		_, _ = admin.Exec(context.Background(),
-			`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
-			name)
-		_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+ident)
-		admin.Close()
+		if _, err := admin.Exec(context.Background(), "DROP DATABASE "+name+" WITH (FORCE)"); err != nil {
+			t.Errorf("dropping %s: %v", name, err)
+		}
 	})
-	return pool
+	return connect(t, name, owner)
 }
 
-func mustSpecies(t *testing.T, repo *SpeciesRepo, slug string) {
-	t.Helper()
-	s := domain.Species{
+func testSpecies(slug string) domain.Species {
+	return domain.Species{
 		Slug:             slug,
 		CommonName:       "Test " + slug,
 		ScientificName:   slug,
@@ -198,7 +202,14 @@ func mustSpecies(t *testing.T, repo *SpeciesRepo, slug string) {
 		DormancyFactor:   1,
 		MinTempC:         8,
 	}
-	if err := repo.Create(context.Background(), s); err != nil {
-		t.Fatalf("Create species: %v", err)
+}
+
+// mustSpecies adds a species to the shared catalog.
+func mustSpecies(t *testing.T, repo *SpeciesRepo, slug string) domain.Species {
+	t.Helper()
+	out, err := repo.CreateShared(context.Background(), testSpecies(slug))
+	if err != nil {
+		t.Fatalf("CreateShared: %v", err)
 	}
+	return out
 }

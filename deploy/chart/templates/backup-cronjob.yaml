@@ -60,13 +60,17 @@ spec:
                     secretKeyRef:
                       name: {{ .Release.Name }}-app
                       key: password
+                # Row-level security binds this role (SPEC §17): the dump needs both
+                # this and --enable-row-security, or it fails or comes out empty.
+                - name: PGOPTIONS
+                  value: "-c plantation.all_households=on"
               command:
                 - /bin/sh
                 - -c
                 - |
                   set -eu
                   ts=$(date +%Y%m%d-%H%M%S)
-                  pg_dump --no-owner --format=custom --file="/backup/plantation-${ts}.dump"
+                  pg_dump --enable-row-security --no-owner --format=custom --file="/backup/plantation-${ts}.dump"
                   # Retention: prune dumps older than backup.retentionDays ({{ .Values.backup.retentionDays }}).
                   find /backup -name 'plantation-*.dump' -mtime +{{ .Values.backup.retentionDays }} -delete
               volumeMounts:

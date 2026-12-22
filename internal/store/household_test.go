@@ -36,6 +36,11 @@ func householdRows(t *testing.T, pool *pgxpool.Pool, hh domain.HouseholdID) stri
 		`SELECT jsonb_agg(to_jsonb(k)) FROM tado_token k WHERE k.household_id = $1`,
 		`SELECT jsonb_agg(to_jsonb(s)) FROM household_settings s WHERE s.household_id = $1`,
 		`SELECT jsonb_agg(to_jsonb(n)) FROM notification_targets n WHERE n.household_id = $1`,
+		`SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM species s WHERE s.household_id = $1`,
+		`SELECT jsonb_agg(to_jsonb(t) ORDER BY t.species_id, t.slug) FROM species_tasks t
+			JOIN species s ON s.id = t.species_id WHERE s.household_id = $1`,
+		`SELECT jsonb_agg(to_jsonb(m) ORDER BY m.user_id) FROM memberships m WHERE m.household_id = $1`,
+		`SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM invitations i WHERE i.household_id = $1`,
 	}
 	var dump string
 	for _, q := range queries {
@@ -94,7 +99,11 @@ func TestHouseholdIsolation(t *testing.T) {
 	notes := NewNotificationRepo(pool)
 	tado := NewTadoTokenRepo(pool)
 	targets := NewNotificationTargetRepo(pool)
-	mustSpecies(t, NewSpeciesRepo(pool), "monstera-deliciosa")
+	species := NewSpeciesRepo(pool)
+	members := NewMemberRepo(pool)
+	users := NewUserRepo(pool)
+	all := raw(t, pool)
+	catalog := mustSpecies(t, species, "monstera-deliciosa")
 
 	a := mustHousehold(t, households, "A")
 	b := mustHousehold(t, households, "B")
@@ -117,14 +126,18 @@ func TestHouseholdIsolation(t *testing.T) {
 	snoozeUntil := domain.Date{Year: 2026, Month: time.October, Day: 1}
 
 	type seeded struct {
-		plant domain.Plant
-		water domain.CareEvent
+		plant   domain.Plant
+		water   domain.CareEvent
+		species domain.Species
+		member  domain.User
+		invited uuid.UUID
 	}
+	invitedUntil := invitedAt.Add(fortnight)
 	seed := func(hh domain.HouseholdID, homeID string, temp float64) seeded {
 		t.Helper()
 		roomID := room
 		p, err := plants.Create(ctx, hh, domain.Plant{
-			Name: monstera, SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+			Name: monstera, SpeciesID: catalog.ID, Location: domain.Indoor,
 			TadoRoomID: &roomID, PotDiameterCM: 18, FExposure: 1, Active: true,
 		})
 		if err != nil {
@@ -155,7 +168,22 @@ func TestHouseholdIsolation(t *testing.T) {
 		if err != nil || !claimed {
 			t.Fatalf("seeding notification: claimed=%v err=%v (a dedupe key is per household)", claimed, err)
 		}
-		return seeded{plant: p, water: ev}
+		private, err := species.Create(ctx, hh, testSpecies("ficus-lyrata"))
+		if err != nil {
+			t.Fatalf("seeding private species: %v", err)
+		}
+		member, err := users.EnsureMember(ctx, homeID+"@example.com", hh)
+		if err != nil {
+			t.Fatalf("seeding member: %v", err)
+		}
+		if err := members.Invite(ctx, hh, member.ID, "guest@example.com", invitedAt, invitedUntil); err != nil {
+			t.Fatalf("seeding invitation: %v", err)
+		}
+		open, err := members.Invitations(ctx, hh, invitedAt)
+		if err != nil || len(open) != 1 {
+			t.Fatalf("seeding invitation: %+v, %v", open, err)
+		}
+		return seeded{plant: p, water: ev, species: private, member: member, invited: open[0].ID}
 	}
 	sa := seed(a, "home-a", tempA)
 	sb := seed(b, "home-b", tempB)
@@ -176,13 +204,13 @@ func TestHouseholdIsolation(t *testing.T) {
 		}
 	}
 
-	bBefore := householdRows(t, pool, b)
+	bBefore := householdRows(t, all, b)
 	covered := map[string]bool{}
 	check := func(method string, f func(t *testing.T)) {
 		covered[method] = true
 		t.Run(method, func(t *testing.T) {
 			f(t)
-			if after := householdRows(t, pool, b); after != bBefore {
+			if after := householdRows(t, all, b); after != bBefore {
 				t.Errorf("B's rows changed\nbefore: %s\nafter:  %s", bBefore, after)
 			}
 		})
@@ -196,7 +224,7 @@ func TestHouseholdIsolation(t *testing.T) {
 	notificationStatus := func(t *testing.T, hh domain.HouseholdID, key string) string {
 		t.Helper()
 		var status string
-		if err := pool.QueryRow(ctx, `SELECT status FROM notifications WHERE household_id = $1 AND dedupe_key = $2`,
+		if err := all.QueryRow(ctx, `SELECT status FROM notifications WHERE household_id = $1 AND dedupe_key = $2`,
 			uuid.UUID(hh), key).Scan(&status); err != nil {
 			t.Fatalf("reading notification %s: %v", key, err)
 		}
@@ -221,7 +249,7 @@ func TestHouseholdIsolation(t *testing.T) {
 	check("PlantRepo.Create", func(t *testing.T) {
 		var err error
 		created, err = plants.Create(ctx, a, domain.Plant{
-			Name: monstera, SpeciesSlug: "monstera-deliciosa", Location: domain.Outdoor,
+			Name: monstera, SpeciesID: catalog.ID, Location: domain.Outdoor,
 			InGround: true, FExposure: 1, Active: true,
 		})
 		if err != nil {
@@ -238,6 +266,11 @@ func TestHouseholdIsolation(t *testing.T) {
 		if _, err := plants.Create(ctx, a, hijack); err == nil {
 			t.Error("Create(A) reusing B's plant id succeeded")
 		}
+		_, err = plants.Create(ctx, a, domain.Plant{
+			Name: "Of B's species", SpeciesID: sb.species.ID, Location: domain.Indoor,
+			PotDiameterCM: 12, FExposure: 1, Active: true,
+		})
+		notFound(t, "Create with a species", err)
 	})
 	check("PlantRepo.Update", func(t *testing.T) {
 		mine := sa.plant
@@ -251,6 +284,12 @@ func TestHouseholdIsolation(t *testing.T) {
 		theirs := sb.plant
 		theirs.Notes = "written by A"
 		notFound(t, "Update", plants.Update(ctx, a, theirs))
+		mine.SpeciesID = sb.species.ID
+		notFound(t, "Update to a species", plants.Update(ctx, a, mine))
+		mine.SpeciesID = sa.species.ID
+		if err := plants.Update(ctx, a, mine); err != nil {
+			t.Errorf("Update(A) to A's own species: %v", err)
+		}
 	})
 	check("PlantRepo.Delete", func(t *testing.T) {
 		notFound(t, "Delete", plants.Delete(ctx, a, sb.plant.ID))
@@ -517,6 +556,93 @@ func TestHouseholdIsolation(t *testing.T) {
 		}
 		if ok, err := targets.HasWebhook(ctx, b); err != nil || !ok {
 			t.Errorf("HasWebhook(B) = %v, %v; want its own still there", ok, err)
+		}
+	})
+
+	check("SpeciesRepo.Get", func(t *testing.T) {
+		for _, id := range []uuid.UUID{catalog.ID, sa.species.ID} {
+			if got, err := species.Get(ctx, a, id); err != nil || got.ID != id {
+				t.Errorf("Get(A, %s) = %+v, %v", id, got, err)
+			}
+		}
+		_, err := species.Get(ctx, a, sb.species.ID)
+		notFound(t, "Get", err)
+	})
+	check("SpeciesRepo.FindBySlug", func(t *testing.T) {
+		if got, err := species.FindBySlug(ctx, a, "ficus-lyrata"); err != nil || got.ID != sa.species.ID {
+			t.Errorf("FindBySlug(A, a slug both hold) = %+v, %v; want A's", got, err)
+		}
+		_, err := species.FindBySlug(ctx, neverLinked, "ficus-lyrata")
+		notFound(t, "FindBySlug", err)
+	})
+	check("SpeciesRepo.List", func(t *testing.T) {
+		list, err := species.List(ctx, a)
+		if err != nil || len(list) != 2 || list[0].ID != sa.species.ID || list[1].ID != catalog.ID {
+			t.Errorf("List(A) = %+v, %v; want A's own and the shared one", list, err)
+		}
+	})
+	check("SpeciesRepo.Create", func(t *testing.T) {
+		got, err := species.Create(ctx, a, testSpecies("hoya-carnosa"))
+		if err != nil || got.HouseholdID == nil || *got.HouseholdID != a {
+			t.Fatalf("Create(A) = %+v, %v; want a species of A's", got, err)
+		}
+		_, err = species.Get(ctx, b, got.ID)
+		notFound(t, "Get by B", err)
+	})
+	check("SpeciesRepo.Update", func(t *testing.T) {
+		mine := sa.species
+		mine.CommonName = "A's fig"
+		if err := species.Update(ctx, a, mine); err != nil {
+			t.Errorf("Update(A, A's species): %v", err)
+		}
+		if got, _ := species.Get(ctx, a, mine.ID); got.CommonName != "A's fig" {
+			t.Errorf("A's update not applied: %q", got.CommonName)
+		}
+		notFound(t, "Update", species.Update(ctx, a, sb.species))
+		shared := catalog
+		shared.CommonName = "written by A"
+		if err := species.Update(ctx, a, shared); !errors.Is(err, ErrNotFound) {
+			t.Errorf("Update(A, a shared species) = %v, want ErrNotFound", err)
+		}
+		if got, _ := species.Get(ctx, a, catalog.ID); got.CommonName != catalog.CommonName {
+			t.Errorf("A changed the shared catalog: %q", got.CommonName)
+		}
+	})
+
+	check("MemberRepo.List", func(t *testing.T) {
+		got, err := members.List(ctx, a)
+		if err != nil || len(got) != 1 || got[0].User != sa.member || got[0].JoinedAt.IsZero() {
+			t.Errorf("List(A) = %+v, %v; want A's member", got, err)
+		}
+	})
+	check("MemberRepo.Invitations", func(t *testing.T) {
+		got, err := members.Invitations(ctx, a, invitedAt)
+		if err != nil || len(got) != 1 || got[0].ID != sa.invited || got[0].HouseholdName != "A" ||
+			got[0].InvitedBy != sa.member.Email || !got[0].ExpiresAt.Equal(invitedUntil) {
+			t.Errorf("Invitations(A) = %+v, %v; want A's", got, err)
+		}
+	})
+	check("MemberRepo.Invite", func(t *testing.T) {
+		if err := members.Invite(ctx, a, sa.member.ID, "other@example.com", invitedAt, invitedUntil); err != nil {
+			t.Errorf("Invite(A): %v", err)
+		}
+		if got, _ := members.Invitations(ctx, a, invitedAt); len(got) != 2 {
+			t.Errorf("A's invitations = %+v, want two", got)
+		}
+	})
+	check("MemberRepo.Revoke", func(t *testing.T) {
+		notFound(t, "Revoke", members.Revoke(ctx, a, sb.invited))
+		if err := members.Revoke(ctx, a, sa.invited); err != nil {
+			t.Errorf("Revoke(A, A's invitation): %v", err)
+		}
+	})
+	check("MemberRepo.Remove", func(t *testing.T) {
+		notFound(t, "Remove", members.Remove(ctx, a, sb.member.ID))
+		if _, err := users.EnsureMember(ctx, "second@example.com", a); err != nil {
+			t.Fatal(err)
+		}
+		if err := members.Remove(ctx, a, sa.member.ID); err != nil {
+			t.Errorf("Remove(A, A's member): %v", err)
 		}
 	})
 

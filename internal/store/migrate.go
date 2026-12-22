@@ -36,6 +36,15 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, migrationLockKey)
 	}()
 
+	// The owner is bound by row-level security too: without this, a migration
+	// that changes rows would silently change none.
+	if _, err := conn.Exec(ctx, `SET plantation.all_households = 'on'`); err != nil {
+		return fmt.Errorf("preparing migration connection: %w", err)
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), `RESET plantation.all_households`)
+	}()
+
 	if _, err := conn.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version text PRIMARY KEY,

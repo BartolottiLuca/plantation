@@ -10,10 +10,11 @@
   <ul class="alternatives">
     {{range .Matches}}
     <li><strong>{{.CommonName}}</strong> ({{.ScientificName}}):
-      {{if .Retired}}retired, so <a href="/species/{{.Slug}}/edit">bring it back</a> to use it{{else}}<a href="/plants/new?species={{.Slug}}">use it for a plant</a>{{end}}</li>
+      {{if not .Retired}}<a href="/plants/new?species={{.ID}}">use it for a plant</a>{{else if or $.Operator .HouseholdID}}retired, so <a href="/species/{{.ID}}/edit">bring it back</a> to use it{{else}}retired, so it is not offered for new plants{{end}}</li>
     {{end}}
   </ul>
   <form method="post" action="/species/draft">
+    {{template "household-field" .}}
     <input type="hidden" name="anyway" value="1">
     <input type="hidden" name="name" value="{{.Name}}">
     <input type="hidden" name="label_text" value="{{.LabelText}}">
@@ -23,6 +24,7 @@
 </section>
 {{end}}
 <form class="plant-form" method="post" action="/species/draft">
+  {{template "household-field" .}}
   <label for="name">What is it called?
     <input id="name" name="name" type="text" required maxlength="120" value="{{.Name}}" placeholder="monstera, or Ficus lyrata" autocomplete="off">
   </label>

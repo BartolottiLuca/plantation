@@ -15,6 +15,7 @@
     {{range .Alternatives}}
     <li>
       <form method="post" action="/species/draft">
+        {{template "household-field" $}}
         <input type="hidden" name="name" value="{{.}}">
         <button type="submit" class="link">Draft {{.}} instead</button>
       </form>
@@ -30,13 +31,17 @@
 
 {{with .Collision}}
 <p class="warn" role="alert">There is already a species with this slug: <strong>{{.CommonName}}</strong> ({{.ScientificName}}).
-  <a href="/plants/new?species={{.Slug}}">Use it for a plant</a> · <a href="/species/{{.Slug}}/edit">Edit it</a></p>
+  <a href="/plants/new?species={{.ID}}">Use it for a plant</a> · <a href="/species/{{.ID}}/edit">{{if or $.Operator .HouseholdID}}Edit it{{else}}See its numbers{{end}}</a></p>
 {{end}}
 
 {{if .Form.Notice}}<p class="warn" role="status">{{.Form.Notice}}</p>{{end}}
 {{with fieldErr .Form.Errors ""}}<p class="error" role="alert">{{.}}</p>{{end}}
 
+{{if .ReadOnly}}<p class="empty" role="status">Every household here shares this species, so only the operator can change its numbers. For one plant, override them on the plant's own page, under Advanced.</p>{{end}}
+
 <form class="plant-form species-form" method="post" action="{{.Action}}">
+  {{template "household-field" .}}
+  {{if .ReadOnly}}<fieldset class="read-only" disabled>{{end}}
   <input type="hidden" name="rendered_from" value="{{.Form.RenderedFrom}}">
   <input type="hidden" name="rendered_base" value="{{.Form.RenderedBase}}">
   <input type="hidden" name="rendered_min" value="{{.Form.RenderedMin}}">
@@ -170,6 +175,6 @@
   <label class="choice"><input type="checkbox" name="retired" value="1" {{if .Form.Retired}}checked{{end}}> Retired <span class="meta">hides it from the picker; plants already using it keep working</span></label>
   {{end}}
 
-  <button type="submit">{{.Submit}}</button>
+  {{if .ReadOnly}}</fieldset>{{else}}<button type="submit">{{.Submit}}</button>{{end}}
 </form>
 {{end}}

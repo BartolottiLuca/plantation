@@ -22,9 +22,9 @@ func NewNotificationRepo(pool *pgxpool.Pool) *NotificationRepo {
 
 func (r *NotificationRepo) Claim(ctx context.Context, hh domain.HouseholdID, dedupeKey, kind string) (bool, error) {
 	var claimed bool
-	err := Retry(ctx, func(ctx context.Context) error {
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
 		var id int64
-		err := r.pool.QueryRow(ctx, `
+		err := tx.QueryRow(ctx, `
 			INSERT INTO notifications (household_id, dedupe_key, kind, status)
 			VALUES ($1, $2, $3, 'claimed')
 			ON CONFLICT (household_id, dedupe_key) DO NOTHING
@@ -43,8 +43,8 @@ func (r *NotificationRepo) Claim(ctx context.Context, hh domain.HouseholdID, ded
 }
 
 func (r *NotificationRepo) MarkSent(ctx context.Context, hh domain.HouseholdID, dedupeKey string) error {
-	return Retry(ctx, func(ctx context.Context) error {
-		tag, err := r.pool.Exec(ctx, `
+	return asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
 			UPDATE notifications SET status = 'sent', sent_at = now()
 			WHERE household_id = $1 AND dedupe_key = $2`, uuid.UUID(hh), dedupeKey)
 		if err != nil {
@@ -58,8 +58,8 @@ func (r *NotificationRepo) MarkSent(ctx context.Context, hh domain.HouseholdID, 
 }
 
 func (r *NotificationRepo) MarkFailed(ctx context.Context, hh domain.HouseholdID, dedupeKey, lastError string) error {
-	return Retry(ctx, func(ctx context.Context) error {
-		tag, err := r.pool.Exec(ctx, `
+	return asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
 			UPDATE notifications
 			SET status = 'failed', last_error = $3, attempts = attempts + 1
 			WHERE household_id = $1 AND dedupe_key = $2`, uuid.UUID(hh), dedupeKey, lastError)
@@ -74,8 +74,8 @@ func (r *NotificationRepo) MarkFailed(ctx context.Context, hh domain.HouseholdID
 }
 
 func (r *NotificationRepo) RecordSkipped(ctx context.Context, hh domain.HouseholdID, dedupeKey, kind string) error {
-	return Retry(ctx, func(ctx context.Context) error {
-		_, err := r.pool.Exec(ctx, `
+	return asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `
 			INSERT INTO notifications (household_id, dedupe_key, kind, status)
 			VALUES ($1, $2, $3, 'skipped')
 			ON CONFLICT (household_id, dedupe_key) DO NOTHING`, uuid.UUID(hh), dedupeKey, kind)
@@ -90,8 +90,8 @@ func (r *NotificationRepo) RecordSkipped(ctx context.Context, hh domain.Househol
 // the sweep settles it for its owner.
 func (r *NotificationRepo) StaleClaims(ctx context.Context, olderThan time.Time) ([]Notification, error) {
 	var out []Notification
-	err := Retry(ctx, func(ctx context.Context) error {
-		rows, err := r.pool.Query(ctx, `
+	err := asEveryone(ctx, r.pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
 			SELECT id, household_id, dedupe_key, kind, status, claimed_at, sent_at, attempts, body, last_error
 			FROM notifications
 			WHERE status = 'claimed' AND claimed_at < $1

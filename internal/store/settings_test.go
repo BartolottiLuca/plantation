@@ -15,7 +15,7 @@ func TestImportSettingsHappensOnce(t *testing.T) {
 	pool := migratedPool(t)
 	ctx := context.Background()
 	repo, targets := NewHouseholdRepo(pool), NewNotificationTargetRepo(pool)
-	if _, err := pool.Exec(ctx, `DELETE FROM household_settings`); err != nil {
+	if _, err := raw(t, pool).Exec(ctx, `DELETE FROM household_settings`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -105,7 +105,7 @@ func TestListReturnsTheHouseholdsItCanRead(t *testing.T) {
 	repo := NewHouseholdRepo(pool)
 	broken := mustHousehold(t, repo, "Broken")
 	fine := mustHousehold(t, repo, "Fine")
-	if _, err := pool.Exec(ctx, `UPDATE household_settings SET timezone = 'Nowhere/Land' WHERE household_id = $1`,
+	if _, err := raw(t, pool).Exec(ctx, `UPDATE household_settings SET timezone = 'Nowhere/Land' WHERE household_id = $1`,
 		uuid.UUID(broken)); err != nil {
 		t.Fatal(err)
 	}

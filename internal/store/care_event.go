@@ -7,6 +7,7 @@ import (
 
 	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -21,8 +22,8 @@ func NewCareEventRepo(pool *pgxpool.Pool) *CareEventRepo {
 // The insert itself proves hh owns the plant: a separate check would leave a window before the write.
 func (r *CareEventRepo) Add(ctx context.Context, hh domain.HouseholdID, e domain.CareEvent) (domain.CareEvent, error) {
 	var out domain.CareEvent
-	err := Retry(ctx, func(ctx context.Context) error {
-		row := r.pool.QueryRow(ctx, `
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, `
 			INSERT INTO care_events (plant_id, kind, task_slug, done_at, note, source)
 			SELECT p.id, $3::text, $4::text, $5::timestamptz, $6::text, $7::text
 			FROM plants p
@@ -40,8 +41,8 @@ func (r *CareEventRepo) Add(ctx context.Context, hh domain.HouseholdID, e domain
 }
 
 func (r *CareEventRepo) Void(ctx context.Context, hh domain.HouseholdID, id int64) error {
-	return Retry(ctx, func(ctx context.Context) error {
-		tag, err := r.pool.Exec(ctx, `
+	return asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
 			UPDATE care_events e SET voided_at = now()
 			FROM plants p
 			WHERE e.id = $1 AND e.voided_at IS NULL
@@ -64,8 +65,8 @@ func (r *CareEventRepo) Void(ctx context.Context, hh domain.HouseholdID, id int6
 // keep independent "last done" dates instead of one collapsing onto the other.
 func (r *CareEventRepo) LatestByKind(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID) ([]domain.CareEvent, error) {
 	var out []domain.CareEvent
-	err := Retry(ctx, func(ctx context.Context) error {
-		rows, err := r.pool.Query(ctx, `
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
 			SELECT DISTINCT ON (e.kind, e.task_slug) `+careEventColumnsPrefixed+`
 			FROM care_events e
 			JOIN plants p ON p.id = e.plant_id
@@ -99,8 +100,8 @@ func (r *CareEventRepo) LatestByKind(ctx context.Context, hh domain.HouseholdID,
 
 func (r *CareEventRepo) SinceDate(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID, kind domain.TaskKind, from domain.Date) ([]domain.CareEvent, error) {
 	var out []domain.CareEvent
-	err := Retry(ctx, func(ctx context.Context) error {
-		rows, err := r.pool.Query(ctx, `
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
 			SELECT `+careEventColumnsPrefixed+`
 			FROM care_events e
 			JOIN plants p ON p.id = e.plant_id
@@ -161,8 +162,8 @@ func (r *CareEventRepo) LatestByKindForPlants(ctx context.Context, hh domain.Hou
 	if len(plantIDs) == 0 {
 		return out, nil
 	}
-	err := Retry(ctx, func(ctx context.Context) error {
-		rows, err := r.pool.Query(ctx, `
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
 			SELECT DISTINCT ON (e.plant_id, e.kind, e.task_slug) `+careEventColumnsPrefixed+`
 			FROM care_events e
 			JOIN plants p ON p.id = e.plant_id

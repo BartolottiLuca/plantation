@@ -33,8 +33,12 @@ import (
 
 const seedWebhook = "https://discord.com/api/webhooks/123/seed-token"
 
-// ownDatabase creates a database next to PLANTATION_TEST_DSN's and drops it
-// afterwards: the store tests, which run at the same time, truncate theirs.
+// owner is an ordinary role, as the app's is in production: row-level security
+// does not bind the superuser PLANTATION_TEST_DSN usually names (SPEC §17).
+const owner = "plantation_cmd_test"
+
+// ownDatabase creates a database next to PLANTATION_TEST_DSN's, returns a pool
+// and a DSN that use it as its owner, and drops it afterwards.
 func ownDatabase(t *testing.T) (*pgxpool.Pool, string) {
 	t.Helper()
 	dsn := strings.TrimSpace(os.Getenv("PLANTATION_TEST_DSN"))
@@ -52,7 +56,11 @@ func ownDatabase(t *testing.T) (*pgxpool.Pool, string) {
 		t.Fatal(err)
 	}
 	name := "plantation_cmd_" + hex.EncodeToString(suffix) + "_test"
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
+	if _, err := admin.Exec(ctx, `DO $$ BEGIN CREATE ROLE `+owner+`;
+		EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name+" OWNER "+owner); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -60,9 +68,11 @@ func ownDatabase(t *testing.T) (*pgxpool.Pool, string) {
 			t.Errorf("dropping %s: %v", name, err)
 		}
 	})
-	own := dsn + " dbname=" + name
+	own := dsn + " dbname=" + name + " role=" + owner
 	if u, err := url.Parse(dsn); err == nil && u.Scheme != "" {
-		u.Path = "/" + name
+		q := u.Query()
+		q.Set("role", owner)
+		u.Path, u.RawQuery = "/"+name, q.Encode()
 		own = u.String()
 	}
 	pool, err := store.Open(ctx, own, slog.New(slog.DiscardHandler))
@@ -95,14 +105,6 @@ func TestPrepareDatabaseImportsTheSeedsOnce(t *testing.T) {
 	var logged bytes.Buffer
 	log := slog.New(slog.NewJSONHandler(&logged, nil))
 	households, targets := store.NewHouseholdRepo(pool), store.NewNotificationTargetRepo(pool)
-
-	// What an upgrade finds: a database as 0007 left it.
-	if err := store.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, `DROP TABLE household_settings, notification_targets; DELETE FROM schema_migrations WHERE version LIKE '0008%'`); err != nil {
-		t.Fatal(err)
-	}
 
 	if err := prepareDatabase(ctx, pool, config.Seeds{DigestHour: 9}, log); err == nil || !strings.Contains(err.Error(), "PLANTATION_TZ") {
 		t.Fatalf("with no seeds: err = %v, want one that names PLANTATION_TZ", err)
@@ -166,7 +168,7 @@ func TestAFreshDatabaseShowsItsSeedsOnTheSettingsPage(t *testing.T) {
 	if err := prepareDatabase(context.Background(), pool, seeds, log); err != nil {
 		t.Fatal(err)
 	}
-	_, ui := newRuntime(pool, config.Config{WeatherEnabled: true, DiscordEnabled: true}, wallClock{}, &weather.NoopWeather{}, log)
+	_, ui := newRuntime(pool, config.Config{WeatherEnabled: true, DiscordEnabled: true}, nil, wallClock{}, &weather.NoopWeather{}, log)
 	mux := http.NewServeMux()
 	ui.Register(mux)
 	rec := httptest.NewRecorder()
@@ -367,15 +369,15 @@ func TestTwoHouseholdsTwoClocks(t *testing.T) {
 	tree := herb
 	tree.Slug, tree.CommonName, tree.ScientificName = "tree", "Tree", "Arbor"
 	tree.BaseIntervalDays, tree.MinIntervalDays, tree.MaxIntervalDays = 7, 1, 60
-	for _, sp := range []domain.Species{herb, tree} {
-		if err := speciesRepo.Create(ctx, sp); err != nil {
+	for _, sp := range []*domain.Species{&herb, &tree} {
+		if *sp, err = speciesRepo.CreateShared(ctx, *sp); err != nil {
 			t.Fatal(err)
 		}
 	}
-	plant := func(hh domain.HouseholdID, name, species string, where domain.Location, watered time.Time) uuid.UUID {
+	plant := func(hh domain.HouseholdID, name string, species domain.Species, where domain.Location, watered time.Time) uuid.UUID {
 		t.Helper()
 		p := domain.Plant{
-			Name: name, SpeciesSlug: species, Location: where, PotDiameterCM: 20, FExposure: 1, Active: true, AcquiredAt: &watered,
+			Name: name, SpeciesID: species.ID, Location: where, PotDiameterCM: 20, FExposure: 1, Active: true, AcquiredAt: &watered,
 		}
 		if where == domain.Outdoor {
 			p.FRain = 0.9
@@ -397,19 +399,19 @@ func TestTwoHouseholdsTwoClocks(t *testing.T) {
 	// hour that UTC puts on another day.
 	//   Auckland, 1 March 08:00 is 28 February in UTC: due 4 March, not 3.
 	//   Los Angeles, 28 February 20:00 is 1 March in UTC: due 3 March, not 4.
-	basil := plant(a, "Basil", "herb", domain.Indoor, time.Date(2026, time.March, 1, 8, 0, 0, 0, auckland))
-	fern := plant(b, "Fern", "herb", domain.Indoor, time.Date(2026, time.February, 28, 20, 0, 0, 0, losAngeles))
+	basil := plant(a, "Basil", herb, domain.Indoor, time.Date(2026, time.March, 1, 8, 0, 0, 0, auckland))
+	fern := plant(b, "Fern", herb, domain.Indoor, time.Date(2026, time.February, 28, 20, 0, 0, 0, losAngeles))
 
 	// A tree in a 20 cm pot of peat holds 28.8 mm and is due at half of it. At 2 mm
 	// a day that is day 8, 5 March for both. In Auckland 20 mm of rain at 90% is
 	// forecast for the 6th: 0.9 * 20 * 0.9 = 16.2 mm covers 70% of the 16 mm
 	// deficit, so the 5th is deferred, and on the 6th the rain has emptied it.
-	treeA := plant(a, "Fig", "tree", domain.Outdoor, time.Date(2026, time.February, 25, 12, 0, 0, 0, auckland))
-	treeB := plant(b, "Fig", "tree", domain.Outdoor, time.Date(2026, time.February, 25, 12, 0, 0, 0, losAngeles))
+	treeA := plant(a, "Fig", tree, domain.Outdoor, time.Date(2026, time.February, 25, 12, 0, 0, 0, auckland))
+	treeB := plant(b, "Fig", tree, domain.Outdoor, time.Date(2026, time.February, 25, 12, 0, 0, 0, losAngeles))
 
 	meteo := openMeteoStub(t, clk, map[string]*time.Location{"-10": auckland, "30": losAngeles}, "-10", "2026-03-06")
 	cfg := config.Config{BaseURL: "https://plants.example.invalid", WeatherEnabled: true, DiscordEnabled: true}
-	loop, _ := newRuntime(pool, cfg, clk, &weather.Client{BaseURL: meteo.URL}, log)
+	loop, _ := newRuntime(pool, cfg, nil, clk, &weather.Client{BaseURL: meteo.URL}, log)
 	for ; clk.now.Before(end); clk.now = clk.now.Add(30 * time.Minute) {
 		loop.Tick(ctx)
 	}
@@ -442,19 +444,30 @@ func TestTwoHouseholdsTwoClocks(t *testing.T) {
 		a: {"digest:2026-03-03 skipped", "digest:2026-03-04 sent", "digest:2026-03-05 sent", "digest:2026-03-06 sent"},
 		b: {"digest:2026-03-02 skipped", "digest:2026-03-03 sent", "digest:2026-03-04 sent", "digest:2026-03-05 sent"},
 	} {
-		rows, err := pool.Query(ctx, `SELECT dedupe_key || ' ' || status FROM notifications
+		got := strs(t, pool, `SELECT dedupe_key || ' ' || status FROM notifications
 			WHERE household_id = $1 AND kind = 'digest' ORDER BY dedupe_key`, uuid.UUID(hh))
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := pgx.CollectRows(rows, pgx.RowTo[string])
-		if err != nil {
-			t.Fatal(err)
-		}
 		if !slices.Equal(got, want) {
 			t.Errorf("digests of household %s = %v, want %v", hh, got, want)
 		}
 	}
+}
+
+// strs reads one text column, from every household's rows.
+func strs(t *testing.T, pool *pgxpool.Pool, query string, args ...any) []string {
+	t.Helper()
+	var out []string
+	everyone := pgx.TxOptions{BeginQuery: `BEGIN; SET LOCAL plantation.all_households = 'on'`}
+	if err := pgx.BeginTxFunc(context.Background(), pool, everyone, func(tx pgx.Tx) error {
+		rows, err := tx.Query(context.Background(), query, args...)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 // testWriter fails the test on anything logged at error level.

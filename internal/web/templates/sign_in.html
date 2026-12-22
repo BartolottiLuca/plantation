@@ -1,0 +1,28 @@
+{{define "title"}}Sign in · Sillgrove{{end}}
+{{define "content"}}
+<h1>Sign in</h1>
+{{with .Error}}<p class="warn" role="alert">{{.}}</p>{{end}}
+{{if .Sent}}
+<p class="empty" role="status">If <strong>{{.Email}}</strong> can sign in here, a link is on its way to it. It works once, for 15 minutes, in any browser.</p>
+<p class="meta">Nothing after a few minutes? Look in spam, or check the address and ask again below. Each address gets at most 5 emails an hour.</p>
+{{end}}
+<div class="sign-in">
+{{if .CanGoogle}}
+<form method="post" action="/sign-in/google">
+  <input type="hidden" name="next" value="{{.Next}}">
+  <button type="submit">Continue with Google</button>
+</form>
+{{end}}
+{{if and .CanGoogle .CanEmail}}<p class="or">or</p>{{end}}
+{{if .CanEmail}}
+<form class="plant-form" method="post" action="/sign-in/email">
+  <input type="hidden" name="next" value="{{.Next}}">
+  <label for="email">Email
+    <input id="email" name="email" type="email" required maxlength="254" value="{{.Email}}" autocomplete="email">
+    {{with .EmailErr}}<span class="error">{{.}}</span>{{else}}<span class="meta">We send you a link. There is no password.</span>{{end}}
+  </label>
+  <button type="submit">Email me a link</button>
+</form>
+{{end}}
+</div>
+{{end}}

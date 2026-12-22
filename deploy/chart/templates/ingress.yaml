@@ -1,9 +1,9 @@
 {{- if .Values.ingress.enabled }}
 {{/*
 Optional: a Cloudflare Tunnel may target the Service directly instead, in which
-case leave ingress.enabled false. Either way, Cloudflare Access in front of the
-public hostname is required — the app has no authentication of its own
-(SPEC.md §14).
+case leave ingress.enabled false. Either way, while signIn.enabled is false
+Cloudflare Access in front of the public hostname is required: the app then has no
+authentication of its own (SPEC.md §14).
 */}}
 apiVersion: networking.k8s.io/v1
 kind: Ingress

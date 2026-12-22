@@ -1,0 +1,34 @@
+{{define "title"}}Account · Settings · Sillgrove{{end}}
+{{define "content"}}
+<h1>Account</h1>
+{{template "settings-links" .}}
+<p>You are signed in as <strong>{{.Email}}</strong>.</p>
+
+{{if .Invitations}}
+<section aria-labelledby="received-heading">
+  <h2 id="received-heading">You are invited</h2>
+  {{template "received-invitations" .}}
+</section>
+{{end}}
+
+<section aria-labelledby="households-heading">
+  <h2 id="households-heading">Your households</h2>
+  {{range .Households}}
+  <article class="event">
+    <p><strong>{{.Name}}</strong>{{if .InUse}}<br><span class="meta">The one you are in now</span>{{end}}</p>
+    {{if not .InUse}}
+    <form method="post" action="/settings/account/household">
+      <input type="hidden" name="use" value="{{.HouseholdID}}">
+      <button type="submit">Switch to it</button>
+    </form>
+    {{end}}
+  </article>
+  {{end}}
+</section>
+
+<section aria-labelledby="sessions-heading">
+  <h2 id="sessions-heading">Signing out</h2>
+  <form class="plain" method="post" action="/sign-out"><button type="submit">Sign out</button></form>
+  <form class="plain" method="post" action="/settings/account/sign-out-everywhere"><button type="submit">Sign out on every device</button></form>
+</section>
+{{end}}

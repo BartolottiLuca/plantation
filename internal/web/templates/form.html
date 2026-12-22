@@ -1,21 +1,22 @@
 {{define "title"}}{{.Heading}} · Sillgrove{{end}}
 {{define "content"}}
 <h1>{{.Heading}}</h1>
-{{with .Drafted}}<p class="warn" role="status">Added <strong>{{.CommonName}}</strong> ({{.ScientificName}}), drafted by AI ({{.AIModel}}) and saved without review. <a href="/species/{{.Slug}}/edit">Check or edit its numbers</a>.</p>{{end}}
+{{with .Drafted}}<p class="warn" role="status">Added <strong>{{.CommonName}}</strong> ({{.ScientificName}}), drafted by AI ({{.AIModel}}) and saved without review. <a href="/species/{{.ID}}/edit">Check or edit its numbers</a>.</p>{{end}}
 <form class="plant-form" method="post" action="{{.Action}}">
+  {{template "household-field" .}}
   <label for="name">Name
     <input id="name" name="name" type="text" required maxlength="200" value="{{.Form.Name}}" autocomplete="off">
     {{with fieldErr .Form.Errors "name"}}<span class="error">{{.}}</span>{{end}}
   </label>
 
-  <label for="species_slug">Species
-    <select id="species_slug" name="species_slug" required>
+  <label for="species_id">Species
+    <select id="species_id" name="species_id" required>
       <option value="">Choose a species</option>
       {{range .Species}}
-      <option value="{{.Slug}}" {{selected $.Form.SpeciesSlug .Slug}}>{{.CommonName}} ({{.ScientificName}})</option>
+      <option value="{{.ID}}" {{selected $.Form.SpeciesID .ID.String}}>{{.CommonName}} ({{.ScientificName}})</option>
       {{end}}
     </select>
-    {{with fieldErr .Form.Errors "species_slug"}}<span class="error">{{.}}</span>{{end}}
+    {{with fieldErr .Form.Errors "species_id"}}<span class="error">{{.}}</span>{{end}}
     <span class="meta">Not in the list? <a href="/species/new">Add a species</a>.</span>
   </label>
 

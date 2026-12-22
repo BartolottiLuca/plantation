@@ -7,6 +7,7 @@ import (
 
 	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -20,8 +21,8 @@ func NewCareTaskRepo(pool *pgxpool.Pool) *CareTaskRepo {
 
 func (r *CareTaskRepo) List(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID) ([]CareTask, error) {
 	var out []CareTask
-	err := Retry(ctx, func(ctx context.Context) error {
-		rows, err := r.pool.Query(ctx, `
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
 			SELECT `+careTaskColumnsPrefixed+`
 			FROM care_tasks t
 			JOIN plants p ON p.id = t.plant_id
@@ -55,8 +56,8 @@ func (r *CareTaskRepo) List(ctx context.Context, hh domain.HouseholdID, plantID 
 
 func (r *CareTaskRepo) Upsert(ctx context.Context, hh domain.HouseholdID, t CareTask) (CareTask, error) {
 	var out CareTask
-	err := Retry(ctx, func(ctx context.Context) error {
-		row := r.pool.QueryRow(ctx, `
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, `
 			INSERT INTO care_tasks (plant_id, task_slug, enabled, interval_days_override, snoozed_until)
 			SELECT p.id, $3::text, $4::boolean, $5::int, $6::date
 			FROM plants p
@@ -86,8 +87,8 @@ func (r *CareTaskRepo) Disable(ctx context.Context, hh domain.HouseholdID, plant
 }
 
 func (r *CareTaskRepo) setEnabled(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID, taskSlug string, enabled bool) error {
-	return Retry(ctx, func(ctx context.Context) error {
-		tag, err := r.pool.Exec(ctx, `
+	return asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
 			INSERT INTO care_tasks (plant_id, task_slug, enabled)
 			SELECT p.id, $3::text, $4::boolean
 			FROM plants p
@@ -105,8 +106,8 @@ func (r *CareTaskRepo) setEnabled(ctx context.Context, hh domain.HouseholdID, pl
 }
 
 func (r *CareTaskRepo) Snooze(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID, taskSlug string, until *domain.Date) error {
-	return Retry(ctx, func(ctx context.Context) error {
-		tag, err := r.pool.Exec(ctx, `
+	return asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
 			INSERT INTO care_tasks (plant_id, task_slug, snoozed_until)
 			SELECT p.id, $3::text, $4::date
 			FROM plants p
@@ -147,8 +148,8 @@ func (r *CareTaskRepo) ListForPlants(ctx context.Context, hh domain.HouseholdID,
 	if len(plantIDs) == 0 {
 		return out, nil
 	}
-	err := Retry(ctx, func(ctx context.Context) error {
-		rows, err := r.pool.Query(ctx, `
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
 			SELECT `+careTaskColumnsPrefixed+`
 			FROM care_tasks t
 			JOIN plants p ON p.id = t.plant_id

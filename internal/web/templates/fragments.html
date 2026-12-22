@@ -43,8 +43,24 @@
 
 {{define "settings-links"}}
 <p class="settings-links">
-  <a href="/settings/household"{{if eq . "household"}} aria-current="page"{{end}}>Household</a>
-  <a href="/settings/tado"{{if eq . "tado"}} aria-current="page"{{end}}>Tado</a>
-  <a href="/settings/diagnostics"{{if eq . "diagnostics"}} aria-current="page"{{end}}>Diagnostics</a>
+  <a href="/settings/household"{{if eq .Tab "household"}} aria-current="page"{{end}}>Household</a>
+  {{if .SignIn}}<a href="/settings/people"{{if eq .Tab "people"}} aria-current="page"{{end}}>People</a>{{end}}
+  <a href="/settings/tado"{{if eq .Tab "tado"}} aria-current="page"{{end}}>Tado</a>
+  <a href="/settings/diagnostics"{{if eq .Tab "diagnostics"}} aria-current="page"{{end}}>Diagnostics</a>
+  {{if .SignIn}}<a href="/settings/account"{{if eq .Tab "account"}} aria-current="page"{{end}}>Account</a>{{end}}
 </p>
+{{end}}
+
+{{define "household-field"}}<input type="hidden" name="household" value="{{.HouseholdID}}">{{end}}
+
+{{define "received-invitations"}}
+{{range .Invitations}}
+<article class="event">
+  <p><strong>{{.Household}}</strong><br><span class="meta">Invited by {{.InvitedBy}}, until {{.Until}}. You would see and change everything in it, together.</span></p>
+  <div class="answers">
+    <form method="post" action="/invitations/{{.ID}}/accept"><button type="submit" class="accept">Join</button></form>
+    <form method="post" action="/invitations/{{.ID}}/decline"><button type="submit">Decline</button></form>
+  </div>
+</article>
+{{end}}
 {{end}}

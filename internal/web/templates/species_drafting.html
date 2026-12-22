@@ -3,8 +3,8 @@
 {{if .Existing}}{{with .Existing}}
 <h1>Already in your species</h1>
 <p class="empty" role="status">You already have <strong>{{.CommonName}}</strong> ({{.ScientificName}}), so nothing was added or changed.</p>
-<p><a class="btn" href="/plants/new?species={{.Slug}}">Use it for a plant</a></p>
-<p class="meta"><a href="/species/{{.Slug}}/edit">Edit it</a></p>
+<p><a class="btn" href="/plants/new?species={{.ID}}">Use it for a plant</a></p>
+<p class="meta"><a href="/species/{{.ID}}/edit">{{if or $.Operator .HouseholdID}}Edit it{{else}}See its numbers{{end}}</a></p>
 {{end}}{{else if .Failed}}
 <h1>Could not draft that</h1>
 <p class="warn" role="alert">{{.Message}}</p>

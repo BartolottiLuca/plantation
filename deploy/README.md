@@ -24,6 +24,7 @@ placeholders.
 | Discord webhook URL (seed) | `discord.existingSecretName` / `discord.existingSecretKey` | Name/key of a Secret you create yourself, e.g. `kubectl create secret generic plantation-discord --from-literal=webhookUrl=...`; empty name starts the household without one |
 | Write token (optional) | `writeToken.existingSecretName` / `writeToken.existingSecretKey` | Same pattern; optional bearer token required on POST routes |
 | OpenAI API key (optional) | `openai.existingSecretName` / `openai.existingSecretKey` | Enables drafting new species with an OpenAI model. Name/key of a Secret — in practice the one a SealedSecret in your cluster overlay unseals to (`kubeseal` a Secret holding `apiKey`); empty name disables drafting and the species screens fall back to the manual form. `openai.model` optionally overrides the model |
+| Sign-in (optional) | `signIn.*` | Off by default. "Turning sign-in on" below says what each value is and who can create it |
 | ArgoCD git repo URL | `argocd/application.yaml` → `spec.source.repoURL` | Never committed; fill in on the cluster's copy of this manifest |
 | Postgres image (optional) | `postgresql.image` | CNPG `imageName`, e.g. `ghcr.io/cloudnative-pg/postgresql:18.6-system-trixie@sha256:...`; empty uses the operator's default. Pin it in the cluster values so Renovate can bump it |
 | External database DSN (only if `postgresql.enabled: false`) | `externalDatabase.existingSecretName` / `externalDatabase.existingSecretKey` | Secret must contain a full `PLANTATION_DATABASE_URL`-compatible DSN |
@@ -41,10 +42,10 @@ off for the whole deployment, whatever a household has set.
 1. **The CloudNativePG operator installed.** The chart's `postgresql.Cluster`
    resource (guarded by `postgresql.enabled: true`, the default) is a CNPG
    `Cluster` custom resource and does nothing without the operator's CRDs and
-   controller present.
-2. **Cloudflare Access in front of the tunnel.** The app has no authentication of
-   its own — every mutation is POST-only and would otherwise be a misconfiguration
-   away from being world-writable, with no audit trail (SPEC.md §14).
+   controller present. The app needs PostgreSQL 15 or newer.
+2. **Cloudflare Access in front of the tunnel, for as long as sign-in is off.** Until
+   `signIn.enabled` is true the app has no authentication of its own: whoever reaches it
+   acts as its owner, with no audit trail (SPEC.md §14).
 
 ## Install
 
@@ -56,6 +57,72 @@ helm install plantation deploy/chart -n plantation --create-namespace \
 Or let the ArgoCD `Application` in `argocd/application.yaml` do it, once its
 `spec.source.repoURL` placeholder is filled in on the cluster side and any
 cluster-specific value overrides are wired via `spec.source.helm.valueFiles`.
+
+## Turning sign-in on
+
+A release never turns sign-in on. Until `signIn.enabled` is true the app behaves as it did
+before accounts existed, and its log says `"sign_in_enabled":false`.
+
+### What only the owner can create
+
+At least one of the two ways to sign in. With both, either one works for the same account.
+
+| What | Where it comes from | Where it goes |
+|---|---|---|
+| The operator's email address | yours. It is a member of the first household from the start, and the only one that may change the shared species | `signIn.operatorEmail` |
+| Google client id | an OAuth client of type *Web application*, in a Google Cloud project of yours, with the redirect URI `<config.baseURL>/sign-in/google/callback` and nothing else | `signIn.google.clientID` |
+| Google client secret | the same OAuth client | a Secret, named in `signIn.google.existingSecretName`, key `clientSecret` |
+| Mail server, port and username | any provider that lets you send over SMTP, on 465 or with STARTTLS | `signIn.smtp.host`, `.port`, `.username` |
+| Mail password | the same provider | a Secret, named in `signIn.smtp.existingSecretName`, key `password` |
+| The address emails come from | one that provider lets you send as. If its domain has no SPF and DKIM records for the provider, the links end up in spam | `signIn.smtp.from` |
+
+In Google's console the audience is *External*, and not *Personal mode*, which shuts out
+everybody but you. The app asks for the address alone (`openid email`). Google signs in only
+addresses it runs itself: Gmail and Workspace. Anyone else needs the emailed link, so if
+that is you, set up email.
+
+The two Secrets are made like the others, in practice as SealedSecrets in the overlay:
+
+```sh
+kubectl -n plantation create secret generic plantation-google --from-literal=clientSecret=...
+kubectl -n plantation create secret generic plantation-smtp --from-literal=password=...
+```
+
+### In this order
+
+1. Create the Secrets first. A pod that names a missing Secret does not start, and with
+   `strategy: Recreate` the old pod is already gone by then.
+2. Fill in `signIn` in the cluster values and leave `enabled: false`. Nothing changes yet.
+3. Set `signIn.enabled: true`, and **leave Cloudflare Access where it is**. The pod restarts
+   by itself. A combination the app would refuse to start with does not render, so Argo CD
+   reports it and keeps the running version.
+4. Open the app. It asks you to sign in, behind Access. Sign in with the operator's address,
+   once in each way you set up, and check that your plants are there. The log says
+   `"sign_in_enabled":true`, and `"row-level security","in_force":true`.
+5. Make a link with the command below and open it, so that you know it works before you
+   need it.
+6. Invite your household under **Settings → People**. They join by signing in with the
+   address you invited. While Access is in front, its policy has to let them in too.
+7. Removing Access is a separate decision, and optional. Before it, open the app in a private
+   window and check that `/plants` leads to the sign-in page. Without Access, `/healthz`,
+   `/readyz`, `/version` and the sign-in page are what anybody can see.
+
+Leave `signIn.signUpOpen` false. ROADMAP.md, "Before sign-up opens", lists what has to
+come first.
+
+### Getting back in
+
+```sh
+kubectl -n plantation exec deploy/plantation -- /plantation sign-in-link
+```
+
+It prints a link for the operator, or for an address given after it, and sends nothing. The
+link works once, for 15 minutes. If the operator's address is mistyped, correct
+`signIn.operatorEmail`: the next start makes the new address a member.
+
+**Setting `signIn.enabled` back to false lets in whoever reaches the app, as its owner.** With
+Access in front that is a safe way back to how it was. Without Access it opens the app to
+everybody, so put Access back first.
 
 ## Backups
 
@@ -77,7 +144,7 @@ pg_dump: detail: server version: 18.6; pg_dump version: 17.11
 
 A newer `pg_dump` reads an older server without complaint, so `backup.image` must be
 **greater than or equal to** the cluster's PostgreSQL major version. It defaults to
-`postgres:18`, matching `compose.yaml` and CI.
+`postgres:19`, matching `compose.yaml` and CI.
 
 This matters because the CNPG `Cluster` in this chart does not pin `imageName` — the
 major version is whatever the operator defaults to, and that default moves with operator
@@ -99,6 +166,20 @@ point-in-time recovery rather than nightly granularity. The operator is already 
 prerequisite, so it is configuration on the `Cluster` resource rather than new
 machinery. This chart does not template it today.
 
+### Row-level security and `pg_dump`
+
+From migration `0011` on, the database shows each transaction one household at a time, and
+that binds the app's own role, `plantation`. The CronJob knows. Any other dump taken **as
+that role** needs both of these:
+
+```sh
+PGOPTIONS='-c plantation.all_households=on' pg_dump --enable-row-security ...
+```
+
+Without the flag `pg_dump` fails. With the flag and without the option it succeeds and writes
+empty tables, so check the size of the first dump after any change. A dump taken as the
+`postgres` superuser, as the commands in this file do, needs neither.
+
 ### Restoring
 
 The dumps are `pg_dump` custom-format files on the backup PVC, and nothing mounts that
@@ -113,8 +194,8 @@ kubectl -n plantation scale deploy/plantation --replicas=0
 
 # 2. Start a shell that mounts the backup PVC. Same image as the CronJob, so its
 #    pg_restore is new enough for the server.
-kubectl -n plantation run backup-shell --rm -it --restart=Never --image=postgres:18 \
-  --overrides='{"spec":{"containers":[{"name":"backup-shell","image":"postgres:18","command":["bash"],"stdin":true,"tty":true,"volumeMounts":[{"name":"b","mountPath":"/backup"}]}],"volumes":[{"name":"b","persistentVolumeClaim":{"claimName":"plantation-backup"}}]}}'
+kubectl -n plantation run backup-shell --rm -it --restart=Never --image=postgres:19 \
+  --overrides='{"spec":{"containers":[{"name":"backup-shell","image":"postgres:19","command":["bash"],"stdin":true,"tty":true,"volumeMounts":[{"name":"b","mountPath":"/backup"}]}],"volumes":[{"name":"b","persistentVolumeClaim":{"claimName":"plantation-backup"}}]}}'
 
 # 3. Inside that shell: pick a dump and restore it over the network to the primary.
 #    --clean --if-exists makes it idempotent, so a half-finished attempt can be rerun.
@@ -134,6 +215,10 @@ anywhere else, the copy posts to the real channels and spends the real Tado toke
 it first and boot it with `PLANTATION_DISCORD_ENABLED=false` and
 `PLANTATION_TADO_ENABLED=false`, as "Rehearsing a migration on a copy" does.
 
+A restore over a database that is at a **later** migration than the dump fails, because the
+newer tables hold on to the older ones. Empty the schema first, as "Rolling back past a
+migration" does.
+
 Two things worth knowing before you need them. Care events and species are the data with
 no other copy. `weather_daily`, `room_climate_samples` and `notifications` are caches the
 app refills on its own, but `species` is no longer rebuilt from anywhere: every species
@@ -147,7 +232,7 @@ incident.
 Before a migration that rewrites existing rows reaches the live database, run it on a
 copy first: dump the live database, restore it into a throwaway Postgres, boot the new
 binary against the copy, and compare. Migration `0006` (households) was the first to
-need it. Taking the dump is a read of production; nothing on the cluster changes.
+need it; `0010` rewrites which species every plant points to. Taking the dump is a read of production; nothing on the cluster changes.
 
 The copy holds the household's plants, its coordinates, its Tado link and its Discord
 webhook, so it never
@@ -173,18 +258,22 @@ export R=$(mktemp -d) && chmod 700 "$R"
 PGPW=$(openssl rand -hex 24)
 IMAGE=postgres:19   # the live server's major, as the cluster's backup.image
 docker run -d --rm --name sillgrove-rehearsal -p 127.0.0.1:55432:5432 \
-  --tmpfs /var/lib/postgresql -e POSTGRES_USER=plantation -e POSTGRES_DB=rehearsal \
-  -e POSTGRES_PASSWORD="$PGPW" "$IMAGE"
-until docker exec sillgrove-rehearsal pg_isready -h 127.0.0.1 -U plantation -d rehearsal -q; do sleep 1; done
-psq() { docker exec -i sillgrove-rehearsal psql -U plantation -d rehearsal -XAt -v ON_ERROR_STOP=1 "$@"; }
+  --tmpfs /var/lib/postgresql -e POSTGRES_DB=rehearsal -e POSTGRES_PASSWORD="$PGPW" "$IMAGE"
+until docker exec sillgrove-rehearsal pg_isready -h 127.0.0.1 -U postgres -d rehearsal -q; do sleep 1; done
+#    psq is the superuser, who sees every row. The binary connects as an ordinary role
+#    that owns the database, as it does live, so row-level security is rehearsed too.
+psq() { docker exec -i sillgrove-rehearsal psql -U postgres -d rehearsal -XAt -v ON_ERROR_STOP=1 "$@"; }
+psq -q -c "CREATE ROLE plantation LOGIN PASSWORD '$PGPW'" -c 'ALTER DATABASE rehearsal OWNER TO plantation'
 
 # 2. Dump the live database, as plain SQL so the scrub can join the restore's transaction.
 P=$(kubectl -n plantation get pod -l cnpg.io/cluster=plantation,cnpg.io/instanceRole=primary -o name)
 kubectl -n plantation exec "$P" -c postgres -- \
   pg_dump -d plantation --no-owner --no-privileges > "$R/live.sql"
 
-# 3. Restore and scrub in one transaction. The dump empties search_path, hence public.
-{ cat "$R/live.sql"; echo "UPDATE public.tado_token SET
+# 3. Restore as the owner and scrub as the superuser, whom no policy can hide a token from,
+#    in one transaction. The dump empties search_path, hence public.
+{ echo 'SET ROLE plantation;'; cat "$R/live.sql"; echo "RESET ROLE;
+  UPDATE public.tado_token SET
     access_token = encode(sha256(convert_to(access_token, 'UTF8')), 'hex'),
     refresh_token = encode(sha256(convert_to(refresh_token, 'UTF8')), 'hex'),
     previous_refresh_token = encode(sha256(convert_to(previous_refresh_token, 'UTF8')), 'hex');
@@ -201,7 +290,7 @@ only, so no tick can purge old telemetry, refresh the weather or build a digest 
 the comparisons are taken:
 
 ```sh
-docker exec -it sillgrove-rehearsal psql -U plantation -d rehearsal \
+docker exec -it sillgrove-rehearsal psql -U postgres -d rehearsal \
   -c 'SELECT pg_advisory_lock(1347178067)' -c '\prompt "lock held, Enter releases it " x'
 ```
 
@@ -210,6 +299,8 @@ Back in the first terminal:
 ```sh
 # 4. Before: row counts, and a fingerprint of the scrubbed Tado row.
 COUNTS="SELECT 'plants', count(*) FROM plants
+  UNION ALL SELECT 'species', count(*) FROM species
+  UNION ALL SELECT 'species_tasks', count(*) FROM species_tasks
   UNION ALL SELECT 'care_events', count(*) FROM care_events
   UNION ALL SELECT 'care_tasks', count(*) FROM care_tasks
   UNION ALL SELECT 'notifications', count(*) FROM notifications
@@ -221,8 +312,8 @@ psq -c "$COUNTS" > "$R/counts-before"
 psq -c "$TADO" > "$R/tado-before"
 psq -c 'SELECT max(version) FROM schema_migrations'
 
-# 5. Boot this branch's binary on the copy. env -i leaves the Discord webhook and the
-#    OpenAI key unset; Tado and Discord are off. The seeds matter only if the dump is from
+# 5. Boot this branch's binary on the copy. env -i leaves the Discord webhook, the OpenAI
+#    key and sign-in unset; Tado and Discord are off. The seeds matter only if the dump is from
 #    before migration 0008: timezone and digest hour are then the cluster's config.tz and
 #    config.digestHour. The coordinates come back from the copy's weather cache, so
 #    outdoor plants see the live weather, and nothing prints them.
@@ -237,7 +328,8 @@ env -i PATH="$PATH" \
   "$R/plantation" serve > "$R/serve.log" 2>&1 &
 SERVE=$!
 # Wait for "database ready" and "scheduler lock not acquired" in $R/serve.log; its first
-# line must say "tado_enabled":false and "discord_enabled":false.
+# line must say "tado_enabled":false, "discord_enabled":false and "sign_in_enabled":false,
+# and a later one "msg":"row-level security","in_force":true.
 
 # 6. After: counts equal, the Tado row unchanged, one household, owning the Tado row.
 psq -c "$COUNTS" > "$R/counts-after" && diff "$R/counts-before" "$R/counts-after" && echo counts equal
@@ -248,6 +340,9 @@ psq -c 'SELECT household_id, state FROM tado_token'
 #    One settings row, with the timezone and hour the household has, and no target.
 psq -c 'SELECT household_id, timezone, digest_hour, latitude IS NOT NULL FROM household_settings'
 psq -c 'SELECT count(*) FROM notification_targets'   # 0
+#    Every species is in the shared catalog, and nobody has an account yet.
+psq -c 'SELECT count(*) FROM species WHERE household_id IS NOT NULL'   # 0
+psq -c 'SELECT count(*) FROM users'                                    # 0
 
 # 7. Every plant's due dates against the live instance, the same day. GETs only.
 kubectl -n plantation port-forward svc/plantation 18080:80 > /dev/null &
@@ -284,6 +379,35 @@ start date and a climate sample were dated in UTC; after it, in the household's 
 difference is expected exactly when one of those three falls on a different date in the two,
 and each one found is traced to such a row. Anything else stops the rollout.
 
+### Rolling back past a migration
+
+Migrations only go forward. When a release changes the schema in a way the previous image
+cannot use, putting the old image back is not enough: it finds a database it does not
+understand, and does not become ready. The release that brings `0009` to `0011` is one of
+those. So take a dump just before it ships, and keep it until you are sure of the release:
+
+```sh
+P=$(kubectl -n plantation get pod -l cnpg.io/cluster=plantation,cnpg.io/instanceRole=primary -o name)
+kubectl -n plantation exec "$P" -c postgres -- \
+  pg_dump -d plantation --no-owner --format=custom > before.dump   # holds live secrets
+```
+
+To go back, stop Argo CD from syncing and the app from writing, then empty the schema and
+restore. Whatever was written after the dump is lost.
+
+```sh
+kubectl -n argocd patch application plantation --type merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
+kubectl -n plantation scale deploy/plantation --replicas=0
+kubectl -n plantation exec "$P" -c postgres -- psql -d plantation -v ON_ERROR_STOP=1 --single-transaction \
+  -c 'SET ROLE plantation' -c 'DROP SCHEMA public CASCADE' -c 'CREATE SCHEMA public'
+kubectl -n plantation exec -i "$P" -c postgres -- \
+  pg_restore --role=plantation --no-owner --exit-on-error -d plantation < before.dump
+```
+
+Then revert the release's commit on `main`, which ships the previous code as a new version,
+wait for that release to finish, and turn syncing back on by applying `argocd/application.yaml`
+as the cluster has it.
+
 ### After the real rollout
 
 Check on the live instance, never selecting a token column:
@@ -304,6 +428,12 @@ lq() { kubectl -n plantation exec "$P" -c postgres -- psql -d plantation -XAt -c
   shows one row under the default household, `sent` (or `skipped` on a day with nothing
   due, when no message is expected).
 
+- **You still get in as before, and species survived** (the release that brings migrations
+  `0009` to `0011`). The dashboard opens with no sign-in page, every plant has its species,
+  and a species can still be edited. `lq 'SELECT count(*) FROM species WHERE household_id IS NOT NULL'`
+  prints 0. The log says `"row-level security","in_force":true`.
+- **The next backup is not empty** (the same release). The newest file in the backup PVC is
+  about as large as the one before it.
 - **The household kept its settings** (the release that brings migration `0008`). Settings →
   Household shows the timezone, digest hour and location the seeds hold and says a webhook
   is set. Settings → Diagnostics sends a test notification, and it arrives. The next digest

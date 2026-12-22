@@ -18,7 +18,7 @@ func (h HouseholdID) String() string {
 }
 
 // DefaultHouseholdID is the household migration 0006 creates and gives every
-// existing row to. Until sign-in exists, every request acts as it (SPEC §17).
+// existing row to. While sign-in is off, every request acts as it (SPEC §17).
 var DefaultHouseholdID = HouseholdID(uuid.MustParse("00000000-0000-0000-0000-000000000001"))
 
 type Location string
@@ -93,6 +93,12 @@ const (
 )
 
 type Species struct {
+	// ID is what a plant references and a URL names.
+	ID uuid.UUID
+	// HouseholdID is nil for a species in the shared catalog, which only the
+	// operator changes; otherwise the species is private to that household.
+	HouseholdID *HouseholdID
+	// Slug is unique within its scope: the shared catalog, or one household.
 	Slug             string
 	CommonName       string
 	ScientificName   string
@@ -126,8 +132,8 @@ type Species struct {
 // same Kind — lavender wants a hard prune in spring and a light trim after
 // flowering — which is why tasks carry a Slug rather than being keyed by Kind.
 //
-// Slug is a permanent identity within the species, in the same sense as the
-// species slug itself: renaming it orphans every care event that references it.
+// Slug is a permanent identity within the species: renaming it orphans every
+// care event that references it.
 // It is unique per species, not globally, so two species may both have `feed`.
 type SpeciesTask struct {
 	Slug         string
@@ -141,13 +147,13 @@ type SpeciesTask struct {
 }
 
 type Plant struct {
-	ID          uuid.UUID
-	Name        string
-	SpeciesSlug string
-	Location    Location
-	Place       string
-	TadoRoomID  *string
-	InGround    bool
+	ID         uuid.UUID
+	Name       string
+	SpeciesID  uuid.UUID
+	Location   Location
+	Place      string
+	TadoRoomID *string
+	InGround   bool
 	// PotDiameterCM is centimeters, what a person measures with a tape and reads
 	// off a label; 0 when InGround. care.Effective converts to millimeters for
 	// the reservoir model, which works in the same unit as ET0 and rainfall.

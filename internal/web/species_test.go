@@ -190,7 +190,7 @@ func TestDraftLifecyclePendingThenSavedStraightAway(t *testing.T) {
 	close(d.gate)
 	done := waitForDraft(t, mux, path)
 	assertStatus(t, done, http.StatusSeeOther)
-	if got, want := location(t, done), "/plants/new?species=hoya-carnosa&drafted=1"; got != want {
+	if got, want := location(t, done), plantWith("hoya-carnosa")+"&drafted=1"; got != want {
 		t.Errorf("redirect = %q, want %q", got, want)
 	}
 
@@ -206,7 +206,7 @@ func TestDraftLifecyclePendingThenSavedStraightAway(t *testing.T) {
 	}
 
 	// A finished job answers htmx's poll by sending the page to the same place.
-	if got := htmxGET(t, mux, path).Header().Get("HX-Redirect"); got != "/plants/new?species=hoya-carnosa&drafted=1" {
+	if got := htmxGET(t, mux, path).Header().Get("HX-Redirect"); got != plantWith("hoya-carnosa")+"&drafted=1" {
 		t.Errorf("HX-Redirect = %q", got)
 	}
 }
@@ -268,7 +268,7 @@ func TestLowConfidenceDraftOfAnExistingSpeciesKeepsItsAlternatives(t *testing.T)
 	rec := waitForDraft(t, mux, location(t, startDraft(t, mux, askForm())))
 	assertStatus(t, rec, http.StatusOK)
 	assertContains(t, rec, "already a species with this slug", "Swiss cheese plant",
-		`href="/plants/new?species=monstera-deliciosa"`, "Draft Hoya kerrii instead")
+		`href="`+plantWith("monstera-deliciosa")+`"`, "Draft Hoya kerrii instead")
 	if got := db.species["monstera-deliciosa"].CommonName; got != "Swiss cheese plant" {
 		t.Errorf("an existing species was overwritten: %q", got)
 	}
@@ -299,7 +299,7 @@ func TestDraftOffersAnExistingSpeciesBeforePayingForADraft(t *testing.T) {
 				return
 			}
 			assertStatus(t, rec, http.StatusOK)
-			assertContains(t, rec, "You may already have this", `href="/plants/new?species=monstera-deliciosa"`,
+			assertContains(t, rec, "You may already have this", `href="`+plantWith("monstera-deliciosa")+`"`,
 				`name="anyway" value="1"`, `name="label_text" value="Tesco"`, `name="notes" value="big leaves"`)
 			if d.callCount() != 0 {
 				t.Errorf("drafter called %d times for a species already in the catalog", d.callCount())
@@ -335,7 +335,7 @@ func TestARetiredMatchIsNotOfferedForAPlant(t *testing.T) {
 	db.addSpecies(sp)
 	rec := startDraft(t, mux, url.Values{"name": {"Monstera"}})
 	assertStatus(t, rec, http.StatusOK)
-	assertContains(t, rec, "retired", `href="/species/monstera-deliciosa/edit"`)
+	assertContains(t, rec, "retired", `href="`+speciesEdit("monstera-deliciosa")+`"`)
 	assertNotContains(t, rec, "/plants/new?species=")
 }
 
@@ -439,7 +439,7 @@ func TestDraftingRoutesRequireTheWriteToken(t *testing.T) {
 		s.WriteToken = "secret"
 		s.Drafter = &fakeDrafter{}
 	})
-	for _, path := range []string{"/species/draft", "/species/new", "/species/monstera-deliciosa/edit"} {
+	for _, path := range []string{"/species/draft", "/species/new", speciesEdit("monstera-deliciosa")} {
 		rec := doPOST(t, mux, path, askForm())
 		if rec.Code != http.StatusUnauthorized {
 			t.Errorf("POST %s without a token = %d, want 401", path, rec.Code)
@@ -451,7 +451,7 @@ func TestCreateSpeciesManually(t *testing.T) {
 	_, db, mux := speciesUI(t, nil)
 	rec := doPOST(t, mux, "/species/new", manualSpeciesForm())
 	assertStatus(t, rec, http.StatusSeeOther)
-	if got := location(t, rec); got != "/plants/new?species=hoya-carnosa" {
+	if got := location(t, rec); got != plantWith("hoya-carnosa") {
 		t.Errorf("redirect = %q, want the plant form with the new species selected", got)
 	}
 	sp, ok := db.species["hoya-carnosa"]
@@ -536,7 +536,7 @@ func TestDraftOfAnExistingSpeciesChangesNothing(t *testing.T) {
 	rec := waitForDraft(t, mux, location(t, startDraft(t, mux, askForm())))
 	assertStatus(t, rec, http.StatusOK)
 	assertContains(t, rec, "You already have", "Swiss cheese plant", "nothing was added or changed",
-		`href="/plants/new?species=monstera-deliciosa"`, `href="/species/monstera-deliciosa/edit"`)
+		`href="`+plantWith("monstera-deliciosa")+`"`, `href="`+speciesEdit("monstera-deliciosa")+`"`)
 	if got := db.species["monstera-deliciosa"].CommonName; got != "Swiss cheese plant" {
 		t.Errorf("an existing species was overwritten: %q", got)
 	}
@@ -546,8 +546,8 @@ func TestDraftOfAnExistingSpeciesChangesNothing(t *testing.T) {
 // reported as one and not blamed on the drafting service.
 type failingCreate struct{ memSpecies }
 
-func (failingCreate) Create(context.Context, domain.Species) error {
-	return errors.New("connection reset by peer")
+func (failingCreate) CreateShared(context.Context, domain.Species) (domain.Species, error) {
+	return domain.Species{}, errors.New("connection reset by peer")
 }
 
 func TestDraftThatCannotBeSavedSaysSo(t *testing.T) {
@@ -566,14 +566,14 @@ func TestPlantFormNotesASpeciesSavedWithoutReview(t *testing.T) {
 	_, db, mux := speciesUI(t, nil)
 	db.addSpecies(draftedResult(species.ConfidenceHigh).Species)
 
-	rec := doGET(t, mux, "/plants/new?species=hoya-carnosa&drafted=1")
+	rec := doGET(t, mux, plantWith("hoya-carnosa")+"&drafted=1")
 	assertStatus(t, rec, http.StatusOK)
 	assertContains(t, rec, "saved without review", "Wax plant", "gpt-6-astra",
-		`href="/species/hoya-carnosa/edit"`, `value="hoya-carnosa" selected`)
+		`href="`+speciesEdit("hoya-carnosa")+`"`, `value="`+speciesID("hoya-carnosa").String()+`" selected`)
 
 	// Only when arriving from a draft, and only for a species an AI actually wrote.
-	assertNotContains(t, doGET(t, mux, "/plants/new?species=hoya-carnosa"), "saved without review")
-	assertNotContains(t, doGET(t, mux, "/plants/new?species=monstera-deliciosa&drafted=1"), "saved without review")
+	assertNotContains(t, doGET(t, mux, plantWith("hoya-carnosa")), "saved without review")
+	assertNotContains(t, doGET(t, mux, plantWith("monstera-deliciosa")+"&drafted=1"), "saved without review")
 }
 
 // html2 undoes the one escaping html/template applies to the values we round-trip.
@@ -679,7 +679,7 @@ func TestSlugCollisionOffersTheExistingSpecies(t *testing.T) {
 	rec := doPOST(t, mux, "/species/new", form)
 	assertStatus(t, rec, http.StatusConflict)
 	assertContains(t, rec, "already a species with this slug", "Swiss cheese plant",
-		"/plants/new?species=monstera-deliciosa", "/species/monstera-deliciosa/edit")
+		plantWith("monstera-deliciosa"), speciesEdit("monstera-deliciosa"))
 	if got := db.species["monstera-deliciosa"].CommonName; got != "Swiss cheese plant" {
 		t.Errorf("collision overwrote the existing species: %q", got)
 	}
@@ -691,7 +691,7 @@ func TestChangingConstantsRecomputesUntouchedIntervalsBeforeSaving(t *testing.T)
 	sp.BaseIntervalDays, sp.MinIntervalDays, sp.MaxIntervalDays = 6, 1, 21
 	db.addSpecies(sp)
 
-	edit := doGET(t, mux, "/species/monstera-deliciosa/edit")
+	edit := doGET(t, mux, speciesEdit("monstera-deliciosa"))
 	assertStatus(t, edit, http.StatusOK)
 	form := bookkeeping(edit)
 	for k, v := range map[string]string{
@@ -703,7 +703,7 @@ func TestChangingConstantsRecomputesUntouchedIntervalsBeforeSaving(t *testing.T)
 		form.Set(k, v)
 	}
 
-	rec := doPOST(t, mux, "/species/monstera-deliciosa/edit", form)
+	rec := doPOST(t, mux, speciesEdit("monstera-deliciosa"), form)
 	assertStatus(t, rec, http.StatusOK) // shown again, not saved
 	assertContains(t, rec, "recomputed for your changes", "Check them and save again")
 	if got := db.species["monstera-deliciosa"]; got.Kc != 0.7 {
@@ -722,7 +722,7 @@ func TestChangingConstantsRecomputesUntouchedIntervalsBeforeSaving(t *testing.T)
 	} {
 		again.Set(k, v)
 	}
-	assertStatus(t, doPOST(t, mux, "/species/monstera-deliciosa/edit", again), http.StatusSeeOther)
+	assertStatus(t, doPOST(t, mux, speciesEdit("monstera-deliciosa"), again), http.StatusSeeOther)
 	if got := db.species["monstera-deliciosa"]; got.Kc != 0.25 || got.BaseIntervalDays != want {
 		t.Errorf("after confirming: kc=%v base=%d, want 0.25/%d", got.Kc, got.BaseIntervalDays, want)
 	}
@@ -740,7 +740,7 @@ func TestIntervalsThePersonSetAreKeptWhenConstantsChange(t *testing.T) {
 		// The person chose these deliberately, so they are theirs.
 		"base_interval_days": {strconv.Itoa(base)}, "min_interval_days": {strconv.Itoa(lo + 0)}, "max_interval_days": {strconv.Itoa(hi + 1)},
 	}
-	assertStatus(t, doPOST(t, mux, "/species/monstera-deliciosa/edit", form), http.StatusSeeOther)
+	assertStatus(t, doPOST(t, mux, speciesEdit("monstera-deliciosa"), form), http.StatusSeeOther)
 	if got := db.species["monstera-deliciosa"]; got.MaxIntervalDays != hi+1 {
 		t.Errorf("max interval = %d, want the person's %d", got.MaxIntervalDays, hi+1)
 	}
@@ -748,7 +748,7 @@ func TestIntervalsThePersonSetAreKeptWhenConstantsChange(t *testing.T) {
 
 func TestEditSpeciesScreen(t *testing.T) {
 	_, db, mux := speciesUI(t, nil)
-	rec := doGET(t, mux, "/species/monstera-deliciosa/edit")
+	rec := doGET(t, mux, speciesEdit("monstera-deliciosa"))
 	assertStatus(t, rec, http.StatusOK)
 	assertContains(t, rec, "Edit Swiss cheese plant", "readonly", "permanent identity",
 		`name="tasks[0].existing" value="1"`, "Remove this task", "Retired")
@@ -768,7 +768,7 @@ func TestEditSpeciesScreen(t *testing.T) {
 	form.Set("tasks[1].kind", "pinch")
 	form.Set("tasks[1].label", "Pinch tips")
 	form.Set("tasks[1].interval_days", "21")
-	assertStatus(t, doPOST(t, mux, "/species/monstera-deliciosa/edit", form), http.StatusSeeOther)
+	assertStatus(t, doPOST(t, mux, speciesEdit("monstera-deliciosa"), form), http.StatusSeeOther)
 
 	got := db.species["monstera-deliciosa"]
 	if _, moved := db.species["hijacked-slug"]; moved {
@@ -791,7 +791,7 @@ func TestEditCanRemoveAnExistingTask(t *testing.T) {
 	form.Set("scientific_name", "Monstera deliciosa")
 	form.Set("tasks[0].existing", "1")
 	form.Set("tasks[0].remove", "1")
-	assertStatus(t, doPOST(t, mux, "/species/monstera-deliciosa/edit", form), http.StatusSeeOther)
+	assertStatus(t, doPOST(t, mux, speciesEdit("monstera-deliciosa"), form), http.StatusSeeOther)
 	if n := len(db.species["monstera-deliciosa"].Tasks); n != 0 {
 		t.Errorf("tasks = %d after removing the only one, want 0", n)
 	}
@@ -814,7 +814,7 @@ func TestSpeciesListShowsOrigins(t *testing.T) {
 	rec := doGET(t, mux, "/species")
 	assertStatus(t, rec, http.StatusOK)
 	assertNoIndex(t, rec)
-	assertContains(t, rec, "Drafted by AI", "Added by hand", "Retired", "/species/hoya-carnosa/edit", "3 care tasks")
+	assertContains(t, rec, "Drafted by AI", "Added by hand", "Retired", speciesEdit("hoya-carnosa"), "3 care tasks")
 	assertContains(t, doGET(t, mux, "/"), `href="/species"`)
 }
 
@@ -824,13 +824,14 @@ func TestPlantFormPreselectsTheNewSpecies(t *testing.T) {
 	lav.Slug, lav.CommonName = "lavandula-angustifolia", "Lavender"
 	db.addSpecies(lav)
 
-	rec := doGET(t, mux, "/plants/new?species=lavandula-angustifolia")
+	rec := doGET(t, mux, plantWith("lavandula-angustifolia"))
 	assertStatus(t, rec, http.StatusOK)
 	// The species is chosen; where the plant lives is still the plant's own question.
-	assertContains(t, rec, `value="lavandula-angustifolia" selected`, `value="indoor" checked`, "Add a species")
+	assertContains(t, rec, `value="`+speciesID("lavandula-angustifolia").String()+`" selected`, `value="indoor" checked`, "Add a species")
 
-	// An unknown or retired slug is ignored, not an error.
+	// An unknown or retired species is ignored, not an error.
 	assertStatus(t, doGET(t, mux, "/plants/new?species=nope"), http.StatusOK)
+	assertStatus(t, doGET(t, mux, plantWith("nope")), http.StatusOK)
 }
 
 func TestSpeciesTextIsEscaped(t *testing.T) {
@@ -877,35 +878,6 @@ func TestParseMonths(t *testing.T) {
 	}
 }
 
-func TestRateLimiterRefills(t *testing.T) {
-	l := newRateLimiter(2)
-	now := testNow
-	first, second := l.allow(now), l.allow(now)
-	if !first || !second {
-		t.Fatal("the first two should be allowed")
-	}
-	if l.allow(now) {
-		t.Fatal("the third within the hour should be refused")
-	}
-	if !l.allow(now.Add(31 * time.Minute)) {
-		t.Fatal("half an hour refills one token at 2/hour")
-	}
-	if l.allow(now.Add(31 * time.Minute)) {
-		t.Fatal("but not two")
-	}
-	later := now.Add(10 * time.Hour)
-	granted := 0
-	for granted < 10 && l.allow(later) {
-		granted++
-	}
-	if granted != 2 {
-		t.Fatalf("a long gap should refill to capacity (2), not beyond; granted %d", granted)
-	}
-	if l.allow(now) {
-		t.Fatal("time going backwards must not mint tokens")
-	}
-}
-
 func TestDraftJobsExpire(t *testing.T) {
 	store := newDraftStore()
 	run := func(context.Context) draftOutcome { return draftOutcome{State: draftFailed, Err: errors.New("x")} }
@@ -936,7 +908,7 @@ func TestTaskOnlyInIsSavedFromTheForm(t *testing.T) {
 		t.Fatalf("tasks = %+v, want prune anywhere and mulch-bed outdoors only", tasks)
 	}
 
-	edit := doGET(t, mux, "/species/hoya-carnosa/edit")
+	edit := doGET(t, mux, speciesEdit("hoya-carnosa"))
 	assertContains(t, edit, `<option value="outdoor" selected>outdoors only</option>`)
 }
 
@@ -960,8 +932,8 @@ func TestPlantPageOnlyOffersTasksForWhereThePlantIs(t *testing.T) {
 	sp.Tasks = append(sp.Tasks, domain.SpeciesTask{Slug: "mulch-bed", Kind: domain.Mulch, Label: "Mulch the bed", IntervalDays: 365, OnlyIn: domain.Outdoor})
 	db.addSpecies(sp)
 
-	indoor := mustCreate(t, db, domain.Plant{Name: "Sill", SpeciesSlug: sp.Slug, Location: domain.Indoor, PotDiameterCM: 18, FExposure: 1, Active: true})
-	outdoor := mustCreate(t, db, domain.Plant{Name: "Bed", SpeciesSlug: sp.Slug, Location: domain.Outdoor, PotDiameterCM: 18, FExposure: 1, FRain: 0.9, Active: true})
+	indoor := mustCreate(t, db, domain.Plant{Name: "Sill", SpeciesID: speciesID(sp.Slug), Location: domain.Indoor, PotDiameterCM: 18, FExposure: 1, Active: true})
+	outdoor := mustCreate(t, db, domain.Plant{Name: "Bed", SpeciesID: speciesID(sp.Slug), Location: domain.Outdoor, PotDiameterCM: 18, FExposure: 1, FRain: 0.9, Active: true})
 
 	assertNotContains(t, doGET(t, mux, "/plants/"+indoor.ID.String()), "Mulch the bed")
 	assertContains(t, doGET(t, mux, "/plants/"+outdoor.ID.String()), "Mulch the bed")

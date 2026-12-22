@@ -18,11 +18,11 @@ func TestPurgeOlderThanRemovesTelemetryKeepsCareEvents(t *testing.T) {
 	climate := NewClimateRepo(pool)
 	notes := NewNotificationRepo(pool)
 	retain := NewRetentionRepo(pool)
-	mustSpecies(t, species, "monstera-deliciosa")
+	monstera := mustSpecies(t, species, "monstera-deliciosa")
 
 	p, err := plants.Create(ctx, home, domain.Plant{
 		Name:          "Hallway",
-		SpeciesSlug:   "monstera-deliciosa",
+		SpeciesID:     monstera.ID,
 		Location:      domain.Indoor,
 		PotDiameterCM: 18,
 		FExposure:     1,
@@ -58,7 +58,8 @@ func TestPurgeOlderThanRemovesTelemetryKeepsCareEvents(t *testing.T) {
 	if _, err := notes.Claim(ctx, home, "digest:2026-08-20", "digest"); err != nil {
 		t.Fatalf("Claim keep: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE notifications SET claimed_at = $1 WHERE dedupe_key = $2`,
+	all := raw(t, pool)
+	if _, err := all.Exec(ctx, `UPDATE notifications SET claimed_at = $1 WHERE dedupe_key = $2`,
 		oldSample, "digest:2026-08-18"); err != nil {
 		t.Fatalf("backdate notification: %v", err)
 	}
@@ -76,28 +77,28 @@ func TestPurgeOlderThanRemovesTelemetryKeepsCareEvents(t *testing.T) {
 	}
 
 	var weatherN int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM weather_daily`).Scan(&weatherN); err != nil {
+	if err := all.QueryRow(ctx, `SELECT count(*) FROM weather_daily`).Scan(&weatherN); err != nil {
 		t.Fatal(err)
 	}
 	if weatherN != 1 {
 		t.Fatalf("weather rows = %d, want 1", weatherN)
 	}
 	var climateN int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM room_climate_samples`).Scan(&climateN); err != nil {
+	if err := all.QueryRow(ctx, `SELECT count(*) FROM room_climate_samples`).Scan(&climateN); err != nil {
 		t.Fatal(err)
 	}
 	if climateN != 1 {
 		t.Fatalf("climate rows = %d, want 1", climateN)
 	}
 	var noteN int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM notifications`).Scan(&noteN); err != nil {
+	if err := all.QueryRow(ctx, `SELECT count(*) FROM notifications`).Scan(&noteN); err != nil {
 		t.Fatal(err)
 	}
 	if noteN != 1 {
 		t.Fatalf("notification rows = %d, want 1", noteN)
 	}
 	var eventN int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM care_events`).Scan(&eventN); err != nil {
+	if err := all.QueryRow(ctx, `SELECT count(*) FROM care_events`).Scan(&eventN); err != nil {
 		t.Fatal(err)
 	}
 	if eventN != 1 {

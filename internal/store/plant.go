@@ -7,6 +7,7 @@ import (
 
 	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -18,32 +19,36 @@ func NewPlantRepo(pool *pgxpool.Pool) *PlantRepo {
 	return &PlantRepo{pool: pool}
 }
 
+// Create answers ErrNotFound when hh cannot see the plant's species. The insert
+// itself checks it, because a foreign key cannot (SPEC §5).
 func (r *PlantRepo) Create(ctx context.Context, hh domain.HouseholdID, p domain.Plant) (domain.Plant, error) {
 	var out domain.Plant
-	err := Retry(ctx, func(ctx context.Context) error {
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
 		var id any
 		if p.ID != uuid.Nil {
 			id = p.ID
 		}
 		args := append(append([]any{id}, plantArgs(p)...), uuid.UUID(hh))
-		row := r.pool.QueryRow(ctx, `
+		row := tx.QueryRow(ctx, `
 			INSERT INTO plants (
-				id, name, species_slug, location, place, tado_room_id, pot_diameter_cm,
+				id, name, species_id, location, place, tado_room_id, pot_diameter_cm,
 				f_exposure, f_rain, acquired_at, active, notes,
 				kc_override, mad_override, substrate_override,
 				base_interval_days_override, min_interval_days_override, max_interval_days_override,
 				household_id
-			) VALUES (
-				COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, $6, $7,
-				$8, $9, $10, $11, $12,
-				$13, $14, $15,
-				$16, $17, $18,
-				$19
 			)
+			SELECT
+				COALESCE($1::uuid, gen_random_uuid()), $2::text, s.id, $4::text, $5::text, $6::text, $7::int,
+				$8::float8, $9::float8, $10::timestamptz, $11::boolean, $12::text,
+				$13::float8, $14::float8, $15::text,
+				$16::int, $17::int, $18::int,
+				$19::uuid
+			FROM species s
+			WHERE s.id = $3 AND (s.household_id IS NULL OR s.household_id = $19)
 			RETURNING `+plantColumns, args...)
 		got, err := scanPlant(row)
 		if err != nil {
-			return fmt.Errorf("creating plant: %w", err)
+			return fmt.Errorf("creating plant: %w", mapNoRows(err))
 		}
 		out = got
 		return nil
@@ -53,8 +58,8 @@ func (r *PlantRepo) Create(ctx context.Context, hh domain.HouseholdID, p domain.
 
 func (r *PlantRepo) Get(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) (domain.Plant, error) {
 	var p domain.Plant
-	err := Retry(ctx, func(ctx context.Context) error {
-		row := r.pool.QueryRow(ctx, `
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, `
 			SELECT `+plantColumns+` FROM plants WHERE id = $1 AND household_id = $2`, id, uuid.UUID(hh))
 		got, err := scanPlant(row)
 		if err != nil {
@@ -66,18 +71,21 @@ func (r *PlantRepo) Get(ctx context.Context, hh domain.HouseholdID, id uuid.UUID
 	return p, err
 }
 
+// Update answers ErrNotFound for another household's plant or species.
 func (r *PlantRepo) Update(ctx context.Context, hh domain.HouseholdID, p domain.Plant) error {
 	args := append(append([]any{p.ID}, plantArgs(p)...), uuid.UUID(hh))
-	return Retry(ctx, func(ctx context.Context) error {
-		tag, err := r.pool.Exec(ctx, `
+	return asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
 			UPDATE plants SET
-				name = $2, species_slug = $3, location = $4, place = $5, tado_room_id = $6,
+				name = $2, species_id = $3, location = $4, place = $5, tado_room_id = $6,
 				pot_diameter_cm = $7, f_exposure = $8, f_rain = $9, acquired_at = $10,
 				active = $11, notes = $12, kc_override = $13, mad_override = $14,
 				substrate_override = $15, base_interval_days_override = $16,
 				min_interval_days_override = $17, max_interval_days_override = $18,
 				updated_at = now()
-			WHERE id = $1 AND household_id = $19`, args...)
+			WHERE id = $1 AND household_id = $19
+				AND EXISTS (SELECT 1 FROM species s
+					WHERE s.id = $3 AND (s.household_id IS NULL OR s.household_id = $19))`, args...)
 		if err != nil {
 			return fmt.Errorf("updating plant: %w", err)
 		}
@@ -89,8 +97,8 @@ func (r *PlantRepo) Update(ctx context.Context, hh domain.HouseholdID, p domain.
 }
 
 func (r *PlantRepo) Delete(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) error {
-	return Retry(ctx, func(ctx context.Context) error {
-		tag, err := r.pool.Exec(ctx, `
+	return asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
 			UPDATE plants SET active = false, updated_at = now()
 			WHERE id = $1 AND household_id = $2`, id, uuid.UUID(hh))
 		if err != nil {
@@ -105,15 +113,15 @@ func (r *PlantRepo) Delete(ctx context.Context, hh domain.HouseholdID, id uuid.U
 
 func (r *PlantRepo) List(ctx context.Context, hh domain.HouseholdID) ([]PlantWithSpecies, error) {
 	var out []PlantWithSpecies
-	err := Retry(ctx, func(ctx context.Context) error {
-		rows, err := r.pool.Query(ctx, `
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
 			SELECT `+plantColumnsPrefixed("p")+`,
-				s.slug, s.common_name, s.scientific_name, s.description, s.kc, s.substrate, s.mad,
+				s.id, s.household_id, s.slug, s.common_name, s.scientific_name, s.description, s.kc, s.substrate, s.mad,
 				s.base_interval_days, s.min_interval_days, s.max_interval_days,
 				s.dormant_months, s.dormancy_factor, s.min_temp_c, s.frost_tender,
 				s.care_advice, s.retired
 			FROM plants p
-			JOIN species s ON s.slug = p.species_slug
+			JOIN species s ON s.id = p.species_id
 			WHERE p.household_id = $1
 			ORDER BY p.name, p.id`, uuid.UUID(hh))
 		if err != nil {
@@ -135,15 +143,15 @@ func (r *PlantRepo) List(ctx context.Context, hh domain.HouseholdID) ([]PlantWit
 		// without duplicating plants, so it is attached in a second batch query —
 		// the same pattern SpeciesRepo.List uses, and still one query, not one
 		// per plant.
-		bySlug := make([]domain.Species, len(out))
+		species := make([]domain.Species, len(out))
 		for i := range out {
-			bySlug[i] = out[i].Species
+			species[i] = out[i].Species
 		}
-		if err := attachTasks(ctx, r.pool, bySlug); err != nil {
+		if err := attachTasks(ctx, tx, species); err != nil {
 			return fmt.Errorf("listing plants: %w", err)
 		}
 		for i := range out {
-			out[i].Species.Tasks = bySlug[i].Tasks
+			out[i].Species.Tasks = species[i].Tasks
 		}
 		return nil
 	})
@@ -157,13 +165,13 @@ func (r *PlantRepo) List(ctx context.Context, hh domain.HouseholdID) ([]PlantWit
 }
 
 const plantColumns = `
-	id, name, species_slug, location, place, tado_room_id, pot_diameter_cm,
+	id, name, species_id, location, place, tado_room_id, pot_diameter_cm,
 	f_exposure, f_rain, acquired_at, active, notes,
 	kc_override, mad_override, substrate_override,
 	base_interval_days_override, min_interval_days_override, max_interval_days_override`
 
 func plantColumnsPrefixed(alias string) string {
-	return alias + `.id, ` + alias + `.name, ` + alias + `.species_slug, ` + alias + `.location, ` +
+	return alias + `.id, ` + alias + `.name, ` + alias + `.species_id, ` + alias + `.location, ` +
 		alias + `.place, ` + alias + `.tado_room_id, ` + alias + `.pot_diameter_cm, ` +
 		alias + `.f_exposure, ` + alias + `.f_rain, ` + alias + `.acquired_at, ` +
 		alias + `.active, ` + alias + `.notes, ` +
@@ -178,7 +186,7 @@ func plantArgs(p domain.Plant) []any {
 		substrate = string(*p.Overrides.Substrate)
 	}
 	return []any{
-		p.Name, p.SpeciesSlug, string(p.Location), p.Place, p.TadoRoomID, potArg(p),
+		p.Name, p.SpeciesID, string(p.Location), p.Place, p.TadoRoomID, potArg(p),
 		p.FExposure, p.FRain, p.AcquiredAt, p.Active, p.Notes,
 		p.Overrides.Kc, p.Overrides.MAD, substrate,
 		p.Overrides.BaseIntervalDays, p.Overrides.MinIntervalDays, p.Overrides.MaxIntervalDays,
@@ -200,7 +208,7 @@ func scanPlant(row speciesScanner) (domain.Plant, error) {
 		pot       sql.NullInt32
 	)
 	err := row.Scan(
-		&p.ID, &p.Name, &p.SpeciesSlug, &location, &p.Place, &p.TadoRoomID, &pot,
+		&p.ID, &p.Name, &p.SpeciesID, &location, &p.Place, &p.TadoRoomID, &pot,
 		&p.FExposure, &p.FRain, &p.AcquiredAt, &p.Active, &p.Notes,
 		&p.Overrides.Kc, &p.Overrides.MAD, &substrate,
 		&p.Overrides.BaseIntervalDays, &p.Overrides.MinIntervalDays, &p.Overrides.MaxIntervalDays,
@@ -232,15 +240,16 @@ func scanPlantWithSpecies(row speciesScanner) (PlantWithSpecies, error) {
 		substrate  *string
 		pot        sql.NullInt32
 		s          domain.Species
+		owner      *uuid.UUID
 		sSubstrate string
 		dormant    []int32
 	)
 	err := row.Scan(
-		&p.ID, &p.Name, &p.SpeciesSlug, &location, &p.Place, &p.TadoRoomID, &pot,
+		&p.ID, &p.Name, &p.SpeciesID, &location, &p.Place, &p.TadoRoomID, &pot,
 		&p.FExposure, &p.FRain, &p.AcquiredAt, &p.Active, &p.Notes,
 		&p.Overrides.Kc, &p.Overrides.MAD, &substrate,
 		&p.Overrides.BaseIntervalDays, &p.Overrides.MinIntervalDays, &p.Overrides.MaxIntervalDays,
-		&s.Slug, &s.CommonName, &s.ScientificName, &s.Description, &s.Kc, &sSubstrate, &s.MAD,
+		&s.ID, &owner, &s.Slug, &s.CommonName, &s.ScientificName, &s.Description, &s.Kc, &sSubstrate, &s.MAD,
 		&s.BaseIntervalDays, &s.MinIntervalDays, &s.MaxIntervalDays,
 		&dormant, &s.DormancyFactor, &s.MinTempC, &s.FrostTender,
 		&s.CareAdvice, &s.Retired,
@@ -254,6 +263,7 @@ func scanPlantWithSpecies(row speciesScanner) (PlantWithSpecies, error) {
 		sk := domain.SubstrateKind(*substrate)
 		p.Overrides.Substrate = &sk
 	}
+	s.HouseholdID = (*domain.HouseholdID)(owner)
 	s.Substrate = domain.SubstrateKind(sSubstrate)
 	s.DormantMonths = intsToMonths(dormant)
 	// s.Tasks is attached by the caller (PlantRepo.List, or GetWithSpecies if

@@ -39,18 +39,21 @@ func fixtureSpecies() domain.Species {
 	}
 }
 
+func speciesEdit(slug string) string { return "/species/" + speciesID(slug).String() + "/edit" }
+func plantWith(slug string) string   { return "/plants/new?species=" + speciesID(slug).String() }
+
 func testUI(t *testing.T, extra func(*memDB, *Server)) (*Server, *memDB, *http.ServeMux) {
 	t.Helper()
 	clock := &care.NoopClock{Instant: testNow}
 	db := newMem(clock)
 	db.addSpecies(fixtureSpecies())
 	s := NewServer(Server{
-		Household: headerHousehold,
-		Plants:    db,
-		Species:   memSpecies{db},
-		Events:    db,
-		Clock:     clock,
-		Targets:   memTargets{hhA: secretWebhook, hhB: secretWebhook},
+		Actor:   headerActor,
+		Plants:  db,
+		Species: memSpecies{db},
+		Events:  db,
+		Clock:   clock,
+		Targets: memTargets{hhA: secretWebhook, hhB: secretWebhook},
 	})
 	if extra != nil {
 		extra(db, s)
@@ -63,7 +66,7 @@ func testUI(t *testing.T, extra func(*memDB, *Server)) (*Server, *memDB, *http.S
 func validPlantForm(name string) url.Values {
 	return url.Values{
 		"name":            {name},
-		"species_slug":    {"monstera-deliciosa"},
+		"species_id":      {speciesID("monstera-deliciosa").String()},
 		"location":        {"indoor"},
 		"place":           {"kitchen"},
 		"pot_diameter_cm": {"18"},
@@ -179,15 +182,15 @@ func TestDashboardGroupsOverdueTodayUpcoming(t *testing.T) {
 	acquired := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	_, db, mux := testUI(t, nil)
 	overdue := mustCreate(t, db, domain.Plant{
-		Name: "Overdue Fern", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+		Name: "Overdue Fern", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true, AcquiredAt: &acquired,
 	})
 	due := mustCreate(t, db, domain.Plant{
-		Name: "Due Today Ivy", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+		Name: "Due Today Ivy", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true,
 	})
 	up := mustCreate(t, db, domain.Plant{
-		Name: "Upcoming Fig", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+		Name: "Upcoming Fig", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true,
 	})
 	if _, err := db.Add(context.Background(), hhA, domain.CareEvent{
@@ -220,7 +223,7 @@ func TestPlantListAndDetailNoEnvironment(t *testing.T) {
 	acquired := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	_, db, mux := testUI(t, nil)
 	p := mustCreate(t, db, domain.Plant{
-		Name: "Hallway Monstera", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+		Name: "Hallway Monstera", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor,
 		Place: "hall", PotDiameterCM: 18, FExposure: 1, Active: true, AcquiredAt: &acquired,
 	})
 
@@ -247,13 +250,13 @@ func TestRetiredSpeciesStillUsable(t *testing.T) {
 		db.addSpecies(sp)
 	})
 	p := mustCreate(t, db, domain.Plant{
-		Name: "Old Fern", SpeciesSlug: "retired-fern", Location: domain.Indoor,
+		Name: "Old Fern", SpeciesID: speciesID("retired-fern"), Location: domain.Indoor,
 		PotDiameterCM: 16, FExposure: 1, Active: true,
 	})
 
 	neu := doGET(t, mux, "/plants/new")
 	assertStatus(t, neu, http.StatusOK)
-	assertNotContains(t, neu, "retired-fern")
+	assertNotContains(t, neu, speciesID("retired-fern").String())
 
 	detail := doGET(t, mux, "/plants/"+p.ID.String())
 	assertStatus(t, detail, http.StatusOK)
@@ -261,13 +264,13 @@ func TestRetiredSpeciesStillUsable(t *testing.T) {
 
 	edit := doGET(t, mux, "/plants/"+p.ID.String()+"/edit")
 	assertStatus(t, edit, http.StatusOK)
-	assertContains(t, edit, "retired-fern", "Retired fern")
+	assertContains(t, edit, speciesID("retired-fern").String(), "Retired fern")
 }
 
 func TestActionQueryPreselectsWater(t *testing.T) {
 	_, db, mux := testUI(t, nil)
 	p := mustCreate(t, db, domain.Plant{
-		Name: "Link Plant", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+		Name: "Link Plant", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true,
 	})
 	rec := doGET(t, mux, "/plants/"+p.ID.String()+"?action=water")
@@ -490,7 +493,7 @@ func TestCarePostHTMXFragmentAndVoid(t *testing.T) {
 	acquired := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	_, db, mux := testUI(t, nil)
 	p := mustCreate(t, db, domain.Plant{
-		Name: "Water Me", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+		Name: "Water Me", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true, AcquiredAt: &acquired,
 	})
 
@@ -529,7 +532,7 @@ func TestCarePostHTMXFragmentAndVoid(t *testing.T) {
 func TestMutationsArePOSTOnly(t *testing.T) {
 	_, db, mux := testUI(t, nil)
 	p := mustCreate(t, db, domain.Plant{
-		Name: "Stay", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+		Name: "Stay", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true,
 	})
 	ev, err := db.Add(context.Background(), hhA, domain.CareEvent{
@@ -564,7 +567,7 @@ func TestWriteTokenRequiredOnPOST(t *testing.T) {
 	db := newMem(clock)
 	db.addSpecies(fixtureSpecies())
 	s := NewServer(Server{
-		Household:  headerHousehold,
+		Actor:      headerActor,
 		Plants:     db,
 		Species:    memSpecies{db},
 		Events:     db,
@@ -676,7 +679,7 @@ func TestEveryPageIsTitledSillgrove(t *testing.T) {
 		"/species/new",
 		"/species/new?manual=1",
 		pendingDraft,
-		"/species/monstera-deliciosa/edit",
+		speciesEdit("monstera-deliciosa"),
 		"/settings/tado",
 		"/settings/diagnostics",
 	} {
@@ -711,7 +714,7 @@ func TestUnknownPlantIs404(t *testing.T) {
 func TestInvalidCareKind(t *testing.T) {
 	_, db, mux := testUI(t, nil)
 	p := mustCreate(t, db, domain.Plant{
-		Name: "X", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+		Name: "X", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true,
 	})
 	rec := doPOST(t, mux, "/plants/"+p.ID.String()+"/care/dance", nil)

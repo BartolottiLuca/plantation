@@ -53,8 +53,8 @@ func parseHouseholdForm(r *http.Request) householdForm {
 
 func (f *householdForm) settings() domain.HouseholdSettings {
 	var out domain.HouseholdSettings
-	zone, err := time.LoadLocation(f.Timezone)
-	if f.Timezone == "" || err != nil {
+	zone, err := parseZone(f.Timezone)
+	if err != nil {
 		f.Errors["timezone"] = unknownTimezone
 	}
 	out.Zone = zone
@@ -77,6 +77,14 @@ func (f *householdForm) settings() domain.HouseholdSettings {
 		}
 	}
 	return out
+}
+
+// parseZone is time.LoadLocation without its reading of "" as UTC.
+func parseZone(name string) (*time.Location, error) {
+	if name == "" {
+		return nil, errors.New("no timezone given")
+	}
+	return time.LoadLocation(name)
 }
 
 func (f *householdForm) degrees(field, raw string, limit float64) float64 {
@@ -164,7 +172,7 @@ func (s *Server) renderHousehold(w http.ResponseWriter, r *http.Request, hh doma
 		s.internal(w, hh, "checking notification target", err)
 		return
 	}
-	data.page = s.page(r, hh, "settings")
+	data.page = s.settingsPage(r, hh, "household")
 	data.HasWebhook = has
 	data.NotificationsOff = s.Notifier == nil
 	s.render(w, status, "settings_household.html", data)

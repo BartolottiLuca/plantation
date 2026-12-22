@@ -113,7 +113,7 @@ func (f *tadoFlows) snapshot(hh domain.HouseholdID, now time.Time) (phase, errTe
 	return flow.snapshot(now)
 }
 
-func (s *Server) registerSettings(mux *http.ServeMux) {
+func (s *Server) registerSettings(mux Mux) {
 	mux.HandleFunc("GET /settings/household", s.read(s.settingsHouseholdGET))
 	mux.HandleFunc("POST /settings/household", s.write(s.settingsHouseholdPOST))
 	mux.HandleFunc("POST /settings/household/webhook", s.write(s.settingsWebhookPOST))
@@ -255,7 +255,7 @@ type tadoFlowView struct {
 
 func (s *Server) tadoPage(r *http.Request, hh domain.Household, startErr string) tadoPageData {
 	data := tadoPageData{
-		page:       s.page(r, hh, "settings"),
+		page:       s.settingsPage(r, hh, "tado"),
 		Disabled:   s.Tado == nil,
 		StartError: startErr,
 	}
@@ -406,11 +406,11 @@ type testNotifyView struct {
 func (s *Server) diagPage(r *http.Request, hh domain.Household, test testNotifyView) diagData {
 	ctx := r.Context()
 	return diagData{
-		page:    s.page(r, hh, "settings"),
+		page:    s.settingsPage(r, hh, "diagnostics"),
 		Weather: s.weatherDiag(ctx, hh),
 		Tado:    s.tadoDiag(ctx, hh),
 		Notify:  s.notifyDiag(ctx, hh),
-		Catalog: s.catalogDiag(ctx),
+		Catalog: s.catalogDiag(ctx, hh),
 		Sched:   s.schedDiag(hh),
 		Test:    test,
 	}
@@ -524,7 +524,7 @@ func (s *Server) notifyDiag(ctx context.Context, hh domain.Household) notifyDiag
 	return view
 }
 
-func (s *Server) catalogDiag(ctx context.Context) catalogDiagView {
+func (s *Server) catalogDiag(ctx context.Context, hh domain.Household) catalogDiagView {
 	var view catalogDiagView
 	if s.Species == nil {
 		view.Unavailable = true
@@ -532,7 +532,7 @@ func (s *Server) catalogDiag(ctx context.Context) catalogDiagView {
 	}
 	ctx, cancel := context.WithTimeout(ctx, diagIOTimeout)
 	defer cancel()
-	list, err := s.Species.List(ctx)
+	list, err := s.Species.List(ctx, hh.ID)
 	if err != nil {
 		slog.Error("listing species for diagnostics", "err", err)
 		view.Unavailable = true

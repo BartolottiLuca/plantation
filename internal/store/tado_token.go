@@ -22,8 +22,8 @@ func NewTadoTokenRepo(pool *pgxpool.Pool) *TadoTokenRepo {
 // No row is the normal state of a household never linked (SPEC §5), not an error.
 func (r *TadoTokenRepo) Load(ctx context.Context, hh domain.HouseholdID) (TadoToken, error) {
 	var tok TadoToken
-	err := Retry(ctx, func(ctx context.Context) error {
-		got, err := scanTadoToken(r.pool.QueryRow(ctx, tadoTokenSelect+` WHERE household_id = $1`, uuid.UUID(hh)))
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		got, err := scanTadoToken(tx.QueryRow(ctx, tadoTokenSelect+` WHERE household_id = $1`, uuid.UUID(hh)))
 		if errors.Is(err, pgx.ErrNoRows) {
 			tok = TadoToken{State: TadoUnlinked}
 			return nil
@@ -44,7 +44,7 @@ func (r *TadoTokenRepo) Load(ctx context.Context, hh domain.HouseholdID) (TadoTo
 // unlocked Save — two callers (scheduler and HTTP) would otherwise spend the
 // same rotating refresh token.
 func (r *TadoTokenRepo) WithLock(ctx context.Context, hh domain.HouseholdID, fn func(ctx context.Context, current TadoToken, w TadoTokenWriter) error) error {
-	tx, err := r.pool.Begin(ctx)
+	tx, err := r.pool.BeginTx(ctx, householdTx(hh))
 	if err != nil {
 		return fmt.Errorf("locking tado token: %w", err)
 	}
