@@ -30,8 +30,9 @@ const (
 	draftPending draftState = iota
 	// draftSaved: the draft validated and is in the catalog.
 	draftSaved
-	// draftNeedsReview: problems survived the model's correction round, so the
-	// draft cannot be stored as it is and a person has to fix it on the form.
+	// draftNeedsReview: the draft is not saved until a person has seen it on the
+	// form, because problems survived the model's correction round or the model
+	// was not sure which plant it drafted.
 	draftNeedsReview
 	// draftExists: a species with the drafted slug is already in the catalog.
 	// Nothing is overwritten.
@@ -49,7 +50,7 @@ type draftJob struct {
 	Request   species.Request
 	Result    species.Result
 	Err       error
-	Existing  *domain.Species // set for draftExists
+	Existing  *domain.Species // the species already holding the drafted slug, if any
 	Started   time.Time
 }
 
