@@ -220,15 +220,132 @@ func htmxGET(t *testing.T, mux http.Handler, path string) *httptest.ResponseReco
 	return rec
 }
 
-// There is no confirmation step, so a low-confidence identification is saved
-// like any other clean draft; the plant form's note is the prompt to check it.
-func TestLowConfidenceDraftIsSavedToo(t *testing.T) {
-	d := &fakeDrafter{res: draftedResult(species.ConfidenceLow)}
-	_, db, mux := speciesUI(t, d)
+func TestOnlyALowConfidenceDraftWaitsForReview(t *testing.T) {
+	tests := []struct {
+		conf  species.Confidence
+		saved bool
+	}{
+		{species.ConfidenceHigh, true},
+		{species.ConfidenceMedium, true},
+		{species.ConfidenceLow, false},
+	}
+	for _, tt := range tests {
+		t.Run(string(tt.conf), func(t *testing.T) {
+			_, db, mux := speciesUI(t, &fakeDrafter{res: draftedResult(tt.conf)})
+			rec := waitForDraft(t, mux, location(t, startDraft(t, mux, askForm())))
+			if _, saved := db.species["hoya-carnosa"]; saved != tt.saved {
+				t.Fatalf("saved = %v, want %v", saved, tt.saved)
+			}
+			if tt.saved {
+				assertStatus(t, rec, http.StatusSeeOther)
+				return
+			}
+			assertStatus(t, rec, http.StatusOK)
+			assertContains(t, rec, "Review the drafted species", "not sure it has the right plant",
+				"Draft Hoya kerrii instead", `name="kc" type="text" inputmode="decimal" required value="0.4"`)
+			assertNotContains(t, rec, "could not be saved automatically", `class="error"`)
+		})
+	}
+}
+
+func TestReviewedLowConfidenceDraftIsSavedAsAI(t *testing.T) {
+	_, db, mux := speciesUI(t, &fakeDrafter{res: draftedResult(species.ConfidenceLow)})
+	review := waitForDraft(t, mux, location(t, startDraft(t, mux, askForm())))
+	form := manualSpeciesForm()
+	for _, m := range hiddenInput.FindAllStringSubmatch(html(review), -1) {
+		form.Set(m[1], html2(m[2]))
+	}
+	assertStatus(t, doPOST(t, mux, "/species/new", form), http.StatusSeeOther)
+	if sp := db.species["hoya-carnosa"]; sp.Origin != domain.OriginAI || sp.AIModel != "gpt-6-astra" {
+		t.Errorf("provenance = %q/%q, want ai/gpt-6-astra", sp.Origin, sp.AIModel)
+	}
+}
+
+func TestLowConfidenceDraftOfAnExistingSpeciesKeepsItsAlternatives(t *testing.T) {
+	res := draftedResult(species.ConfidenceLow)
+	res.Species.Slug = "monstera-deliciosa"
+	_, db, mux := speciesUI(t, &fakeDrafter{res: res})
 	rec := waitForDraft(t, mux, location(t, startDraft(t, mux, askForm())))
+	assertStatus(t, rec, http.StatusOK)
+	assertContains(t, rec, "already a species with this slug", "Swiss cheese plant",
+		`href="/plants/new?species=monstera-deliciosa"`, "Draft Hoya kerrii instead")
+	if got := db.species["monstera-deliciosa"].CommonName; got != "Swiss cheese plant" {
+		t.Errorf("an existing species was overwritten: %q", got)
+	}
+}
+
+func TestDraftOffersAnExistingSpeciesBeforePayingForADraft(t *testing.T) {
+	tests := []struct {
+		name  string
+		typed string
+		match bool
+	}{
+		{"scientific name", "Monstera deliciosa", true},
+		{"scientific name in another case and spacing", " monstera  DELICIOSA ", true},
+		{"slug", "monstera-deliciosa", true},
+		{"common name", "swiss cheese plant", true},
+		{"genus alone", "Monstera", true},
+		{"another species of the genus", "Monstera adansonii", false},
+		{"part of the common name", "cheese", false},
+		{"unrelated", "wax plant", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := &fakeDrafter{res: draftedResult(species.ConfidenceHigh)}
+			_, _, mux := speciesUI(t, d)
+			rec := startDraft(t, mux, url.Values{"name": {tt.typed}, "label_text": {"Tesco"}, "notes": {"big leaves"}})
+			if !tt.match {
+				assertStatus(t, rec, http.StatusSeeOther)
+				return
+			}
+			assertStatus(t, rec, http.StatusOK)
+			assertContains(t, rec, "You may already have this", `href="/plants/new?species=monstera-deliciosa"`,
+				`name="anyway" value="1"`, `name="label_text" value="Tesco"`, `name="notes" value="big leaves"`)
+			if d.callCount() != 0 {
+				t.Errorf("drafter called %d times for a species already in the catalog", d.callCount())
+			}
+		})
+	}
+}
+
+func TestDraftAnywaySkipsTheExistingSpeciesCheck(t *testing.T) {
+	d := &fakeDrafter{res: draftedResult(species.ConfidenceHigh)}
+	_, _, mux := speciesUI(t, d)
+	rec := startDraft(t, mux, url.Values{"name": {"Monstera"}, "anyway": {"1"}})
 	assertStatus(t, rec, http.StatusSeeOther)
-	if _, ok := db.species["hoya-carnosa"]; !ok {
-		t.Fatal("a valid low-confidence draft was not saved")
+	waitForDraft(t, mux, location(t, rec))
+	if d.callCount() != 1 {
+		t.Errorf("drafter called %d times, want 1", d.callCount())
+	}
+}
+
+func TestMatchingAnExistingSpeciesDoesNotSpendTheDraftLimit(t *testing.T) {
+	d := &fakeDrafter{res: draftedResult(species.ConfidenceHigh)}
+	_, _, mux := speciesUI(t, d)
+	for range draftsPerHour + 1 {
+		assertStatus(t, startDraft(t, mux, url.Values{"name": {"Monstera"}}), http.StatusOK)
+	}
+	assertStatus(t, startDraft(t, mux, askForm()), http.StatusSeeOther)
+}
+
+func TestARetiredMatchIsNotOfferedForAPlant(t *testing.T) {
+	_, db, mux := speciesUI(t, &fakeDrafter{})
+	sp := fixtureSpecies()
+	sp.Retired = true
+	db.addSpecies(sp)
+	rec := startDraft(t, mux, url.Values{"name": {"Monstera"}})
+	assertStatus(t, rec, http.StatusOK)
+	assertContains(t, rec, "retired", `href="/species/monstera-deliciosa/edit"`)
+	assertNotContains(t, rec, "/plants/new?species=")
+}
+
+func TestMatchSpeciesOnNamesOutsideASCII(t *testing.T) {
+	all := []domain.Species{{Slug: "epipremnum-aureum", ScientificName: "Epipremnum aureum", CommonName: "綠蘿"}}
+	if got := matchSpecies(all, "綠蘿"); len(got) != 1 {
+		t.Errorf("the same name matched %d species, want 1", len(got))
+	}
+	if got := matchSpecies(all, "龜背芋"); len(got) != 0 {
+		t.Errorf("a different name matched %d species, want 0", len(got))
 	}
 }
 
@@ -292,7 +409,8 @@ func TestDraftRejectsAnInvalidRequestWithoutCallingTheDrafter(t *testing.T) {
 }
 
 func TestDraftIsRateLimited(t *testing.T) {
-	d := &fakeDrafter{res: draftedResult(species.ConfidenceHigh)}
+	// A saved draft would put the name in the catalog and answer the next request from there.
+	d := &fakeDrafter{err: species.ErrRefused}
 	_, _, mux := speciesUI(t, d)
 	for i := 0; i < draftsPerHour; i++ {
 		assertStatus(t, startDraft(t, mux, askForm()), http.StatusSeeOther)

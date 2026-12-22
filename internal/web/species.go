@@ -37,6 +37,7 @@ type askData struct {
 	LabelText string
 	Notes     string
 	Error     string
+	Matches   []domain.Species
 }
 
 // draftInfo is what the review screen shows above the form so the numbers are
@@ -49,6 +50,7 @@ type draftInfo struct {
 	Reasoning    string
 	Model        string
 	Retried      bool
+	Problems     bool
 }
 
 type speciesFormData struct {
@@ -152,6 +154,17 @@ func (s *Server) draftPOST(w http.ResponseWriter, r *http.Request, hh domain.Hou
 		s.render(w, http.StatusBadRequest, "species_ask.html", ask)
 		return
 	}
+	if r.FormValue("anyway") != "1" {
+		all, err := s.Species.List(r.Context())
+		if err != nil {
+			s.internal(w, hh, "listing species", err)
+			return
+		}
+		if ask.Matches = matchSpecies(all, req.Name); len(ask.Matches) > 0 {
+			s.render(w, http.StatusOK, "species_ask.html", ask)
+			return
+		}
+	}
 	if !s.draftLimit.allow(hh, s.Clock.Now()) {
 		ask.Error = "That is a lot of drafts for one hour. Try again a little later, or fill the species in by hand."
 		s.render(w, http.StatusTooManyRequests, "species_ask.html", ask)
@@ -165,6 +178,27 @@ func (s *Server) draftPOST(w http.ResponseWriter, r *http.Request, hh domain.Hou
 	s.redirect(w, r, "/drafts/"+id)
 }
 
+// matchSpecies finds the species a typed name could already mean: its slug,
+// scientific name or common name, or its genus alone ("monstera"). A name can
+// still mean a different plant, so a match is offered to the person and never
+// decides for them.
+func matchSpecies(all []domain.Species, name string) []domain.Species {
+	name = strings.TrimSpace(name)
+	key := species.Slugify(name)
+	var out []domain.Species
+	for _, sp := range all {
+		genus, _, _ := strings.Cut(sp.Slug, "-")
+		// Slugify keeps only ASCII, so two unrelated names in another script
+		// would both come out empty.
+		bySlug := key != "" && (key == sp.Slug || key == genus ||
+			key == species.Slugify(sp.ScientificName) || key == species.Slugify(sp.CommonName))
+		if bySlug || strings.EqualFold(name, strings.TrimSpace(sp.CommonName)) {
+			out = append(out, sp)
+		}
+	}
+	return out
+}
+
 // saveTimeout bounds the one insert that follows a finished draft.
 const saveTimeout = 10 * time.Second
 
@@ -172,10 +206,9 @@ const saveTimeout = 10 * time.Second
 // page does not blame the drafting service for a database problem.
 var errSaveFailed = errors.New("saving the drafted species failed")
 
-// draftAndSave is the whole background job: draft, and if the draft is clean,
-// store it straight away. A draft is not shown for confirmation first; it is
-// only shown when it cannot be stored as it is (problems that survived the
-// model's correction round), and an existing species is never overwritten.
+// draftAndSave is the whole background job: draft, and if the draft is clean and
+// the model was reasonably sure of the plant, store it straight away. Anything
+// else waits for a person, and an existing species is never overwritten.
 func (s *Server) draftAndSave(hh domain.HouseholdID, req species.Request) func(context.Context) draftOutcome {
 	drafter, repo := s.Drafter, s.Species
 	return func(ctx context.Context) draftOutcome {
@@ -189,6 +222,19 @@ func (s *Server) draftAndSave(hh domain.HouseholdID, req species.Request) func(c
 
 		ctx, cancel := context.WithTimeout(ctx, saveTimeout)
 		defer cancel()
+		if res.Proposal.Confidence == species.ConfidenceLow {
+			out := draftOutcome{State: draftNeedsReview, Result: res}
+			// The review page carries the alternatives, so an unsure draft goes there
+			// even when its slug is taken, with the existing species pointed out.
+			existing, err := repo.Get(ctx, res.Species.Slug)
+			switch {
+			case err == nil:
+				out.Existing = &existing
+			case !errors.Is(err, store.ErrNotFound):
+				slog.Warn("checking a drafted species against the catalog", "household_id", hh.String(), "slug", res.Species.Slug, "err", err)
+			}
+			return out
+		}
 		err = repo.Create(ctx, res.Species)
 		switch {
 		case err == nil:
@@ -299,13 +345,15 @@ func (s *Server) renderReview(w http.ResponseWriter, r *http.Request, hh domain.
 		Reasoning:    res.Proposal.Reasoning,
 		Model:        res.Model,
 		Retried:      res.Retried,
+		Problems:     len(res.Problems) > 0,
 	}
 	s.renderSpeciesForm(w, r, hh, http.StatusOK, speciesFormData{
-		Heading: "Review the drafted species",
-		Action:  "/species/new",
-		Submit:  "Save species",
-		Form:    f,
-		Draft:   info,
+		Heading:   "Review the drafted species",
+		Action:    "/species/new",
+		Submit:    "Save species",
+		Form:      f,
+		Draft:     info,
+		Collision: job.Existing,
 	})
 }
 

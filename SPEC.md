@@ -965,8 +965,8 @@ be usable at phone width.
 | `/events/{id}/void` | POST | undo a logged event |
 | `/species` | GET | every species, with where its numbers came from |
 | `/species/new` | GET, POST | GET: describe a plant to draft (or the blank form when drafting is off, or `?manual=1`); POST: create a species from the form — re-validated, never trusted from a draft |
-| `/species/draft` | POST | start a draft in the background and redirect to `/drafts/{id}`; rate limited. A clean draft is saved by the job itself |
-| `/drafts/{id}` | GET | the draft while it runs (polled by htmx); then a redirect to `/plants/new?species={slug}&drafted=1` once saved, the form when problems survived, a note when the species already exists, or the reason it failed |
+| `/species/draft` | POST | start a draft in the background and redirect to `/drafts/{id}`; rate limited. A name that matches the catalog is answered with those species first, and drafts only with `anyway=1`. A clean draft of high or medium confidence is saved by the job itself |
+| `/drafts/{id}` | GET | the draft while it runs (polled by htmx); then a redirect to `/plants/new?species={slug}&drafted=1` once saved, the form when problems survived or confidence was low, a note when the species already exists, or the reason it failed |
 | `/species/{slug}/edit` | GET, POST | edit a species; the slug is identity and comes from the path |
 | `/settings/tado` | GET, POST | start and complete the device flow |
 | `/settings/tado/status` | GET | the link status fragment of that page, polled by htmx while a flow is pending |
@@ -1078,7 +1078,7 @@ unsealed from a SealedSecret in the cluster overlay). Coordinates may live in th
 | tado auth | successful rotation, `invalid_grant`, `slow_down`, and two concurrent goroutines refreshing where exactly one token spend occurs |
 | notifier | a simulated crash between claim and send yields at most one duplicate; empty days record `skipped` |
 | scheduler | a fake `Clock` over 30 days including a DST transition yields exactly one digest per actionable day, zero on empty days, and one alert per forecast frost event regardless of poll count |
-| web | a plant created through `/plants/new` has `acquired_at` from the server clock; "Last watered" rejects a future date, a date more than 365 days back and a malformed one, logs nothing when blank or today, and logs one `water` event for an earlier date |
+| web | a plant created through `/plants/new` has `acquired_at` from the server clock; "Last watered" rejects a future date, a date more than 365 days back and a malformed one, logs nothing when blank or today, and logs one `water` event for an earlier date; a low-confidence draft is not stored until its form is submitted; a name already in the catalog reaches the drafter only with `anyway=1` |
 | image | `/healthz` returns 200 with no database present while `/readyz` returns 503; the built image contains a non-empty `/etc/ssl/certs/ca-certificates.crt` |
 | species drafting | against `httptest`: a clean draft; a draft corrected on its one retry; a draft that fails twice, returned with its problems and never retried a third time; a 429; a refusal; a truncated response. The request carries no `tools`/`tool_choice`, and the output schema uses no keyword structured outputs reject. The API key never reaches a log line. Computing the interval fields from kc/mad/substrate yields a species `catalog.Validate` accepts across the whole parameter grid, except a modelled base interval of 1 day, which must surface as a `min_interval_days` error |
 | catalog | a freshly migrated database has an empty catalog; migration 0005 over a database that already holds species keeps every species, task, plant and care event, and drops only `species.placement` |
@@ -1115,20 +1115,29 @@ and gets one correction. A second failure is not retried: the draft is returned 
 problems and shown on the species form beside the fields they belong to. Declarable task
 kinds exclude `water` (scheduled from the reservoir model) and `inspect` (log-only).
 
-**A clean draft is saved without confirmation.** This is a deliberate trade: the person
-gives up the review step for speed, so a confidently wrong identification or a
-plausible-but-wrong constant is stored as drafted. The background job stores a draft the
-moment it passes `catalog.Validate`, with `origin = 'ai'`, `ai_model` and `ai_drafted_at`,
-whatever the model's confidence. The person lands on the add-plant form with the species
-selected and a note that it was saved without review, linking to its edit page — the only
-prompt left to check the numbers. Two cases still stop short of saving:
+**A species already in the catalog is offered before a draft is paid for.** The typed
+name is compared with every species, ignoring case and punctuation: a match on the slug,
+the scientific name, the common name or the genus alone shows those species instead of
+calling the model. A name can still mean a different plant, so the same page offers to
+draft anyway. A match spends none of the hourly allowance.
+
+**A clean draft is saved without confirmation, unless confidence is low.** This is a
+deliberate trade: the person gives up the review step for speed, so a confidently wrong
+identification or a plausible-but-wrong constant is stored as drafted. It stops at `low`,
+where the model itself says it may have the wrong plant. The background job stores a
+high- or medium-confidence draft the moment it passes `catalog.Validate`, with
+`origin = 'ai'`, `ai_model` and `ai_drafted_at`. The person lands on the add-plant form
+with the species selected and a note that it was saved without review, linking to its edit
+page — the only prompt left to check the numbers. Three cases stop short of saving:
 
 - problems that survived the correction round: the draft cannot be stored, so it is shown
   on the species form beside its errors, and `POST /species/new` stores the fixed version,
   re-validating what was submitted. It is stored as `ai` only if the submission carries a
   complete claim (`ai_model` and a parseable timestamp); anything else is `manual`;
-- a slug that already exists: nothing is overwritten, and the page offers the existing
-  species instead.
+- low confidence: the draft is shown on the same form with the model's alternatives, and
+  saved the same way. If its slug already exists the form says so;
+- any other draft whose slug already exists: nothing is overwritten, and the page offers
+  the existing species instead.
 
 **Interval recompute.** The intervals derive from kc, mad and substrate. If a person changes
 those and leaves the intervals as they were rendered, the server recomputes them and shows
