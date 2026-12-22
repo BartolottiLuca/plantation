@@ -26,6 +26,15 @@ Made on 2026-12-15 unless dated. Each one is settled until someone amends this s
   counts against that household's own daily request quota at Tado. HomeKit and Matter
   are not integrated, because they are local to a home and a hosted server cannot reach
   them. Another vendor is added on demand, and only where it has an official cloud API.
+- **The licence is FSL-1.1-ALv2 and the repository stays public** (2026-12-22). Anyone may
+  read, change and self-host the code, but not offer it as a competing commercial service.
+  Each version becomes Apache-2.0 two years after it is published. An outside contribution
+  needs a contributor agreement first, so that the code can still be offered on other terms.
+- **Production stays on the homelab cluster until a public launch** (2026-12-22). It moves
+  to hosted infrastructure with managed Postgres in phase 8.
+- **Drafting is capped, with no paid tier at launch** (2026-12-22). Each household gets 10
+  drafts in its first 30 days, then 3 a month, and the whole service stops drafting at $25
+  a month and falls back to the manual form. Phase 5 builds both limits.
 
 ## Phases
 
@@ -96,12 +105,3 @@ once, after C25's definition of done holds.
   refreshing at once without either spending the other's token.
 - **C23** decides whether one household's failure stays its own. A missed
   `continue` there turns one broken Tado link into nobody getting a digest.
-
-## Open decisions
-
-- **Where production runs.** Not the homelab cluster, which stays as staging. Needed by
-  phase 8.
-- **Licence.** The repository is public and has no licence file. Needed before anyone
-  else is invited to run or contribute to it.
-- **What drafting costs.** Every draft spends the operator's OpenAI budget. Phase 5 adds
-  a per-household quota; whether there is a paid tier is undecided.
