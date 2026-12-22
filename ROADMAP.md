@@ -97,10 +97,69 @@ once, after C25's definition of done holds.
 - **C23** decides whether one household's failure stays its own. A missed
   `continue` there turns one broken Tado link into nobody getting a digest.
 
+## Phase 2 — household settings
+
+The contract is SPEC §18, with the edits it caused in §1, §3 to §13, §15 and §17.
+
+| Card | Scope | Deps |
+|---|---|---|
+| [C27](tasks/C27-settings-store.md) | settings and target nouns, migration `0008`, their repositories, climate days in a zone | — |
+| [C28](tasks/C28-settings-care-zone.md) | the engine dates events in the household's timezone | — |
+| [C29](tasks/C29-settings-weather.md) | weather by location instead of one configured place | C27 |
+| [C30](tasks/C30-settings-notify.md) | each household's messages go to its own webhook | C27 |
+| [C31](tasks/C31-settings-scheduler.md) | the tick runs each household on its own clock and location | C27, C28, C29, C30 |
+| [C32](tasks/C32-settings-web.md) | the settings page; every date on a page in the household's timezone | C27, C28, C29, C30 |
+| [C33](tasks/C33-settings-wiring.md) | seeds, `cmd`, chart, and the proof with two households | C31, C32 |
+
+### Waves
+
+1. **C27 and C28.** One owns `internal/domain` and `internal/store`, the other
+   `internal/care`.
+2. **C29 and C30.** One owns `internal/weather`, the other `internal/notify`.
+3. **C31 and C32.** One owns `internal/scheduler`, the other `internal/web`.
+4. **C33 alone.** It turns the tree green and holds the phase's proof.
+
+As in phase 1, all of it lands on one branch. The tree is red from wave 1 until C33, and the
+branch merges to `main` once, after C33's definition of done holds.
+
+### Where the risk is
+
+- **C28** fixes a fault that is already there. The engine reads an event's date in the
+  process's zone, UTC in the image, instead of the household's (SPEC §6). Near Greenwich
+  that is wrong for an hour around midnight in summer; in Los Angeles it is wrong for every
+  evening watering, and in Auckland for every morning one. Until it is fixed, a second
+  timezone cannot get a correct digest however well the scheduler does its part.
+- **C30** makes the server call a URL that a person typed. SPEC §10.3's check is what stops
+  that from being a way into the cluster's network.
+- **C33** moves live settings from the environment to the database. Get the import wrong
+  and the morning digest is late, silent or in the wrong channel. The upgrade adds two
+  tables and changes no existing row, so the previous image still runs against the
+  migrated database, as long as the seeds are still in the deployment.
+
+### Design calls
+
+Made while writing the cards on 2026-12-22, and open to being overruled before the card
+named is started.
+
+| # | Call | Instead of | Card |
+|---|---|---|---|
+| 1 | The five old variables seed the default household once, then are ignored | dropping them and entering the settings by hand after the upgrade, or letting them override the database | C27, C33 |
+| 2 | The webhook is stored as plain text in Postgres, as Tado tokens are | encrypting it with a key the operator supplies. Worth deciding for both together, before sign-up | C27 |
+| 3 | A notification target is a Discord webhook and nothing else | a general "channel" model now; phase 7 adds push and will know what it needs | C27, C30 |
+| 4 | Weather days follow the location's timezone, not the household's | keying the cache by timezone as well, which orphans the existing weather history | C29 |
+| 5 | A location is typed as latitude and longitude, and stored to about 110 m | a city search, which suits the new client better (phase 6) | C32 |
+| 6 | A household with no webhook records nothing | recording a skipped digest, which would stop a webhook added at noon from getting that day's digest | C30 |
+| 7 | The digest hour stays a whole hour | hour and minute | C27 |
+| 8 | The failed-digest banner stays unwired (`investigation.md`) | wiring it here. It matters more once strangers paste their own webhooks, so it should be done before sign-up | — |
+
 ## Open decisions
 
 - **Where production runs.** Not the homelab cluster, which stays as staging. Needed by
   phase 8.
+- **Which weather plan.** Open-Meteo's free API is for non-commercial use and allows 10,000
+  calls a day. A 23-day request counts as about 1.6 calls, so hourly refreshes reach that
+  at roughly 250 distinct locations. Whether a hosted service may use it at all has to be
+  settled by phase 8.
 - **Licence.** The repository is public and has no licence file. Needed before anyone
   else is invited to run or contribute to it.
 - **What drafting costs.** Every draft spends the operator's OpenAI budget. Phase 5 adds
