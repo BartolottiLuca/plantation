@@ -6,7 +6,7 @@ is done, and [PLAN.md](PLAN.md) records how C01–C19 were assembled.
 
 ## Decisions
 
-Made on 2026-12-15. Each one is settled until someone amends this section.
+Made on 2026-12-15 unless dated. Each one is settled until someone amends this section.
 
 - **Hosted service first.** Many households on one deployment. Self-hosting stays
   possible as the same code with one household and sign-up closed.
@@ -17,6 +17,15 @@ Made on 2026-12-15. Each one is settled until someone amends this section.
 - **The name is Sillgrove** (SPEC §1). On 2026-12-15 no app, company or trade mark of
   that name was found in the App Store, Google Play, the USPTO register, TMview or
   Companies House. That is a search, not legal clearance, and no domain is registered.
+- **Indoor climate has one way in, not a connector per system** (2026-12-21). A room's
+  temperature and humidity come from a manual preset by default (phase 5), or from
+  readings the household posts to an ingest endpoint (phase 4). That endpoint is how
+  Home Assistant is supported, and through it every thermostat and sensor it can read.
+  Tado stays the only direct connector, offered to every household as experimental: it
+  reads Tado X alone, through an undocumented endpoint (SPEC §10.2), and each sample
+  counts against that household's own daily request quota at Tado. HomeKit and Matter
+  are not integrated, because they are local to a home and a hosted server cannot reach
+  them. Another vendor is added on demand, and only where it has an official cloud API.
 
 ## Phases
 
@@ -25,7 +34,7 @@ Made on 2026-12-15. Each one is settled until someone amends this section.
 | 1 | Households | Data is scoped to a household; the scheduler serves every household | The live data sits in the default household and the app behaves as before |
 | 2 | Settings in the database | Timezone, digest hour, location and notification target move from §12's variables to per-household rows | Two households in different timezones each get a correct digest in their own channel |
 | 3 | Sign-in | Google and magic-link sign-in, sessions, sign-up, inviting a partner; household-private species, with writes to the shared catalog restricted to the operator; row-level security behind the store's scoping | A stranger signs up, sees only their own data, and adds a plant whose species the shared catalog lacks |
-| 4 | API v1 | Schedule, plants, species, care events, task controls and settings as JSON under an OpenAPI spec; care events take a client-generated id so retries are safe | The current UI could be rebuilt from the API alone |
+| 4 | API v1 | Schedule, plants, species, care events, task controls and settings as JSON under an OpenAPI spec; care events take a client-generated id so retries are safe; a household gets its own rooms, each with a climate source, and an ingest endpoint takes posted readings under a household token | The current UI could be rebuilt from the API alone, and a script posting readings sets a room's climate |
 | 5 | Usable without Tado | Manual room presets as the default indoor climate; a curated seed catalog; a drafting quota per household | A new household adds its first plant in two minutes with no Tado and no drafting |
 | 6 | Web client | The Expo app built for web, to parity with the templates, which are then deleted; the repository is restructured and code identifiers take the new name | The web build is the one in daily use |
 | 7 | Android | Push notifications with a "Watered" action, an offline queue for care events, a due-today widget | A closed test is running on Google Play |
@@ -40,6 +49,11 @@ to the shared catalog are the operator's, a household whose species is missing c
 otherwise add that plant. And private species change what identifies a species, which
 today is a global slug that `plants.species_slug` references; phase 4 publishes that
 identifier, so it has to be settled first.
+
+Rooms are in phase 4, ahead of the presets, for the same reason. A plant names its room
+by a Tado room id today (`plants.tado_room_id`), and phase 4 publishes how a plant names
+its room. So phase 4 gives a household its own rooms, each fed by Tado or by posted
+readings, and phase 5 adds the preset as a third source and makes it the default.
 
 ## Phase 1 — households
 
@@ -87,9 +101,6 @@ once, after C25's definition of done holds.
 
 - **Where production runs.** Not the homelab cluster, which stays as staging. Needed by
   phase 8.
-- **Tado for other households.** The integration uses Tado's public device-flow client
-  id and an undocumented endpoint (SPEC §10.2). Decide before phase 3 whether linking is
-  offered beyond the default household.
 - **Licence.** The repository is public and has no licence file. Needed before anyone
   else is invited to run or contribute to it.
 - **What drafting costs.** Every draft spends the operator's OpenAI budget. Phase 5 adds
