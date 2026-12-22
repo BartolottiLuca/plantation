@@ -1,10 +1,11 @@
 {{define "title"}}Household · Settings · Sillgrove{{end}}
 {{define "content"}}
 <h1>Household</h1>
-{{template "settings-links" "household"}}
+{{template "settings-links" .}}
 {{if .Saved}}<p class="ok" role="status">Saved.</p>{{end}}
 
 <form class="plant-form" method="post" action="/settings/household">
+  {{template "household-field" .}}
   <label for="timezone">Timezone
     <input id="timezone" name="timezone" type="text" required maxlength="100" value="{{.Form.Timezone}}" placeholder="Europe/Rome" autocomplete="off" autocapitalize="off" spellcheck="false">
     {{with fieldErr .Form.Errors "timezone"}}<span class="error">{{.}}</span>{{else}}<span class="meta">A name such as Europe/Rome or America/New_York. It decides which day it is for your plants.</span>{{end}}
@@ -42,6 +43,7 @@
   <p>No webhook is set, so this household gets no digest and no alerts.</p>
   {{end}}
   <form class="plant-form" method="post" action="/settings/household/webhook">
+    {{template "household-field" .}}
     <label for="webhook">{{if .HasWebhook}}Replace it with{{else}}Webhook URL{{end}}
       <input id="webhook" name="webhook" type="text" required maxlength="500" autocomplete="off" autocapitalize="off" spellcheck="false">
       {{with .WebhookError}}<span class="error">{{.}}</span>{{else}}<span class="meta">In Discord: channel settings, Integrations, Webhooks, Copy Webhook URL.</span>{{end}}
@@ -50,6 +52,7 @@
   </form>
   {{if .HasWebhook}}
   <form class="danger" method="post" action="/settings/household/webhook/delete">
+    {{template "household-field" .}}
     <button type="submit">Remove webhook</button>
   </form>
   {{end}}

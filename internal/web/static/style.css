@@ -258,7 +258,31 @@ button,
   margin-bottom: 0.5rem;
 }
 
+.event p {
+  flex: 1 1 14rem;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.event .meta {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
 .event button {
+  background: transparent;
+  color: var(--ink);
+  border: 1px solid var(--line);
+}
+
+.event button.accept {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.plain button {
+  width: 100%;
+  margin-bottom: 0.75rem;
   background: transparent;
   color: var(--ink);
   border: 1px solid var(--line);
@@ -280,6 +304,7 @@ form.danger button {
 }
 
 .plant-form input[type="text"],
+.plant-form input[type="email"],
 .plant-form input[type="number"],
 .plant-form select {
   display: block;
@@ -309,6 +334,17 @@ form.danger button {
 
 .plant-form input[readonly] {
   color: var(--muted);
+}
+
+/* A fieldset only so that one attribute disables every field in it. */
+.plant-form fieldset.read-only {
+  border: 0;
+  padding: 0;
+}
+
+.read-only :disabled {
+  color: var(--ink);
+  opacity: 1;
 }
 
 .plant-form .meta {
@@ -404,6 +440,17 @@ button.link {
   align-items: center;
   font-weight: 700;
   cursor: pointer;
+}
+
+.sign-in > form > button {
+  width: 100%;
+  margin-bottom: 1rem;
+}
+
+.or {
+  margin: 0 0 1rem;
+  text-align: center;
+  color: var(--muted);
 }
 
 .plant-form > button[type="submit"] {

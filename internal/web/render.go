@@ -20,6 +20,7 @@ var staticFS embed.FS
 func parsePages() map[string]*template.Template {
 	names := []string{
 		"dashboard.html", "plants.html", "detail.html", "form.html", "settings_household.html", "settings_tado.html", "settings_diagnostics.html",
+		"settings_people.html", "settings_account.html", "sign_in.html", "sign_in_link.html", "welcome.html",
 		"species_list.html", "species_ask.html", "species_form.html", "species_drafting.html",
 	}
 	out := make(map[string]*template.Template, len(names))
@@ -59,13 +60,30 @@ func checkedAttr(got, want string) string {
 type page struct {
 	DigestFailed bool
 	Nav          string
+	Tab          string // which of the settings pages this is
+	// HouseholdID goes into every form that creates something or changes a
+	// setting, so that write can tell it was rendered for another (SPEC §19).
+	HouseholdID string
+	// SignIn is whether this deployment has accounts.
+	SignIn bool
+	// Bare leaves out the navigation, for somebody with no household.
+	Bare bool
 	// StaticQuery busts Cloudflare's default cache of .css/.js: those are keyed
 	// by path, so a new image serving the same /static/style.css stays beige.
 	StaticQuery string
 }
 
 func (s *Server) page(r *http.Request, hh domain.Household, nav string) page {
-	return page{Nav: nav, DigestFailed: s.digestFailed(r.Context(), hh), StaticQuery: Version}
+	return page{
+		Nav: nav, HouseholdID: hh.ID.String(), SignIn: s.Identity != nil,
+		DigestFailed: s.digestFailed(r.Context(), hh), StaticQuery: Version,
+	}
+}
+
+func (s *Server) settingsPage(r *http.Request, hh domain.Household, tab string) page {
+	p := s.page(r, hh, "settings")
+	p.Tab = tab
+	return p
 }
 
 func (s *Server) render(w http.ResponseWriter, status int, name string, data any) {
@@ -77,6 +95,10 @@ func (s *Server) render(w http.ResponseWriter, status int, name string, data any
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
+	if s.Identity != nil {
+		// Going back after signing out must not show the page again.
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	w.WriteHeader(status)
 	if err := t.ExecuteTemplate(w, "layout", data); err != nil {
 		slog.Error("executing template", "page", name, "err", err)

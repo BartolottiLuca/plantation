@@ -1,7 +1,7 @@
 {{define "title"}}Tado · Settings · Sillgrove{{end}}
 {{define "content"}}
 <h1>Tado</h1>
-{{template "settings-links" "tado"}}
+{{template "settings-links" .}}
 {{template "tado-status" .}}
 {{end}}
 
@@ -47,6 +47,7 @@
     {{if not .Flow.Poll}}
     <form class="plant-form" method="post" action="/settings/tado"
           hx-post="/settings/tado" hx-target="#tado-flow" hx-swap="outerHTML">
+      {{template "household-field" .}}
       <button type="submit">{{if eq .State "needs_reauth"}}Re-link Tado{{else if eq .State "linked"}}Link again{{else}}Link Tado{{end}}</button>
     </form>
     {{end}}

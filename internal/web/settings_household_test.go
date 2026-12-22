@@ -24,7 +24,7 @@ func householdUI(t *testing.T, extra func(*memDB, *Server)) (memHouseholds, memT
 	households := memHouseholds{hhA: testHouseholdSettings(), hhB: testHouseholdSettings()}
 	targets := memTargets{}
 	_, db, mux := testUI(t, func(db *memDB, s *Server) {
-		s.Settings, s.Targets, s.Household = households, targets, households.resolve
+		s.Settings, s.Targets, s.Actor = households, targets, households.resolve
 		s.Notifier = fakeNotifier{}
 		if extra != nil {
 			extra(db, s)
@@ -194,7 +194,7 @@ func TestEachHouseholdReadsItsOwnDate(t *testing.T) {
 		households[hh] = settings
 
 		p := mustCreateIn(t, db, hh, domain.Plant{
-			Name: "Fern", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor, PotDiameterCM: 18, FExposure: 1, Active: true,
+			Name: "Fern", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor, PotDiameterCM: 18, FExposure: 1, Active: true,
 		})
 		// Due seven days after 10 September, in either zone.
 		watered := time.Date(2026, time.September, 10, 12, 0, 0, 0, zone)

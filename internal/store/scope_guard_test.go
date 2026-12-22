@@ -14,7 +14,8 @@ import (
 // amendment to that section.
 var (
 	sharedRepos = map[string]bool{
-		"SpeciesRepo": true,
+		"SessionRepo": true,
+		"UserRepo":    true,
 		"WeatherRepo": true,
 	}
 	sharedMethods = map[string]bool{
@@ -23,6 +24,8 @@ var (
 		"HouseholdRepo.List":           true,
 		"NotificationRepo.StaleClaims": true,
 		"RetentionRepo.PurgeOlderThan": true,
+		"SpeciesRepo.CreateShared":     true,
+		"SpeciesRepo.UpdateShared":     true,
 	}
 )
 
@@ -40,17 +43,9 @@ func (m repoMethod) shared() bool { return sharedRepos[m.repo] || sharedMethods[
 // so a repository added later is covered without anyone remembering to list it.
 func repoMethods(t *testing.T) []repoMethod {
 	t.Helper()
-	entries, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatalf("reading package dir: %v", err)
-	}
 	fset := token.NewFileSet()
 	var out []repoMethod
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
+	for _, name := range sourceFiles(t) {
 		f, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
 		if err != nil {
 			t.Fatalf("parsing %s: %v", name, err)
@@ -76,6 +71,21 @@ func repoMethods(t *testing.T) []repoMethod {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].name() < out[j].name() })
+	return out
+}
+
+func sourceFiles(t *testing.T) []string {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("reading package dir: %v", err)
+	}
+	var out []string
+	for _, e := range entries {
+		if name := e.Name(); strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+			out = append(out, name)
+		}
+	}
 	return out
 }
 

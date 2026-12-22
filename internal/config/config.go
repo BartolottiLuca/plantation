@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/BartolottiLuca/plantation/internal/identity"
 )
 
 type Config struct {
@@ -28,6 +31,28 @@ type Config struct {
 	// OpenAIModel overrides the drafter's default model; empty means the default.
 	OpenAIModel string
 	LogLevel    slog.Level
+	SignIn      SignIn
+}
+
+// SignIn is SPEC §19. While it is not Enabled the rest may be incomplete.
+type SignIn struct {
+	Enabled bool
+	// Operator is as identity.ParseEmail returns it. Never logged.
+	Operator   string
+	SignUpOpen bool
+	// GoogleClientID and GoogleClientSecret are both set or both empty. The secret
+	// is never logged.
+	GoogleClientID, GoogleClientSecret string
+	SMTP                               SMTP
+}
+
+// SMTP is unset when Host is empty.
+type SMTP struct {
+	Host string
+	Port int
+	// Username and Password are both set or both empty. The password is never logged.
+	Username, Password string
+	From               string
 }
 
 // Seeds give the default household its settings when it has none yet (SPEC §18).
@@ -92,7 +117,101 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
+	cfg.SignIn, err = loadSignIn()
+	if err != nil {
+		return Config{}, err
+	}
+	if cfg.SignIn.Enabled {
+		if err := cfg.checkSignIn(); err != nil {
+			return Config{}, err
+		}
+	}
 	return cfg, nil
+}
+
+// loadSignIn refuses only what could never be right, so that an unfinished setup
+// cannot stop an app whose sign-in is still off (SPEC §12).
+func loadSignIn() (SignIn, error) {
+	var s SignIn
+	var err error
+	if s.Enabled, err = envBool("PLANTATION_SIGN_IN_ENABLED", false); err != nil {
+		return SignIn{}, err
+	}
+	if s.SignUpOpen, err = envBool("PLANTATION_SIGN_UP_OPEN", false); err != nil {
+		return SignIn{}, err
+	}
+	if s.Operator, err = envEmail("PLANTATION_OPERATOR_EMAIL"); err != nil {
+		return SignIn{}, err
+	}
+	s.GoogleClientID = strings.TrimSpace(os.Getenv("PLANTATION_GOOGLE_CLIENT_ID"))
+	s.GoogleClientSecret = strings.TrimSpace(os.Getenv("PLANTATION_GOOGLE_CLIENT_SECRET"))
+
+	s.SMTP.Host = strings.TrimSpace(os.Getenv("PLANTATION_SMTP_HOST"))
+	if h := s.SMTP.Host; h != "" && !hostname.MatchString(h) && net.ParseIP(h) == nil {
+		return SignIn{}, errors.New("PLANTATION_SMTP_HOST must be a host name alone, with no scheme and no port")
+	}
+	if s.SMTP.Port, err = envInt("PLANTATION_SMTP_PORT", 587, 1, 65535); err != nil {
+		return SignIn{}, err
+	}
+	s.SMTP.Username = strings.TrimSpace(os.Getenv("PLANTATION_SMTP_USERNAME"))
+	s.SMTP.Password = strings.TrimSpace(os.Getenv("PLANTATION_SMTP_PASSWORD"))
+	if s.SMTP.From, err = envEmail("PLANTATION_SMTP_FROM"); err != nil {
+		return SignIn{}, err
+	}
+	return s, nil
+}
+
+// checkSignIn is what sign-in requires once it is on.
+func (cfg Config) checkSignIn() error {
+	s := cfg.SignIn
+	needs := func(missing, because string) error {
+		return fmt.Errorf("%s is required when %s", missing, because)
+	}
+	switch m := s.SMTP; {
+	case s.Operator == "":
+		return needs("PLANTATION_OPERATOR_EMAIL", "PLANTATION_SIGN_IN_ENABLED is true")
+	case s.GoogleClientID == "" && s.GoogleClientSecret != "":
+		return needs("PLANTATION_GOOGLE_CLIENT_ID", "PLANTATION_GOOGLE_CLIENT_SECRET is set")
+	case s.GoogleClientID != "" && s.GoogleClientSecret == "":
+		return needs("PLANTATION_GOOGLE_CLIENT_SECRET", "PLANTATION_GOOGLE_CLIENT_ID is set")
+	case m.Host == "" && (m.Username != "" || m.Password != "" || m.From != ""):
+		return needs("PLANTATION_SMTP_HOST", "another PLANTATION_SMTP_ variable is set")
+	case m.Host != "" && m.From == "":
+		return needs("PLANTATION_SMTP_FROM", "PLANTATION_SMTP_HOST is set")
+	case m.Username == "" && m.Password != "":
+		return needs("PLANTATION_SMTP_USERNAME", "PLANTATION_SMTP_PASSWORD is set")
+	case m.Username != "" && m.Password == "":
+		return needs("PLANTATION_SMTP_PASSWORD", "PLANTATION_SMTP_USERNAME is set")
+	case m.Host == "" && s.GoogleClientID == "":
+		return errors.New("PLANTATION_SIGN_IN_ENABLED is true but there is no way to sign in: set PLANTATION_SMTP_HOST or PLANTATION_GOOGLE_CLIENT_ID")
+	case cfg.WriteToken != "":
+		return errors.New("PLANTATION_WRITE_TOKEN cannot be set when PLANTATION_SIGN_IN_ENABLED is true: a browser cannot send it")
+	}
+	u, err := url.Parse(cfg.BaseURL)
+	if err != nil || (u.Scheme != "https" && (u.Scheme != "http" || !isLocalhost(u.Hostname()))) {
+		return errors.New("PLANTATION_BASE_URL must be https when PLANTATION_SIGN_IN_ENABLED is true, except on localhost")
+	}
+	return nil
+}
+
+func isLocalhost(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+var hostname = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$`)
+
+// envEmail returns "" when key is unset. Its error leaves the value out: it is
+// how to reach somebody.
+func envEmail(key string) (string, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return "", nil
+	}
+	email, err := identity.ParseEmail(raw)
+	if err != nil {
+		return "", fmt.Errorf("%s must be one bare email address", key)
+	}
+	return email, nil
 }
 
 func loadSeeds() (Seeds, error) {

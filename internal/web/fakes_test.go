@@ -34,11 +34,12 @@ func headerHouseholdID(r *http.Request) (domain.HouseholdID, error) {
 	return domain.HouseholdID(id), nil
 }
 
-// headerHousehold gives every household the same settings; tests about
-// settings use memHouseholds.
-func headerHousehold(r *http.Request) (domain.Household, error) {
+// headerActor is the operator, as while sign-in is off, in whichever household
+// the header names. It gives each the same settings; tests about settings use
+// memHouseholds.
+func headerActor(r *http.Request) (Actor, error) {
 	id, err := headerHouseholdID(r)
-	return domain.Household{ID: id, Settings: testHouseholdSettings()}, err
+	return Actor{Household: domain.Household{ID: id, Settings: testHouseholdSettings()}, Operator: true}, err
 }
 
 func testHouseholdSettings() domain.HouseholdSettings {
@@ -48,9 +49,9 @@ func testHouseholdSettings() domain.HouseholdSettings {
 // memHouseholds is both the settings repo and the resolver that reads it back.
 type memHouseholds map[domain.HouseholdID]domain.HouseholdSettings
 
-func (m memHouseholds) resolve(r *http.Request) (domain.Household, error) {
+func (m memHouseholds) resolve(r *http.Request) (Actor, error) {
 	id, err := headerHouseholdID(r)
-	return domain.Household{ID: id, Settings: m[id]}, err
+	return Actor{Household: domain.Household{ID: id, Settings: m[id]}, Operator: true}, err
 }
 
 func (m memHouseholds) UpdateSettings(_ context.Context, hh domain.HouseholdID, s domain.HouseholdSettings) error {
@@ -84,9 +85,10 @@ func as(hh domain.HouseholdID) http.Header {
 // memDB scopes like internal/store: another household's rows are ErrNotFound
 // to single reads and writes, and dropped from lists.
 type memDB struct {
-	mu      sync.Mutex
-	plants  map[uuid.UUID]domain.Plant
-	owner   map[uuid.UUID]domain.HouseholdID
+	mu     sync.Mutex
+	plants map[uuid.UUID]domain.Plant
+	owner  map[uuid.UUID]domain.HouseholdID
+	// species is by speciesKey, so a shared one is under its slug.
 	species map[string]domain.Species
 	events  []domain.CareEvent
 	nextEv  int64
@@ -102,10 +104,43 @@ func newMem(clock care.Clock) *memDB {
 	}
 }
 
-func (m *memDB) addSpecies(s domain.Species) {
+func speciesKey(hh *domain.HouseholdID, slug string) string {
+	if hh == nil {
+		return slug
+	}
+	return hh.String() + "/" + slug
+}
+
+// speciesID is the id memDB gives the species under a key, so that a test can
+// name one before it is created.
+func speciesID(key string) uuid.UUID {
+	return uuid.NewSHA1(uuid.Nil, []byte(key))
+}
+
+func (m *memDB) addSpecies(s domain.Species) domain.Species {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.species[s.Slug] = s
+	return m.addSpeciesLocked(s)
+}
+
+func (m *memDB) addSpeciesLocked(s domain.Species) domain.Species {
+	key := speciesKey(s.HouseholdID, s.Slug)
+	s.ID = speciesID(key)
+	m.species[key] = s
+	return s
+}
+
+func visible(hh domain.HouseholdID, s domain.Species) bool {
+	return s.HouseholdID == nil || *s.HouseholdID == hh
+}
+
+func (m *memDB) speciesLocked(hh domain.HouseholdID, id uuid.UUID) (domain.Species, bool) {
+	for _, s := range m.species {
+		if s.ID == id && visible(hh, s) {
+			return s, true
+		}
+	}
+	return domain.Species{}, false
 }
 
 func (m *memDB) ownsLocked(hh domain.HouseholdID, plantID uuid.UUID) bool {
@@ -169,7 +204,7 @@ func (m *memDB) List(_ context.Context, hh domain.HouseholdID) ([]store.PlantWit
 		if !m.ownsLocked(hh, id) {
 			continue
 		}
-		sp, ok := m.species[p.SpeciesSlug]
+		sp, ok := m.speciesLocked(hh, p.SpeciesID)
 		if !ok {
 			continue
 		}
@@ -186,51 +221,85 @@ func (m *memDB) List(_ context.Context, hh domain.HouseholdID) ([]store.PlantWit
 
 type memSpecies struct{ db *memDB }
 
-func (m memSpecies) List(context.Context) ([]domain.Species, error) {
+func (m memSpecies) List(_ context.Context, hh domain.HouseholdID) ([]domain.Species, error) {
 	m.db.mu.Lock()
 	defer m.db.mu.Unlock()
 	out := make([]domain.Species, 0, len(m.db.species))
 	for _, s := range m.db.species {
-		out = append(out, s)
+		if visible(hh, s) {
+			out = append(out, s)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
 	return out, nil
 }
 
-func (m memSpecies) Create(_ context.Context, s domain.Species) error {
+func (m memSpecies) Create(_ context.Context, hh domain.HouseholdID, s domain.Species) (domain.Species, error) {
+	return m.create(&hh, s)
+}
+
+func (m memSpecies) CreateShared(_ context.Context, s domain.Species) (domain.Species, error) {
+	return m.create(nil, s)
+}
+
+func (m memSpecies) create(owner *domain.HouseholdID, s domain.Species) (domain.Species, error) {
 	m.db.mu.Lock()
 	defer m.db.mu.Unlock()
-	if _, ok := m.db.species[s.Slug]; ok {
-		return store.ErrConflict
+	_, shared := m.db.species[s.Slug]
+	_, own := m.db.species[speciesKey(owner, s.Slug)]
+	if shared || own {
+		return domain.Species{}, store.ErrConflict
 	}
 	if s.Origin == "" {
 		s.Origin = domain.OriginManual
 	}
-	m.db.species[s.Slug] = s
-	return nil
+	s.HouseholdID = owner
+	return m.db.addSpeciesLocked(s), nil
 }
 
-func (m memSpecies) Update(_ context.Context, s domain.Species) error {
+func (m memSpecies) Update(_ context.Context, hh domain.HouseholdID, s domain.Species) error {
+	return m.update(&hh, s)
+}
+
+func (m memSpecies) UpdateShared(_ context.Context, s domain.Species) error {
+	return m.update(nil, s)
+}
+
+func (m memSpecies) update(owner *domain.HouseholdID, s domain.Species) error {
 	m.db.mu.Lock()
 	defer m.db.mu.Unlock()
-	old, ok := m.db.species[s.Slug]
-	if !ok {
-		return store.ErrNotFound
+	for key, old := range m.db.species {
+		if old.ID != s.ID || key != speciesKey(owner, old.Slug) {
+			continue
+		}
+		// Mirror the real repo: an edit never rewrites identity or provenance.
+		s.HouseholdID, s.Slug = old.HouseholdID, old.Slug
+		s.Origin, s.AIModel, s.AIDraftedAt = old.Origin, old.AIModel, old.AIDraftedAt
+		m.db.species[key] = s
+		return nil
 	}
-	// Mirror the real repo: an edit never rewrites provenance.
-	s.Origin, s.AIModel, s.AIDraftedAt = old.Origin, old.AIModel, old.AIDraftedAt
-	m.db.species[s.Slug] = s
-	return nil
+	return store.ErrNotFound
 }
 
-func (m memSpecies) Get(_ context.Context, slug string) (domain.Species, error) {
+func (m memSpecies) Get(_ context.Context, hh domain.HouseholdID, id uuid.UUID) (domain.Species, error) {
 	m.db.mu.Lock()
 	defer m.db.mu.Unlock()
-	s, ok := m.db.species[slug]
+	s, ok := m.db.speciesLocked(hh, id)
 	if !ok {
 		return domain.Species{}, store.ErrNotFound
 	}
 	return s, nil
+}
+
+func (m memSpecies) FindBySlug(_ context.Context, hh domain.HouseholdID, slug string) (domain.Species, error) {
+	m.db.mu.Lock()
+	defer m.db.mu.Unlock()
+	for _, key := range []string{speciesKey(&hh, slug), slug} {
+		if s, ok := m.db.species[key]; ok {
+			return s, nil
+		}
+	}
+	return domain.Species{}, store.ErrNotFound
 }
 
 func (m *memDB) Add(_ context.Context, hh domain.HouseholdID, e domain.CareEvent) (domain.CareEvent, error) {
