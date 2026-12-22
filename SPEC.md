@@ -18,10 +18,11 @@ driven by room temperature and humidity from a Tado X thermostat.
 It is becoming a hosted service: many households on one deployment, each seeing only its
 own plants, with a web client and an Android app over a JSON API. ROADMAP.md orders that
 work into phases. **A phase is contract only once this document describes it.** Today
-that is phase 1, households (§17), and phase 2, household settings (§18): data is scoped
-to a household, each household has its own timezone, digest hour, location and
-notification target, and every request still acts as one household — the default one —
-with no sign-in of its own (§14).
+that is phase 1, households (§17), phase 2, household settings (§18), and phase 3, accounts
+(§19): data is scoped to a household, each household has its own settings, and a person
+signs in to reach the households they belong to. Sign-in is a switch the operator turns on.
+While it is off, every request acts as the default household, and something else has to
+stand in front of the app (§14).
 
 ### Name
 
@@ -46,11 +47,11 @@ namespace. Documents that record past work keep the name they were written under
 Planned in ROADMAP.md and absent from this contract until their phase is carded. A card
 builds one of these only when the card names it.
 
-- Accounts, sign-in and roles (phase 3).
-- Row-level security as a second line behind §17's scoping (phase 3).
+- Sign-up open to anyone (phase 8). The switch exists (§12) and is off by default.
+- Deleting an account or a household, and exporting its data (phase 8).
+- Roles within a household: its members are equals (§19).
 - A JSON API (phase 4) and the clients built on it (phases 6 and 7). Until then the web
   UI in §11 is the only client and must work at phone width.
-- Household-private species (phase 3). Until then the catalog is shared (§17).
 
 ## 2. Module, layout, package ownership
 
@@ -60,7 +61,7 @@ Module path: `github.com/OWNER/plantation`. `OWNER` is substituted once, in C01,
 ```
 cmd/plantation/main.go        wiring, subcommands, graceful shutdown
 internal/config               env → typed Config, validated at boot
-internal/domain               Household, Plant, Species, CareEvent, TaskKind, Location, Date
+internal/domain               Household, User, Plant, Species, CareEvent, TaskKind, Location, Date
 internal/care                 the scheduling engine — pure, stdlib only
 internal/catalog              what a valid species is: ranges, task vocabulary, physics check
 internal/store                pgxpool, embedded migrations, repositories
@@ -68,6 +69,8 @@ internal/weather              WeatherProvider + openmeteo client + cache repo
 internal/climate              IndoorClimateProvider + tado auth and rooms
 internal/notify               Notifier + discord client + outbox
 internal/species              Drafter + OpenAI client: drafts a species record (§16)
+internal/identity             sign-in: Google, emailed links, sessions, who may sign in (§19)
+internal/limit                an in-memory rate limit per key
 internal/web                  handlers, templates, embedded static assets
 internal/scheduler            the single ticker loop
 deploy/chart                  Helm chart
@@ -90,6 +93,8 @@ when a task is due.
   library. `internal/species` may import those plus `internal/catalog`; it must not import
   `store` or `web`.
 - Providers (`weather`, `climate`, `notify`) must not import each other.
+- `internal/identity` must not import `web` or any provider, and knows nothing of cookies or
+  pages. `internal/limit` imports only the standard library.
 - Only `cmd/plantation` may construct concrete implementations. Everything else takes
   interfaces.
 
@@ -136,7 +141,7 @@ type HouseholdID uuid.UUID
 func (h HouseholdID) String() string
 
 // DefaultHouseholdID is the household migration 0006 creates and gives every
-// existing row to. Until sign-in exists, every request acts as it (§17).
+// existing row to. While sign-in is off, every request acts as it (§17).
 var DefaultHouseholdID = HouseholdID(uuid.MustParse("00000000-0000-0000-0000-000000000001"))
 
 type Household struct {
@@ -163,8 +168,23 @@ type Coordinates struct {
 
 func (c Coordinates) Key() string  // "%.3f,%.3f", the key of weather_daily (§5)
 
+// UserID is its own type for the same reason HouseholdID is.
+type UserID uuid.UUID
+
+func (u UserID) String() string
+
+// User is an email address somebody has proved is theirs (§19). The address is
+// personal data and is never logged (§13).
+type User struct {
+    ID        UserID
+    Email     string        // lower case
+    CreatedAt time.Time
+}
+
 type Species struct {
-    Slug             string          // stable identity, e.g. "monstera-deliciosa"
+    ID               uuid.UUID       // identity: what a plant references, and what a URL names
+    HouseholdID      *HouseholdID    // nil: in the shared catalog; else private to that household
+    Slug             string          // e.g. "monstera-deliciosa"; unique within its scope (§17)
     CommonName       string
     ScientificName   string
     Description      string          // a paragraph on the plant
@@ -190,8 +210,8 @@ type Species struct {
 // same Kind — lavender wants a hard prune in spring and a light trim after
 // flowering — which is why tasks are keyed by Slug rather than by Kind.
 //
-// Slug is a permanent identity within the species, exactly as the species slug
-// is: renaming it orphans every care event referencing it. Unique per species,
+// Slug is a permanent identity within the species: renaming it orphans every care
+// event referencing it. Unique per species,
 // not globally, so two species may both have `feed`.
 //
 // A species describes the species, never one plant: where a plant lives is
@@ -210,7 +230,7 @@ type SpeciesTask struct {
 type Plant struct {
     ID              uuid.UUID
     Name            string
-    SpeciesSlug     string
+    SpeciesID       uuid.UUID
     Location        Location
     Place           string           // "living room windowsill", "front bed"
     TadoRoomID      *string
@@ -338,7 +358,7 @@ assertions live next to each.
 
 ## 5. Database
 
-PostgreSQL, provisioned by CloudNativePG. Migrations are embedded SQL under
+PostgreSQL 15 or newer, provisioned by CloudNativePG. Migrations are embedded SQL under
 `internal/store/migrations/`, applied at startup inside `pg_advisory_lock`. Boot tolerates
 an absent database: retry connecting with backoff rather than exiting, because ArgoCD
 brings the Deployment up independently of the CNPG cluster being ready.
@@ -367,7 +387,9 @@ CREATE TABLE notification_targets (
 );
 
 CREATE TABLE species (
-  slug                text PRIMARY KEY,
+  id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  household_id        uuid REFERENCES households(id),   -- NULL: the shared catalog
+  slug                text NOT NULL,
   common_name         text NOT NULL,
   scientific_name     text NOT NULL DEFAULT '',
   description         text NOT NULL DEFAULT '',
@@ -386,11 +408,12 @@ CREATE TABLE species (
   origin              text NOT NULL DEFAULT 'manual' CHECK (origin IN ('ai','manual')),
   ai_model            text,
   ai_drafted_at       timestamptz,
-  updated_at          timestamptz NOT NULL DEFAULT now()
+  updated_at          timestamptz NOT NULL DEFAULT now(),
+  UNIQUE NULLS NOT DISTINCT (household_id, slug)
 );
 
 CREATE TABLE species_tasks (
-  species_slug  text NOT NULL REFERENCES species(slug) ON DELETE CASCADE,
+  species_id    uuid NOT NULL REFERENCES species(id) ON DELETE CASCADE,
   slug          text NOT NULL,
   kind          text NOT NULL,
   label         text NOT NULL,
@@ -398,14 +421,14 @@ CREATE TABLE species_tasks (
   active_months int[] NOT NULL DEFAULT '{}',
   sort_order    int  NOT NULL DEFAULT 0,
   only_in       text CHECK (only_in IN ('indoor','outdoor')),  -- NULL: applies anywhere
-  PRIMARY KEY (species_slug, slug)
+  PRIMARY KEY (species_id, slug)
 );
 
 CREATE TABLE plants (
   id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   household_id     uuid NOT NULL REFERENCES households(id),
   name             text NOT NULL,
-  species_slug     text NOT NULL REFERENCES species(slug),
+  species_id       uuid NOT NULL REFERENCES species(id),
   location         text NOT NULL CHECK (location IN ('indoor','outdoor')),
   place            text NOT NULL DEFAULT '',
   tado_room_id     text,
@@ -499,7 +522,53 @@ CREATE TABLE notifications (
   last_error   text NOT NULL DEFAULT '',
   UNIQUE (household_id, dedupe_key)
 );
+
+CREATE TABLE users (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  email        text NOT NULL UNIQUE CHECK (email = lower(email)),
+  household_id uuid,                   -- the one in use; NULL: none, or the oldest membership
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (id, household_id) REFERENCES memberships (user_id, household_id)
+    ON DELETE SET NULL (household_id)
+);
+
+CREATE TABLE memberships (
+  user_id      uuid NOT NULL REFERENCES users(id),
+  household_id uuid NOT NULL REFERENCES households(id),
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, household_id)
+);
+CREATE INDEX ON memberships (household_id);
+
+CREATE TABLE invitations (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  household_id uuid NOT NULL REFERENCES households(id),
+  email        text NOT NULL CHECK (email = lower(email)),
+  invited_by   uuid NOT NULL REFERENCES users(id),
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  expires_at   timestamptz NOT NULL,
+  UNIQUE (household_id, email)
+);
+CREATE INDEX ON invitations (email);
+
+CREATE TABLE sessions (
+  token_hash   bytea PRIMARY KEY,      -- SHA-256; the token itself is only in the cookie
+  user_id      uuid NOT NULL REFERENCES users(id),
+  created_at   timestamptz NOT NULL,
+  last_seen_at timestamptz NOT NULL,
+  expires_at   timestamptz NOT NULL
+);
+CREATE INDEX ON sessions (user_id);
+
+CREATE TABLE sign_in_links (
+  token_hash   bytea PRIMARY KEY,      -- SHA-256; the token itself is only in the email
+  email        text NOT NULL,
+  expires_at   timestamptz NOT NULL
+);
 ```
+
+Every scoped table (§17) also has row-level security, enabled and forced, under one policy
+each; §17 has the rule and what it means for a dump.
 
 Rules that the schema alone does not express:
 
@@ -515,7 +584,8 @@ Rules that the schema alone does not express:
   coordinates.
 - `tado_token` holds at most one row per household. A household with no row is
   `unlinked`; the row is created the first time that household's link is written.
-- `species` is **the catalog, and the only copy of it**. Nothing is seeded: a fresh
+- `species` is **the only copy of every species**: the shared catalog, and each household's
+  private ones (§17). Nothing is seeded: a fresh
   database starts with an empty catalog, and every species is created and edited through
   the UI. Nothing is loaded at boot and nothing rewrites a row behind a person's back.
   `origin`, `ai_model` and `ai_drafted_at` record who wrote a row's numbers and are never
@@ -538,6 +608,9 @@ Rules that the schema alone does not express:
   These controls are applied in exactly one place, `care.ScheduleAll`, which the
   dashboard and the digest both call; that shared call is what makes §6's promise that
   the two can never disagree structurally true rather than a convention.
+- A foreign key cannot say that a plant's species is one its household can see, so the
+  statements that write `plants.species_id` do: they write nothing unless the species is
+  shared or the household's own.
 - `care_events` is append-only. Undo sets `voided_at`; nothing ever issues `DELETE`.
   Last-water dates can be older than a month (succulents); dropping them would
   reschedule from `acquired_at`.
@@ -1048,11 +1121,11 @@ be usable at phone width.
 | `/plants/{id}/care/{slug}` | POST | log a care event by task slug (`water`, or a `species_tasks.slug`); `?action=water` deep link preselects |
 | `/plants/{id}/tasks/{slug}` | POST | task control: enable/disable, snooze until a date, override the interval — keyed on the same slug as above |
 | `/events/{id}/void` | POST | undo a logged event |
-| `/species` | GET | every species, with where its numbers came from |
-| `/species/new` | GET, POST | GET: describe a plant to draft (or the blank form when drafting is off, or `?manual=1`); POST: create a species from the form — re-validated, never trusted from a draft |
+| `/species` | GET | every species the household can use, with where its numbers came from and which are its own |
+| `/species/new` | GET, POST | GET: describe a plant to draft (or the blank form when drafting is off, or `?manual=1`); POST: create a species from the form — re-validated, never trusted from a draft. The operator's goes into the shared catalog, anyone else's is private to their household (§17) |
 | `/species/draft` | POST | start a draft in the background and redirect to `/drafts/{id}`; rate limited. A name that matches the catalog is answered with those species first, and drafts only with `anyway=1`. A clean draft of high or medium confidence is saved by the job itself |
-| `/drafts/{id}` | GET | the draft while it runs (polled by htmx); then a redirect to `/plants/new?species={slug}&drafted=1` once saved, the form when problems survived or confidence was low, a note when the species already exists, or the reason it failed |
-| `/species/{slug}/edit` | GET, POST | edit a species; the slug is identity and comes from the path |
+| `/drafts/{id}` | GET | the draft while it runs (polled by htmx); then a redirect to `/plants/new?species={id}&drafted=1` once saved, the form when problems survived or confidence was low, a note when the species already exists, or the reason it failed |
+| `/species/{id}/edit` | GET, POST | edit a species; its slug cannot change. For a shared species and anyone but the operator, GET shows the numbers read-only and POST answers 403 |
 | `/settings/household` | GET, POST | timezone, digest hour, and latitude and longitude (both or neither); says whether a Discord webhook is set |
 | `/settings/household/webhook` | POST | set or replace the Discord webhook |
 | `/settings/household/webhook/delete` | POST | remove the Discord webhook |
@@ -1060,16 +1133,40 @@ be usable at phone width.
 | `/settings/tado/status` | GET | the link status fragment of that page, polled by htmx while a flow is pending |
 | `/settings/diagnostics` | GET | weather staleness, last digest, token countdown, catalog version |
 | `/settings/test-notification` | POST | send a test Discord message |
+| `/settings/people` | GET | the household's members and its open invitations |
+| `/settings/people/invite` | POST | invite an email address |
+| `/settings/people/invitations/{id}/delete` | POST | withdraw an invitation |
+| `/settings/people/{id}/remove` | POST | remove a member, or leave |
+| `/settings/account` | GET | the signed-in address, the person's households, invitations they have received |
+| `/settings/account/household` | POST | use another of the person's households |
+| `/settings/account/sign-out-everywhere` | POST | end every session of this person |
+| `/invitations/{id}/accept`, `/invitations/{id}/decline` | POST | answer an invitation received |
+| `/welcome` | GET | for a signed-in person with no household: their invitations and, when sign-up is open, a form to start one |
+| `/welcome/household` | POST | start a household |
+| `/sign-in` | GET | the ways to sign in |
+| `/sign-in/email` | POST | send a link |
+| `/sign-in/link` | GET, POST | GET asks for confirmation and spends nothing; POST spends the link |
+| `/sign-in/google` | POST | go to Google |
+| `/sign-in/google/callback` | GET | come back from Google |
+| `/sign-out` | POST | end this session |
 | `/healthz` | GET | liveness — process only, **must not touch the database** |
 | `/readyz` | GET | readiness — DB ping |
 
 Every mutation is POST-only and returns an HTMX fragment. Responses carry
 `X-Robots-Tag: noindex`. If `PLANTATION_WRITE_TOKEN` is set, POST routes require it as a
-bearer token.
+bearer token; it cannot be combined with sign-in (§12).
 
-Every route in the table except the two health checks acts for one household (§17). A
-plant, event or draft id belonging to another household gets the same 404 as an id that
-does not exist. Every date and time on a page is in that household's timezone.
+Every route in the table acts for one household (§17), except the two health checks and
+those under `/invitations`, `/welcome`, `/sign-in` and `/sign-out`, which are how a person
+gets one (§19). A plant, species, event, draft or
+invitation id belonging to another household gets the same 404 as an id that does not
+exist. Every date and time on a page is in that household's timezone.
+
+While sign-in is off, `/settings/people`, `/settings/account`, `/invitations`, `/welcome`,
+`/sign-in` and everything under them, and `/sign-out`, answer 404 and nothing links to them.
+
+A POST from another site is refused with 403, whether sign-in is on or not
+(`http.CrossOriginProtection`, with the base URL trusted). No page may be framed.
 
 ## 12. Configuration
 
@@ -1097,8 +1194,21 @@ the app boots against a database where it has none, and are not used again (§18
 | `PLANTATION_OPENAI_API_KEY` | no | — | enables species drafting (§16); absent wires `NoopDrafter` and the species screens show the manual form. Never logged. |
 | `PLANTATION_OPENAI_MODEL` | no | `gpt-6-astra` | model id for drafting; a malformed value is a fatal startup error |
 | `PLANTATION_LOG_LEVEL` | no | `info` | `debug\|info\|warn\|error` |
+| `PLANTATION_SIGN_IN_ENABLED` | no | `false` | true makes every page need a session (§19). It then requires the operator's address, at least one way to sign in, a base URL on https (or on localhost), and no write token |
+| `PLANTATION_OPERATOR_EMAIL` | with sign-in | — | who runs this deployment: a member of the default household, and the only one who may change the shared catalog |
+| `PLANTATION_SIGN_UP_OPEN` | no | `false` | true lets an address nobody has invited create an account and start a household |
+| `PLANTATION_GOOGLE_CLIENT_ID`, `PLANTATION_GOOGLE_CLIENT_SECRET` | no | — | both or neither. Offers sign-in with Google. The secret is never logged |
+| `PLANTATION_SMTP_HOST` | no | — | offers sign-in by emailed link, and emails invitations |
+| `PLANTATION_SMTP_PORT` | no | `587` | 465 speaks TLS from the start; any other port must offer STARTTLS, except on localhost |
+| `PLANTATION_SMTP_USERNAME`, `PLANTATION_SMTP_PASSWORD` | no | — | both or neither. The password is never logged |
+| `PLANTATION_SMTP_FROM` | with the host | — | the sender's address |
 
-The seed webhook URL and the OpenAI API key are supplied on the cluster, Tado tokens and
+Sign-in is a switch of its own rather than a consequence of the credentials, so that losing
+a Secret cannot quietly open the app to whoever reaches it, and adding one cannot lock its
+owner out before they are ready. With the switch off the other sign-in variables are
+checked only for values that could never be right.
+
+The seed webhook URL, the OpenAI API key, the Google client secret and the SMTP password are supplied on the cluster, Tado tokens and
 household webhooks live in the database, and none of them may be committed to git. The API
 key reaches the pod as a Secret (in practice unsealed from a SealedSecret in the cluster
 overlay). Coordinates may live in the cluster Helm overlay.
@@ -1106,8 +1216,10 @@ overlay). Coordinates may live in the cluster Helm overlay.
 ## 13. Conventions
 
 - Structured logging with `log/slog`, JSON handler, level from config. Log keys are
-  `snake_case`. **Never log** the Discord webhook URL, Tado tokens, the OpenAI API key, or
-  coordinates, in any precision (§10.1).
+  `snake_case`. **Never log** the Discord webhook URL, Tado tokens, the OpenAI API key, the
+  Google client secret, the SMTP password, a session token, a sign-in link, an email address,
+  or coordinates, in any precision (§10.1). `user_id` and `household_id` are random and may
+  be logged.
 - Errors wrap with `fmt.Errorf("doing x: %w", err)`. Sentinel errors are exported only
   where callers branch on them. Providers return typed staleness/status data rather than
   errors for expected degraded states.
@@ -1156,11 +1268,14 @@ overlay). Coordinates may live in the cluster Helm overlay.
   It publishes the image, writes `image.tag` on `main` (what the Argo Application syncs),
   and pushes git tag `vX.Y.Z`. Do not retag an existing `X.Y.Z`. `workflow_dispatch` is
   only an override.
-- **Security prerequisite:** the app has no authentication. Cloudflare Access in front of
-  the tunnel is required, not optional — without it every mutation is one misconfiguration
-  away from being world-writable, with no audit trail. Households (§17) do not change
-  this: until sign-in exists, every request that reaches the app acts as the default
-  household.
+- **Security prerequisite:** with sign-in off, the app has no authentication and every
+  request that reaches it acts as the default household and as the operator. Cloudflare
+  Access in front of the tunnel is then required, not optional. With sign-in on (§19) the
+  app guards itself, and Access is a second lock the operator may keep or remove.
+- **A backup needs two settings to see past row-level security** (§17), because the database
+  owner is subject to it. `pg_dump` as the owner fails without `--enable-row-security`, and
+  with that flag alone it succeeds and writes empty tables. The chart's backup job sets both.
+  A dump taken as a superuser needs neither.
 
 ## 15. Testing requirements
 
@@ -1176,8 +1291,12 @@ overlay). Coordinates may live in the cluster Helm overlay.
 | image | `/healthz` returns 200 with no database present while `/readyz` returns 503; the built image contains a non-empty `/etc/ssl/certs/ca-certificates.crt` |
 | species drafting | against `httptest`: a clean draft; a draft corrected on its one retry; a draft that fails twice, returned with its problems and never retried a third time; a 429; a refusal; a truncated response. The request carries no `tools`/`tool_choice`, and the output schema uses no keyword structured outputs reject. The API key never reaches a log line. Computing the interval fields from kc/mad/substrate yields a species `catalog.Validate` accepts across the whole parameter grid, except a modelled base interval of 1 day, which must surface as a `min_interval_days` error |
 | catalog | a freshly migrated database has an empty catalog; migration 0005 over a database that already holds species keeps every species, task, plant and care event, and drops only `species.placement` |
-| households | with two households holding the same plant name, Tado room id and dedupe key, every scoped store method returns and changes only its own household's rows; the scope guard fails when a store method is neither scoped nor on §17's shared list; migration 0006 over a seeded database keeps every plant, care event, care task, notification, climate sample and the Tado link, all under the default household; one household's failing scheduler run leaves the other's digest intact; a route given another household's id answers 404 |
+| households | with two households holding the same plant name, Tado room id, species slug and dedupe key, every scoped store method returns and changes only its own household's rows; the scope guard fails when a store method is neither scoped nor on §17's shared list; migration 0006 over a seeded database keeps every plant, care event, care task, notification, climate sample and the Tado link, all under the default household; one household's failing scheduler run leaves the other's digest intact; a route given another household's id answers 404 |
 | household settings | the seeds are imported once: a second boot with different values changes nothing, and a removed webhook stays removed; migration 0008 changes no existing row; a timezone that Go or Postgres does not know is refused; no page contains a webhook URL; **phase 2's proof**, against Postgres: two households in Auckland and Los Angeles, each with its own location, hour and webhook, each receive their own correct digest once per local day |
+| row-level security | the store and `cmd` tests connect as an ordinary role that owns its tables, never as a superuser, which no policy binds; as that role a query with no `WHERE` returns only the household's rows, and none when no household was named; every table with a `household_id` or a `plant_id` has a forced policy; a dump made as the backup job makes it holds every row |
+| species scope | migration 0010 over a seeded database keeps every species, task, plant and care event, and every plant's species; two households and the shared catalog can each hold one slug; a plant cannot be given another household's species, by create or by update; only the operator changes a shared species |
+| sign-in | a link works once, not after 15 minutes, and not by being fetched; an address that may not sign in gets the same answer as one that may, and no email; a Google token is refused for a wrong audience, issuer, nonce or expiry and for an address Google does not vouch for; a callback without the browser's own state is refused; a session ends at sign-out, after 30 idle days, and when its member is removed; no log line holds an address or a token |
+| phase 3 | **the proof**, against Postgres as an ordinary role: with sign-up open, a stranger signs up by email, sees none of the default household's data by any route, and adds a plant whose species the shared catalog lacks, which the default household does not see; an invited partner joins by signing in; with nothing configured, the app serves the default household with no cookie |
 | CI | a push to `main` publishes the next `X.Y.Z` (from the tagging strategy) and `sha-<short>`, writes `image.tag` once, pushes git tag `vX.Y.Z`, and that write-back does not retrigger the workflow |
 
 `go test ./... -race` is the gate. Integration tests that need Postgres read
@@ -1190,6 +1309,10 @@ A person adding a plant whose species is not in the catalog can describe it and 
 OpenAI model draft the record, through the Responses API. This is the only use of a model
 in the app. The provider sits behind the `species.Drafter` interface; the prompt, schema,
 validation and storage flow below do not depend on it.
+
+Where a species is stored, by the job or by the form, depends on who asked: the operator's
+goes into the shared catalog, and anyone else's is private to their household (§17). "The
+catalog" below means what that household can see: the shared species and its own.
 
 **What the model is asked for, and what it is not.** The form collects identity: a name, optional label text and
 optional notes. It does not ask where the plant will live — that is set on each plant, and
@@ -1243,8 +1366,7 @@ filled in.
 **Asynchronous.** Drafting can outlast the ~100 s a Cloudflare tunnel waits on a silent
 request, so `POST /species/draft` returns at once and `/drafts/{id}` is polled. Jobs live in
 memory (§14: one replica) and are dropped after 30 minutes; a restart loses only in-flight
-drafts. A job belongs to the household that started it (§17); the species it saves goes
-into the shared catalog.
+drafts. A job belongs to the household that started it (§17).
 
 **Cost control.** An in-process token bucket allows each household 10 drafts an hour. An
 exhausted account (OpenAI's `insufficient_quota`, which arrives as a 429) is reported as
@@ -1276,7 +1398,7 @@ deployment.
 
 | | Scoped | Shared |
 |---|---|---|
-| Tables | `household_settings`; `notification_targets`; `plants`, and through `plant_id` `care_tasks` and `care_events`; `tado_token`; `room_climate_samples`; `notifications` | `households`; `species` and `species_tasks`; `weather_daily` |
+| Tables | `household_settings`; `notification_targets`; `plants`, and through `plant_id` `care_tasks` and `care_events`; `tado_token`; `room_climate_samples`; `notifications`; `memberships`; `invitations`; `species` with a `household_id`, and through `species_id` their `species_tasks` | `households`; `species` with none, and their `species_tasks`; `weather_daily`; `users`, `sessions` and `sign_in_links`, which belong to a person |
 | In-memory state | species draft jobs and the draft rate limit (§16); Tado device-flow state and the raw-response ring (§10.2); the scheduler's lost-token flag | the scheduler lock and last-tick time |
 | Configuration | timezone, digest hour, location and notification target (§18) | every variable in §12 |
 
@@ -1287,7 +1409,10 @@ the **scope guard**, a test in `internal/store` that fails when a method is neit
 scoped nor listed:
 
 - `HouseholdRepo.Create`, `HouseholdRepo.Get` and `HouseholdRepo.List`;
-- every method of `SpeciesRepo` and `WeatherRepo`;
+- every method of `WeatherRepo`;
+- `SpeciesRepo.CreateShared` and `SpeciesRepo.UpdateShared`, which are the operator's;
+- every method of `UserRepo` and `SessionRepo`, which answer for a person and are how a
+  request's household is found (§19);
 - `NotificationRepo.StaleClaims` and `RetentionRepo.PurgeOlderThan`, which are
   deployment-wide maintenance.
 
@@ -1305,11 +1430,37 @@ them joins `plants` on `household_id`. That leaves one column to get right, and
 store returns `ErrNotFound` and the UI answers 404. A 403 would confirm the id is real.
 Batch reads drop ids from other households without an error.
 
+**Species are shared or private.** A species with no household is in the shared catalog:
+every household can use it and only the operator can change it, because an edit moves
+everybody's schedules. A species with a household is private: its members can use and
+change it, and to anyone else it does not exist. So a household whose species the catalog
+lacks adds its own. `SpeciesRepo.List` and `Get` answer with both kinds, and `Create` and
+`Update` touch only the household's own.
+
+A species is identified by its `id`. Its slug is unique within its scope, so two households
+can each have a private `monstera-deliciosa`. A household cannot add a species whose slug it
+can already see. The operator can later add a shared one that some household also has
+privately; that household then sees both, and its plants stay on the one they reference.
+
+**Row-level security stands behind the argument.** Every scoped table has a policy, forced
+so that it binds the owner the app connects as. A row is visible only when its household is
+the one named in the setting `plantation.household_id`, or when `plantation.all_households`
+is `on`. With neither, nothing is visible. The policy on `species` also shows, but does not
+let anyone change, the shared rows.
+
+Every repository method runs its statements in a transaction that begins by naming its
+household; the shared methods that read scoped tables, and migrations, ask for all of them
+instead. Statements keep their own `household_id` conditions: the policy is what makes a
+forgotten one return too little rather than somebody else's plants. A superuser, or a role
+with `BYPASSRLS`, is bound by no policy, so the app logs at startup whether the backstop is
+in force.
+
 **Where a request's household comes from.** `web.Server` holds one resolver,
-`Household func(*http.Request) (domain.Household, error)`, called once per request before
-any handler logic. It returns the household with its settings, so one read serves the
-whole request. `cmd` wires it to load `domain.DefaultHouseholdID`. Sign-in (ROADMAP
-phase 3) replaces that one function and nothing else.
+`Actor func(*http.Request) (Actor, error)`, called once per request before any handler
+logic. An `Actor` is the household with its settings, the signed-in user, and whether they
+are the operator, so one resolution serves the whole request. With sign-in off it is
+always the default household and the operator. With sign-in on it comes from the session
+(§19).
 
 **The default household.** Migration `0006` creates it with the id
 `domain.DefaultHouseholdID` and the name `Home`, and gives it every existing plant,
@@ -1320,12 +1471,6 @@ self-hosted deployment is the hosted service with one household.
 
 **Logging.** `household_id` is a random identifier, not personal data. It may be logged,
 and every log line about scoped work carries it.
-
-**Safe only while one household exists.** One shared thing would still leak between
-households, and sign-up (ROADMAP phase 3) is blocked until it is closed: any household can
-edit the shared species catalog, and an edit changes every household's schedules. It is
-closed by household-private species, with writes to the shared catalog restricted to the
-operator (phase 3).
 
 ## 18. Household settings
 
@@ -1379,3 +1524,74 @@ and, only if it did, the notification target. So:
 change some of them count from the neighbouring day. A new location starts
 with the seven past days a refresh brings (§10.1), and older days use the trailing mean
 until `backfill-weather` is run.
+
+## 19. Accounts and sign-in
+
+**Off until switched on.** `PLANTATION_SIGN_IN_ENABLED` is false by default. While it is, the
+app behaves as it did before accounts existed: every request is the default household's and
+the operator's, there is no cookie, and Cloudflare Access is what keeps strangers out (§14).
+
+**An account is an email address somebody has proved is theirs.** There are two proofs and
+both end in the same account:
+
+- **an emailed link**, which proves the address by reaching it;
+- **Google**, when Google itself vouches for the address: `email_verified`, and the address
+  is Gmail's or the token carries `hd`, the mark of a Workspace domain. A Google account can
+  also be opened with an address from elsewhere. Google checked that one once and does not
+  know who holds it today, so it is refused, and the person is told to use a link.
+
+There are no passwords. Google's `sub` is not stored: it would only matter if the address
+were not the identity. Someone who changes address gets a new account and is invited again.
+
+**Who may sign in.** The operator, anyone with an account, anyone with an open invitation
+and, when `PLANTATION_SIGN_UP_OPEN` is true, anyone at all. The account is created at the
+first successful sign-in.
+
+**Asking for a link gives nothing away.** The answer is the same sentence whether or not the
+address may sign in, and it does not wait for the mail server, whose delay would tell. An
+address that may not sign in is sent nothing.
+
+**Links.** 32 random bytes, stored as their SHA-256, good for 15 minutes and for one
+sign-in. Opening one shows whose account it signs in to and a button: mail scanners fetch
+links, and a fetch must not spend it. At most 5 an hour go to one address and 100 an hour in
+all.
+
+**Google.** The authorization code flow with PKCE. The state, the nonce, the verifier and
+the page to return to are held in a cookie for 10 minutes, and a callback whose state does
+not match it is refused. The ID token comes straight from Google's token endpoint over TLS,
+in answer to our client secret, so its signature is not checked, which Google's
+documentation allows for exactly this case. Its issuer, audience, expiry and nonce are.
+
+**Sessions.** The token is 32 random bytes. The cookie holds it and the database holds its
+SHA-256, so a stolen backup signs nobody in. The cookie is `HttpOnly`, `SameSite=Lax` and,
+on https, `Secure` with the `__Host-` prefix. A session ends 30 days after it was last used
+and a year after it began. The time of last use is written at most once a day.
+
+**After signing in** a person goes to the page they first asked for, which is what makes the
+links in a digest work. That destination is only ever a path on this site.
+
+**Households and people.** A person can belong to several households, and works in one at a
+time: `users.household_id`, or the one they joined first when it is empty. A household's
+members are equals: each can change everything in it, invite others and remove others. Its
+last member cannot leave, because nothing would own the plants.
+
+Switching household in one tab must not send another tab's half-filled form to the wrong
+one, so a form that creates something or changes settings names the household it was
+rendered for, and is refused with 409 if that is no longer the one in use.
+
+**Invitations.** A member invites an address. Whoever proves that address can accept, so
+there is no secret in the invitation and nothing to forward. It lasts 14 days, and inviting
+an address again renews it. A household has at most 10 open. If the deployment can send
+email, the invitation is emailed; either way the page says to sign in with that address.
+Accepting is always a click, never a side effect of signing in: otherwise anyone could move
+a stranger into their household.
+
+**The operator** is whoever signs in with `PLANTATION_OPERATOR_EMAIL`. It is configuration,
+not a row, so nobody can be promoted from inside the app. At every start with sign-in on,
+that address is given an account and made a member of the default household, so correcting a
+mistyped address is enough to get in.
+
+**The way back in.** `plantation sign-in-link [email]` prints a link, for the operator
+unless another address is given, without sending anything. Whoever can run a command in the
+pod already holds the database. It is there for the day Google or the mail server does not
+work, and before relying on either.

@@ -161,6 +161,73 @@ named is started.
 | 7 | The digest hour stays a whole hour | hour and minute | C27 |
 | 8 | The failed-digest banner stays unwired (`investigation.md`) | wiring it here. It matters more once strangers paste their own webhooks, so it should be done before sign-up | — |
 
+## Phase 3 — accounts
+
+The contract is SPEC §19, with the edits it caused in §1 to §3, §5 and §11 to §17.
+
+| Card | Scope | Deps |
+|---|---|---|
+| [C34](tasks/C34-accounts-store.md) | users, memberships, invitations, sessions and links: migration `0009` and their repositories | — |
+| [C35](tasks/C35-species-scope.md) | a species is identified by id and may be private to a household: migration `0010` | — |
+| [C36](tasks/C36-row-security.md) | row-level security behind every scoped method: migration `0011`, and tests that connect as an ordinary role | C34, C35 |
+| [C37](tasks/C37-identity.md) | `internal/identity`: emailed links, Google, sessions, who may sign in | C34 |
+| [C38](tasks/C38-accounts-web.md) | sessions on every request, the sign-in pages, people, account, welcome | C37 |
+| [C39](tasks/C39-species-web.md) | the species pages follow the operator rule and private species | C35, C38 |
+| [C40](tasks/C40-accounts-wiring.md) | configuration, `cmd`, chart, the way back in, and the proof | C36, C38, C39 |
+
+### Waves
+
+1. **C34 and C35.** Both own `internal/store`, so they run one after the other, in either
+   order. C35 changes signatures that `web` and `cmd` use.
+2. **C36 and C37.** One owns `internal/store`, the other `internal/identity`.
+3. **C38, then C39.** Both own `internal/web`.
+4. **C40 alone.** It turns the tree green and holds the phase's proof.
+
+As before, all of it lands on one branch, which merges to `main` once, after C40's
+definition of done holds.
+
+### Where the risk is
+
+- **C35** rewrites how every plant names its species, on live rows. The previous image cannot
+  run against the migrated database, so going back means restoring the dump taken before the
+  release. `care_events` is not touched.
+- **C36** can break the backup without breaking the app. The owner is bound by the policies
+  too, so a `pg_dump` that worked the day before fails, or, with one flag of the two it
+  needs, succeeds and is empty.
+- **C38 and C40** decide who gets in. The switch is off by default, so the release itself
+  changes nothing about how the owner reaches the app. Turning it on is a separate step with
+  its own way back.
+
+### Design calls
+
+Made while writing the cards on 2026-12-22, and open to being overruled.
+
+| # | Call | Instead of | Card |
+|---|---|---|---|
+| 1 | Sign-in has its own on/off switch, off by default | turning on as soon as credentials exist, where losing a Secret would open the app and adding one could lock its owner out | C40 |
+| 2 | An account is a proved email address, and Google is one way to prove it | keying Google accounts on `sub`, which needs rules for linking two accounts with one address | C34, C37 |
+| 3 | A Google account on an address Google does not run is refused, and sent to the email link | trusting a check Google made once, possibly for a previous holder of the address | C37 |
+| 4 | An invitation names an address and holds no secret | an invitation link that works for whoever has it | C34, C38 |
+| 5 | A person can belong to several households and works in one at a time | one household per person, which leaves someone who already has plants no way to join their partner | C34, C38 |
+| 6 | Members of a household are equals | an owner role. It is one column later, if it is ever wanted | C34 |
+| 7 | The operator is an address in the configuration | a role in the database | C40 |
+| 8 | What the operator adds goes into the shared catalog | asking each time, or a way to publish a private species. Either can come later | C39 |
+| 9 | A household cannot add a species it can already see. It tunes the plant instead | private variants of shared species, which would fill the picker with near-duplicates | C35, C39 |
+| 10 | The policies bind the owner role the app already uses | a second database role, which CloudNativePG would have to be told to create before the release could start | C36 |
+| 11 | Sessions last 30 idle days and at most a year | shorter ones, for an app opened by tapping a reminder | C37 |
+
+### Before sign-up opens
+
+Sign-up stays closed after this phase. These were put off to it, or found on the way, and
+are still open:
+
+- The banner for a failed digest is still not wired (phase 2, call 8).
+- Discord webhooks and Tado tokens are stored as plain text (phase 2, call 2).
+- Drafting is limited per hour, not by the quota of phase 5.
+- The weather plan, below.
+- Limits on signing up itself, account deletion and export, a privacy policy and terms
+  (phase 8).
+
 ## Open decisions
 
 - **Which weather plan.** Open-Meteo's free API is for non-commercial use and allows 10,000
