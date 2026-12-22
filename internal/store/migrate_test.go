@@ -445,7 +445,15 @@ func TestFreshDatabaseHoldsOnlyTheDefaultHousehold(t *testing.T) {
 	if err := Migrate(ctx, pool); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	list, err := NewHouseholdRepo(pool).List(ctx)
+	repo := NewHouseholdRepo(pool)
+	// SQL cannot see the seeds, so until cmd imports them the household is named as unusable.
+	if list, err := repo.List(ctx); err == nil || len(list) != 0 {
+		t.Fatalf("List before the import = %+v, %v; want nothing and an error", list, err)
+	}
+	if _, err := repo.ImportSettings(ctx, home, settingsIn(t, "UTC"), ""); err != nil {
+		t.Fatalf("ImportSettings: %v", err)
+	}
+	list, err := repo.List(ctx)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -568,6 +576,9 @@ func TestHouseholdsMigrationOverASeededDatabaseKeepsEverything(t *testing.T) {
 		}
 	}
 
+	if _, err := NewHouseholdRepo(pool).ImportSettings(ctx, home, settingsIn(t, "UTC"), ""); err != nil {
+		t.Fatalf("ImportSettings: %v", err)
+	}
 	households, err := NewHouseholdRepo(pool).List(ctx)
 	if err != nil || len(households) != 1 || households[0].ID != home {
 		t.Errorf("households = %+v, %v; want only the default", households, err)
@@ -638,5 +649,50 @@ func TestAcquiredAtBackfillDatesPlantsFromWhenTheyWereAdded(t *testing.T) {
 	}
 	if after != before {
 		t.Errorf("0007 changed more than acquired_at\nbefore: %s\nafter:  %s", before, after)
+	}
+}
+
+func TestSettingsMigrationChangesNoExistingRow(t *testing.T) {
+	pool := openFreshDB(t)
+	ctx := context.Background()
+	applyMigrationsThrough(t, pool, "0007_acquired_at_backfill.sql")
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO species (slug, common_name, scientific_name, kc, substrate, mad,
+			base_interval_days, min_interval_days, max_interval_days, min_temp_c)
+		VALUES ('monstera-deliciosa', 'Monstera', 'Monstera deliciosa', 0.7, 'peat', 0.5, 9, 4, 21, 12);
+		INSERT INTO species_tasks (species_slug, slug, kind, label, interval_days)
+		VALUES ('monstera-deliciosa', 'feed', 'fertilize', 'Feed', 30);
+		INSERT INTO plants (id, household_id, name, species_slug, location, pot_diameter_cm, acquired_at)
+		SELECT '11111111-1111-1111-1111-111111111111', id, 'Fern', 'monstera-deliciosa', 'indoor', 18, now() FROM households;
+		INSERT INTO care_events (plant_id, kind, done_at) VALUES ('11111111-1111-1111-1111-111111111111', 'water', now());
+		INSERT INTO care_tasks (plant_id, task_slug) VALUES ('11111111-1111-1111-1111-111111111111', 'feed');
+		INSERT INTO weather_daily (location_key, date, kind, et0_mm) VALUES ('1.000,2.000', '2026-09-01', 'observed', 3);
+		INSERT INTO room_climate_samples (household_id, tado_room_id, observed_at, temp_c, humidity_pct)
+		SELECT id, '1', now(), 20, 50 FROM households;
+		INSERT INTO notifications (household_id, dedupe_key, kind, status) SELECT id, 'digest:2026-09-01', 'digest', 'sent' FROM households;
+		UPDATE tado_token SET refresh_token = 'r', state = 'linked'`); err != nil {
+		t.Fatalf("seeding at 0007: %v", err)
+	}
+	dump := func() string {
+		var out string
+		for _, table := range []string{"households", "species", "species_tasks", "plants", "care_events", "care_tasks",
+			"weather_daily", "room_climate_samples", "notifications", "tado_token"} {
+			var rows *string
+			if err := pool.QueryRow(ctx, `SELECT jsonb_agg(to_jsonb(r))::text FROM `+table+` r`).Scan(&rows); err != nil {
+				t.Fatal(err)
+			}
+			if rows == nil {
+				t.Fatalf("%s was not seeded", table)
+			}
+			out += table + *rows + "\n"
+		}
+		return out
+	}
+	before := dump()
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate over a database seeded at 0007: %v", err)
+	}
+	if after := dump(); after != before {
+		t.Errorf("0008 changed existing rows\nbefore: %s\nafter:  %s", before, after)
 	}
 }

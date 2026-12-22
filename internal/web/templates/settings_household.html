@@ -1,0 +1,57 @@
+{{define "title"}}Household · Settings · Sillgrove{{end}}
+{{define "content"}}
+<h1>Household</h1>
+{{template "settings-links" "household"}}
+{{if .Saved}}<p class="ok" role="status">Saved.</p>{{end}}
+
+<form class="plant-form" method="post" action="/settings/household">
+  <label for="timezone">Timezone
+    <input id="timezone" name="timezone" type="text" required maxlength="100" value="{{.Form.Timezone}}" placeholder="Europe/Rome" autocomplete="off" autocapitalize="off" spellcheck="false">
+    {{with fieldErr .Form.Errors "timezone"}}<span class="error">{{.}}</span>{{else}}<span class="meta">A name such as Europe/Rome or America/New_York. It decides which day it is for your plants.</span>{{end}}
+  </label>
+
+  <label for="digest_hour">Digest hour
+    <input id="digest_hour" name="digest_hour" type="number" required min="0" max="23" value="{{.Form.DigestHour}}">
+    {{with fieldErr .Form.Errors "digest_hour"}}<span class="error">{{.}}</span>{{else}}<span class="meta">From 0 to 23. The daily digest is sent once this hour has come.</span>{{end}}
+  </label>
+
+  <fieldset>
+    <legend>Location</legend>
+    <p class="meta">Where your outdoor plants are, to about 100 m. Leave both empty for no weather: the schedule then knows nothing of rain, frost or heat.</p>
+    <label for="latitude">Latitude
+      <input id="latitude" name="latitude" type="text" value="{{.Form.Latitude}}" placeholder="12.345" autocomplete="off">
+      {{with fieldErr .Form.Errors "latitude"}}<span class="error">{{.}}</span>{{end}}
+    </label>
+    <label for="longitude">Longitude
+      <input id="longitude" name="longitude" type="text" value="{{.Form.Longitude}}" placeholder="-67.891" autocomplete="off">
+      {{with fieldErr .Form.Errors "longitude"}}<span class="error">{{.}}</span>{{end}}
+    </label>
+  </fieldset>
+
+  <button type="submit">Save</button>
+</form>
+
+<section aria-labelledby="household-webhook">
+  <h2 id="household-webhook">Discord webhook</h2>
+  {{if .NotificationsOff}}
+  <p class="empty">Notifications are off for this deployment, so nothing is sent whatever is set here.</p>
+  {{end}}
+  {{if .HasWebhook}}
+  <p>A webhook is set. For safety it is never shown. You can send a test message from <a href="/settings/diagnostics">Diagnostics</a>.</p>
+  {{else}}
+  <p>No webhook is set, so this household gets no digest and no alerts.</p>
+  {{end}}
+  <form class="plant-form" method="post" action="/settings/household/webhook">
+    <label for="webhook">{{if .HasWebhook}}Replace it with{{else}}Webhook URL{{end}}
+      <input id="webhook" name="webhook" type="text" required maxlength="500" autocomplete="off" autocapitalize="off" spellcheck="false">
+      {{with .WebhookError}}<span class="error">{{.}}</span>{{else}}<span class="meta">In Discord: channel settings, Integrations, Webhooks, Copy Webhook URL.</span>{{end}}
+    </label>
+    <button type="submit">{{if .HasWebhook}}Replace webhook{{else}}Set webhook{{end}}</button>
+  </form>
+  {{if .HasWebhook}}
+  <form class="danger" method="post" action="/settings/household/webhook/delete">
+    <button type="submit">Remove webhook</button>
+  </form>
+  {{end}}
+</section>
+{{end}}

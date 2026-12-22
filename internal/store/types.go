@@ -13,6 +13,9 @@ var (
 	ErrNotFound = errors.New("store: not found")
 	// ErrConflict means a create collided with an existing row's unique key.
 	ErrConflict = errors.New("store: already exists")
+	// ErrInvalidTimezone means Go or Postgres does not know the name. Both
+	// compute dates with it (SPEC §18).
+	ErrInvalidTimezone = errors.New("store: unknown timezone")
 )
 
 const (

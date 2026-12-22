@@ -129,7 +129,7 @@ func TestRestPeriodMovesIndoorScheduleOnly(t *testing.T) {
 	}
 	interval := func(loc domain.Location, s domain.Species) int {
 		p := Effective(domain.Plant{Location: loc, FExposure: 1, PotDiameterCM: 18}, s)
-		due, _ := ScheduleWater(p, nil, envs[loc], today)
+		due, _ := ScheduleWater(p, nil, envs[loc], time.UTC, today)
 		return due.On.Sub(today)
 	}
 

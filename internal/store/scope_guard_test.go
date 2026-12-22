@@ -14,11 +14,13 @@ import (
 // amendment to that section.
 var (
 	sharedRepos = map[string]bool{
-		"HouseholdRepo": true,
-		"SpeciesRepo":   true,
-		"WeatherRepo":   true,
+		"SpeciesRepo": true,
+		"WeatherRepo": true,
 	}
 	sharedMethods = map[string]bool{
+		"HouseholdRepo.Create":         true,
+		"HouseholdRepo.Get":            true,
+		"HouseholdRepo.List":           true,
 		"NotificationRepo.StaleClaims": true,
 		"RetentionRepo.PurgeOlderThan": true,
 	}

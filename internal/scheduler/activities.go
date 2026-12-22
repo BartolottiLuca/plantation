@@ -12,12 +12,13 @@ import (
 	"github.com/BartolottiLuca/plantation/internal/store"
 )
 
-func (l *Loop) refreshWeather(ctx context.Context) error {
-	if !l.WeatherEnabled || l.Weather == nil {
+func (l *Loop) refreshWeather(ctx context.Context, hh domain.Household) error {
+	at := hh.Settings.Coordinates
+	if !l.WeatherEnabled || l.Weather == nil || at == nil {
 		return nil
 	}
-	if l.WAge != nil && l.LocationKey != "" {
-		last, err := l.WAge.LastFetchedAt(ctx, l.LocationKey)
+	if l.WAge != nil {
+		last, err := l.WAge.LastFetchedAt(ctx, at.Key())
 		if err != nil {
 			return fmt.Errorf("reading weather freshness: %w", err)
 		}
@@ -25,10 +26,10 @@ func (l *Loop) refreshWeather(ctx context.Context) error {
 			return nil
 		}
 	}
-	return l.Weather.Refresh(ctx)
+	return l.Weather.Refresh(ctx, *at)
 }
 
-func (l *Loop) sampleTado(ctx context.Context, hh domain.HouseholdID) error {
+func (l *Loop) sampleTado(ctx context.Context, hh domain.Household) error {
 	if !l.TadoEnabled || l.Sampler == nil {
 		return nil
 	}
@@ -39,14 +40,14 @@ func (l *Loop) sampleTado(ctx context.Context, hh domain.HouseholdID) error {
 	if !due {
 		return nil
 	}
-	return l.Sampler.Sample(ctx, hh)
+	return l.Sampler.Sample(ctx, hh.ID)
 }
 
-func (l *Loop) sampleDue(ctx context.Context, hh domain.HouseholdID) (bool, error) {
+func (l *Loop) sampleDue(ctx context.Context, hh domain.Household) (bool, error) {
 	if l.Climate == nil || l.Plants == nil {
 		return true, nil
 	}
-	rows, err := l.Plants.List(ctx, hh)
+	rows, err := l.Plants.List(ctx, hh.ID)
 	if err != nil {
 		return false, fmt.Errorf("listing plants for climate freshness: %w", err)
 	}
@@ -63,7 +64,7 @@ func (l *Loop) sampleDue(ctx context.Context, hh domain.HouseholdID) (bool, erro
 	var newest time.Time
 	found := false
 	for roomID := range seen {
-		s, err := l.Climate.LatestSample(ctx, hh, roomID)
+		s, err := l.Climate.LatestSample(ctx, hh.ID, roomID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				continue
@@ -81,11 +82,11 @@ func (l *Loop) sampleDue(ctx context.Context, hh domain.HouseholdID) (bool, erro
 	return l.now().Sub(newest) > sampleMaxAge, nil
 }
 
-func (l *Loop) refreshToken(ctx context.Context, hh domain.HouseholdID) error {
+func (l *Loop) refreshToken(ctx context.Context, hh domain.Household) error {
 	if !l.TadoEnabled || l.Token == nil || l.Auth == nil {
 		return nil
 	}
-	tok, err := l.Token.Load(ctx, hh)
+	tok, err := l.Token.Load(ctx, hh.ID)
 	if err != nil {
 		return fmt.Errorf("loading tado token: %w", err)
 	}
@@ -96,9 +97,9 @@ func (l *Loop) refreshToken(ctx context.Context, hh domain.HouseholdID) error {
 	if !l.Auth.NeedsRefresh(tok, l.now()) {
 		return nil
 	}
-	if err := l.Auth.Refresh(ctx, hh); err != nil {
+	if err := l.Auth.Refresh(ctx, hh.ID); err != nil {
 		if errors.Is(err, tado.ErrTokenLost) {
-			l.setTokenLost(hh)
+			l.setTokenLost(hh.ID)
 			return nil
 		}
 		if errors.Is(err, tado.ErrNeedsReauth) {
@@ -138,7 +139,7 @@ func (l *Loop) purgeTelemetry(ctx context.Context) error {
 	if l.Retain == nil {
 		return nil
 	}
-	return l.Retain.PurgeOlderThan(ctx, l.now().AddDate(0, -telemetryRetentionMonths, 0))
+	return l.Retain.PurgeOlderThan(ctx, l.now().In(time.UTC).AddDate(0, -telemetryRetentionMonths, 0))
 }
 
 func (l *Loop) tadoStatus(ctx context.Context, hh domain.HouseholdID) climate.LinkStatus {

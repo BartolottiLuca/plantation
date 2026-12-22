@@ -1,18 +1,16 @@
 {{define "title"}}Diagnostics · Settings · Sillgrove{{end}}
 {{define "content"}}
 <h1>Diagnostics</h1>
-<p class="settings-links">
-  <a href="/settings/tado">Tado</a>
-  <a href="/settings/diagnostics" aria-current="page">Diagnostics</a>
-</p>
+{{template "settings-links" "diagnostics"}}
 
 <section class="diag" aria-labelledby="diag-weather">
   <h2 id="diag-weather">Weather</h2>
   {{if .Weather.Disabled}}
   <p class="empty">Weather is disabled. Outdoor watering will not use a live forecast.</p>
+  {{else if .Weather.NoLocation}}
+  <p class="empty">This household has no location, so it has no weather. <a href="/settings/household">Set a location</a>.</p>
   {{else}}
   <dl>
-    <div><dt>Location key</dt><dd>{{if .Weather.LocationKey}}{{.Weather.LocationKey}}{{else}}unknown{{end}}</dd></div>
     <div><dt>Last fetch</dt><dd>{{if .Weather.NeverFetched}}never fetched{{else if .Weather.LastFetch}}{{.Weather.LastFetch}}{{else}}unknown{{end}}</dd></div>
     <div><dt>Outdoor stale</dt><dd>{{if .Weather.OutdoorStale}}yes{{else}}no{{end}}</dd></div>
     <div><dt>Estimated days</dt><dd>{{if .Weather.Estimated}}yes{{else}}no{{end}}</dd></div>
@@ -40,8 +38,10 @@
 
 <section class="diag" aria-labelledby="diag-notify">
   <h2 id="diag-notify">Notifications</h2>
-  {{if .Notify.NoWebhook}}
-  <p class="empty">No Discord webhook is configured. Digests will not be sent.</p>
+  {{if .Notify.Off}}
+  <p class="empty">Notifications are off for this deployment. Digests will not be sent.</p>
+  {{else if .Notify.NoWebhook}}
+  <p class="empty">This household has no Discord webhook. Digests will not be sent. <a href="/settings/household">Set one</a>.</p>
   {{end}}
   {{if .Notify.LastDigestFailed}}
   <p class="warn" role="status">Last digest failed.</p>
@@ -97,8 +97,10 @@
 {{end}}
 
 {{define "test-notification-result"}}
-{{if .NoWebhook}}
-<p class="empty" role="status">No Discord webhook is configured. Nothing was sent.</p>
+{{if .Off}}
+<p class="empty" role="status">Notifications are off for this deployment. Nothing was sent.</p>
+{{else if .NoWebhook}}
+<p class="empty" role="status">This household has no Discord webhook. Nothing was sent.</p>
 {{else if .OK}}
 <p class="ok" role="status">Test notification sent.</p>
 {{else if .Error}}

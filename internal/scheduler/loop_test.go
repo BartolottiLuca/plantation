@@ -59,11 +59,9 @@ func TestThirtyDaysOneDigestPerActionableDayAndOneFrost(t *testing.T) {
 
 	loop := New(Loop{
 		Clock:      clk,
-		Location:   loc,
-		DigestHour: 9,
 		BaseURL:    "https://plantation.example.invalid",
 		Lock:       AlwaysLock{},
-		Households: households(hhA, hhB),
+		Households: households(loc, hhA, hhB),
 		Weather:    wx,
 		Plants: &fakePlants{byHH: map[domain.HouseholdID][]store.PlantWithSpecies{
 			hhA: {alice},
@@ -127,10 +125,8 @@ func TestOneHouseholdsFailedPlantReadDoesNotCostAnotherItsDigest(t *testing.T) {
 	log, buf := captureLog()
 	loop := New(Loop{
 		Clock:      &testClock{t: time.Date(2026, 3, 20, 10, 0, 0, 0, loc)},
-		Location:   loc,
-		DigestHour: 9,
 		BaseURL:    "https://x.invalid",
-		Households: households(hhA, hhB),
+		Households: households(loc, hhA, hhB),
 		Plants: &fakePlants{
 			byHH: map[domain.HouseholdID][]store.PlantWithSpecies{
 				hhB: {plantRow(uuid.MustParse("bbbbbbbb-0000-0000-0000-000000000001"), acquired)},
@@ -168,11 +164,9 @@ func TestOneHouseholdsFailedTadoRefreshDoesNotCostAnotherItsDigest(t *testing.T)
 	samp := &fakeSampler{fail: map[domain.HouseholdID]error{hhA: errors.New("tado rooms: 503")}}
 	loop := New(Loop{
 		Clock:       &testClock{t: time.Date(2026, 3, 20, 10, 0, 0, 0, loc)},
-		Location:    loc,
-		DigestHour:  9,
 		BaseURL:     "https://x.invalid",
 		TadoEnabled: true,
-		Households:  households(hhA, hhB),
+		Households:  households(loc, hhA, hhB),
 		Sampler:     samp,
 		Token:       linkedTokens(hhA, hhB),
 		Auth:        auth,
@@ -207,10 +201,8 @@ func TestLostTadoTokenRaisesOpsForThatHouseholdOnly(t *testing.T) {
 	n := newFakeNotify()
 	loop := New(Loop{
 		Clock:       &testClock{t: time.Date(2026, 3, 20, 10, 0, 0, 0, loc)},
-		Location:    loc,
-		DigestHour:  9,
 		TadoEnabled: true,
-		Households:  households(hhA, hhB),
+		Households:  households(loc, hhA, hhB),
 		Sampler:     &fakeSampler{},
 		Token:       linkedTokens(hhA, hhB),
 		Auth: &fakeAuth{fail: map[domain.HouseholdID]error{
@@ -251,7 +243,7 @@ func TestTokenRefreshOnlyForLinkedHouseholds(t *testing.T) {
 				Auth:        auth,
 				Log:         discardLog(),
 			})
-			if err := loop.refreshToken(context.Background(), hhA); err != nil {
+			if err := loop.refreshToken(context.Background(), household(hhA, time.UTC, 9)); err != nil {
 				t.Fatal(err)
 			}
 			if got := len(auth.calls) == 1; got != tc.want {
@@ -263,15 +255,13 @@ func TestTokenRefreshOnlyForLinkedHouseholds(t *testing.T) {
 
 func TestSharedActivitiesRunOncePerTickWithTwoHouseholds(t *testing.T) {
 	loc := london(t)
-	hhs := households(hhA, hhB)
+	hhs := households(loc, hhA, hhB)
 	wx := &fakeWeather{}
 	samp := &fakeSampler{}
 	sweep := &fakeSweep{}
 	retain := &fakeRetain{}
 	loop := New(Loop{
 		Clock:          &testClock{t: time.Date(2026, 3, 20, 10, 0, 0, 0, loc)},
-		Location:       loc,
-		DigestHour:     9,
 		WeatherEnabled: true,
 		TadoEnabled:    true,
 		Households:     hhs,
@@ -305,8 +295,7 @@ func TestSharedActivitiesRunOncePerTickWithTwoHouseholds(t *testing.T) {
 func TestHouseholdListFailureRunsOnlySharedActivities(t *testing.T) {
 	loc := london(t)
 	acquired := time.Date(2026, 3, 13, 12, 0, 0, 0, loc)
-	hhs := households(hhA)
-	hhs.err = errors.New("households table unreachable")
+	hhs := &fakeHouseholds{err: errors.New("households table unreachable")}
 	wx := &fakeWeather{}
 	samp := &fakeSampler{}
 	sweep := &fakeSweep{}
@@ -314,8 +303,6 @@ func TestHouseholdListFailureRunsOnlySharedActivities(t *testing.T) {
 	n := newFakeNotify()
 	loop := New(Loop{
 		Clock:          &testClock{t: time.Date(2026, 3, 20, 10, 0, 0, 0, loc)},
-		Location:       loc,
-		DigestHour:     9,
 		WeatherEnabled: true,
 		TadoEnabled:    true,
 		Households:     hhs,
@@ -330,14 +317,14 @@ func TestHouseholdListFailureRunsOnlySharedActivities(t *testing.T) {
 	})
 	loop.Tick(context.Background())
 
-	if wx.refreshN != 1 || sweep.n != 1 || retain.n != 1 {
-		t.Errorf("shared runs: weather %d, sweep %d, purge %d; want 1 each", wx.refreshN, sweep.n, retain.n)
+	if wx.refreshN != 0 || sweep.n != 1 || retain.n != 1 {
+		t.Errorf("weather %d, sweep %d, purge %d; want no weather and 1 of the others", wx.refreshN, sweep.n, retain.n)
 	}
 	if len(samp.calls) != 0 || len(n.keys(hhA, "")) != 0 {
 		t.Fatalf("scoped work ran without a household list: samples %v, sends %v", samp.calls, n.keys(hhA, ""))
 	}
 
-	hhs.err = nil
+	hhs.list, hhs.err = households(loc, hhA).list, nil
 	loop.Tick(context.Background())
 	if got := n.digestSent(hhA); !slices.Equal(got, []string{"digest:2026-03-20"}) {
 		t.Fatalf("digest on the next tick = %v, want today's", got)
@@ -369,7 +356,7 @@ func TestPlantEnvReadsTheHouseholdsOwnRoomClimate(t *testing.T) {
 		{hhB, 24, false},
 	}
 	for _, tc := range tests {
-		env := loop.PlantEnv(context.Background(), tc.hh, plant, domain.Species{})
+		env := loop.PlantEnv(context.Background(), household(tc.hh, time.UTC, 9), plant, domain.Species{})
 		if len(env.Indoor) != 1 || env.Indoor[0].TempC != tc.wantTempC {
 			t.Errorf("%s indoor = %+v, want its own room at %.0f °C", tc.hh, env.Indoor, tc.wantTempC)
 		}
@@ -401,8 +388,8 @@ func TestFrostAlertsAggregateNightsAndChooseProtection(t *testing.T) {
 		frostPlant("33333333-3333-3333-3333-333333333333", "Protected hydrangea", true, -5),
 		frostPlant("44444444-4444-4444-4444-444444444444", "Lifted shrub", true, -3),
 	}
-	loop.frostAlerts(context.Background(), hhA, today, rows)
-	loop.frostAlerts(context.Background(), hhA, today, rows)
+	loop.frostAlerts(context.Background(), household(hhA, time.UTC, 9), today, rows)
+	loop.frostAlerts(context.Background(), household(hhA, time.UTC, 9), today, rows)
 
 	cases := []struct {
 		row        store.PlantWithSpecies
@@ -454,8 +441,8 @@ func TestRestartAt907Sends920AfterSendDoesNot(t *testing.T) {
 
 	clk := &testClock{t: time.Date(2026, 3, 20, 9, 7, 0, 0, loc)}
 	first := New(Loop{
-		Clock: clk, Location: loc, DigestHour: 9, BaseURL: "https://x.invalid",
-		Lock: AlwaysLock{}, Households: households(hhA), Plants: plants, Events: events, Notify: n, Log: discardLog(),
+		Clock: clk, BaseURL: "https://x.invalid",
+		Lock: AlwaysLock{}, Households: households(loc, hhA), Plants: plants, Events: events, Notify: n, Log: discardLog(),
 	})
 	first.Tick(context.Background())
 	if len(n.digestSent(hhA)) != 1 {
@@ -464,8 +451,8 @@ func TestRestartAt907Sends920AfterSendDoesNot(t *testing.T) {
 
 	clk.set(time.Date(2026, 3, 20, 9, 20, 0, 0, loc))
 	second := New(Loop{
-		Clock: clk, Location: loc, DigestHour: 9, BaseURL: "https://x.invalid",
-		Lock: AlwaysLock{}, Households: households(hhA), Plants: plants, Events: events, Notify: n, Log: discardLog(),
+		Clock: clk, BaseURL: "https://x.invalid",
+		Lock: AlwaysLock{}, Households: households(loc, hhA), Plants: plants, Events: events, Notify: n, Log: discardLog(),
 	})
 	second.Tick(context.Background())
 	if len(n.digestSent(hhA)) != 1 {
@@ -485,14 +472,11 @@ func TestFailuresDoNotStopOtherActivities(t *testing.T) {
 
 	loop := New(Loop{
 		Clock:          &testClock{t: time.Date(2026, 3, 20, 10, 0, 0, 0, loc)},
-		Location:       loc,
-		DigestHour:     9,
 		BaseURL:        "https://x.invalid",
 		WeatherEnabled: true,
 		TadoEnabled:    true,
-		LocationKey:    "0.000,0.000",
 		Lock:           AlwaysLock{},
-		Households:     households(hhA),
+		Households:     households(loc, hhA),
 		Weather:        wx,
 		WAge:           fakeAge{},
 		Sampler:        samp,
@@ -525,12 +509,9 @@ func TestDatabaseListFailureLeavesLoopRunning(t *testing.T) {
 	wx := &fakeWeather{}
 	loop := New(Loop{
 		Clock:          &testClock{t: time.Date(2026, 3, 20, 10, 0, 0, 0, loc)},
-		Location:       loc,
-		DigestHour:     9,
 		WeatherEnabled: true,
-		LocationKey:    "1.000,2.000",
 		Lock:           AlwaysLock{},
-		Households:     households(hhA),
+		Households:     households(loc, hhA),
 		Weather:        wx,
 		WAge:           fakeAge{},
 		Plants:         &fakePlants{fail: map[domain.HouseholdID]error{hhA: errors.New("db down")}},
@@ -552,9 +533,9 @@ func TestLockNotHeldDoesNotTick(t *testing.T) {
 	loc := london(t)
 	n := newFakeNotify()
 	loop := New(Loop{
-		Clock:    &testClock{t: time.Date(2026, 3, 20, 10, 0, 0, 0, loc)},
-		Location: loc, DigestHour: 9, Lock: NeverLock{},
-		Households: households(hhA),
+		Clock:      &testClock{t: time.Date(2026, 3, 20, 10, 0, 0, 0, loc)},
+		Lock:       NeverLock{},
+		Households: households(loc, hhA),
 		Plants:     plantsIn(hhA, plantRow(uuid.Nil, time.Time{})),
 		Events:     &fakeEvents{}, Notify: n, Ticker: time.Hour, Log: discardLog(),
 	})
@@ -575,14 +556,12 @@ func TestWeatherFreshnessSkipsRefresh(t *testing.T) {
 	wx := &fakeWeather{}
 	loop := New(Loop{
 		Clock:          &testClock{t: now},
-		Location:       loc,
 		WeatherEnabled: true,
-		LocationKey:    "k",
 		Weather:        wx,
 		WAge:           fakeAge{at: now.Add(-20 * time.Minute)},
 		Log:            discardLog(),
 	})
-	if err := loop.refreshWeather(context.Background()); err != nil {
+	if err := loop.refreshWeather(context.Background(), household(hhA, loc, 9)); err != nil {
 		t.Fatal(err)
 	}
 	if wx.refreshN != 0 {
@@ -595,10 +574,8 @@ func TestTadoNeedsReauthOps(t *testing.T) {
 	n := newFakeNotify()
 	loop := New(Loop{
 		Clock:       &testClock{t: time.Date(2026, 3, 20, 10, 0, 0, 0, loc)},
-		Location:    loc,
-		DigestHour:  9,
 		TadoEnabled: true,
-		Households:  households(hhA, hhB),
+		Households:  households(loc, hhA, hhB),
 		Sampler: &fakeSampler{status: map[domain.HouseholdID]climate.LinkStatus{
 			hhA: {State: climate.StateNeedsReauth},
 			hhB: {State: climate.StateLinked},
@@ -625,10 +602,8 @@ func TestEmptyDayRecordsSkippedDigest(t *testing.T) {
 	n := newFakeNotify()
 	loop := New(Loop{
 		Clock:      &testClock{t: time.Date(2026, 3, 21, 10, 0, 0, 0, loc)},
-		Location:   loc,
-		DigestHour: 9,
 		BaseURL:    "https://x.invalid",
-		Households: households(hhA),
+		Households: households(loc, hhA),
 		Plants:     plantsIn(hhA, plantRow(id, acquired)),
 		Events:     &fakeEvents{},
 		Notify:     n,
@@ -649,8 +624,7 @@ func TestPurgeTelemetryCutoffIsSixMonths(t *testing.T) {
 	retain := &fakeRetain{}
 	loop := New(Loop{
 		Clock:      &testClock{t: now},
-		Location:   loc,
-		Households: households(hhA),
+		Households: households(loc, hhA),
 		Retain:     retain,
 		Log:        discardLog(),
 	})
@@ -658,7 +632,7 @@ func TestPurgeTelemetryCutoffIsSixMonths(t *testing.T) {
 	if retain.n != 1 {
 		t.Fatalf("purge n = %d, want 1", retain.n)
 	}
-	want := now.AddDate(0, -6, 0)
+	want := now.UTC().AddDate(0, -6, 0)
 	if !retain.before.Equal(want) {
 		t.Fatalf("cutoff = %s, want %s", retain.before, want)
 	}

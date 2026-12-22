@@ -21,12 +21,6 @@ func (h HouseholdID) String() string {
 // existing row to. Until sign-in exists, every request acts as it (SPEC §17).
 var DefaultHouseholdID = HouseholdID(uuid.MustParse("00000000-0000-0000-0000-000000000001"))
 
-type Household struct {
-	ID        HouseholdID
-	Name      string
-	CreatedAt time.Time
-}
-
 type Location string
 
 const (

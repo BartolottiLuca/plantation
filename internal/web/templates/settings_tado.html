@@ -1,10 +1,7 @@
 {{define "title"}}Tado · Settings · Sillgrove{{end}}
 {{define "content"}}
 <h1>Tado</h1>
-<p class="settings-links">
-  <a href="/settings/tado" aria-current="page">Tado</a>
-  <a href="/settings/diagnostics">Diagnostics</a>
-</p>
+{{template "settings-links" "tado"}}
 {{template "tado-status" .}}
 {{end}}
 

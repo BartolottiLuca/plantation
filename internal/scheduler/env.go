@@ -12,16 +12,15 @@ import (
 
 // PlantEnv builds the care.EnvSeries for one of hh's plants, reading hh's room
 // climate. web.Server.Env can point here.
-func (l *Loop) PlantEnv(ctx context.Context, hh domain.HouseholdID, p domain.Plant, _ domain.Species) care.EnvSeries {
-	today := l.today()
-	from := today.AddDays(-envLookbackDays)
-	to := today.AddDays(envHorizonDays)
+func (l *Loop) PlantEnv(ctx context.Context, hh domain.Household, p domain.Plant, _ domain.Species) care.EnvSeries {
+	today := l.today(hh)
+	from, to := envRange(today)
 
 	var env care.EnvSeries
-	if l.WeatherEnabled && l.Weather != nil {
-		got, err := l.Weather.Series(ctx, from, to)
+	if l.WeatherEnabled {
+		got, err := l.outdoorSeries(ctx, hh, today)
 		if err != nil {
-			l.Log.Error("reading weather series", "household_id", hh.String(), "err", err)
+			l.Log.Error("reading weather series", "household_id", hh.ID.String(), "err", err)
 		} else {
 			env = got
 		}
@@ -34,9 +33,9 @@ func (l *Loop) PlantEnv(ctx context.Context, hh domain.HouseholdID, p domain.Pla
 		return env
 	}
 
-	means, err := l.Climate.DailyMeans(ctx, hh, *p.TadoRoomID, from, to)
+	means, err := l.Climate.DailyMeans(ctx, hh.ID, *p.TadoRoomID, hh.Settings.Zone, from, to)
 	if err != nil {
-		l.Log.Error("reading indoor daily means", "household_id", hh.String(), "err", err)
+		l.Log.Error("reading indoor daily means", "household_id", hh.ID.String(), "err", err)
 		env.IndoorDataStale = true
 		return env
 	}
@@ -49,10 +48,10 @@ func (l *Loop) PlantEnv(ctx context.Context, hh domain.HouseholdID, p domain.Pla
 		})
 	}
 
-	latest, err := l.Climate.LatestSample(ctx, hh, *p.TadoRoomID)
+	latest, err := l.Climate.LatestSample(ctx, hh.ID, *p.TadoRoomID)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
-			l.Log.Error("reading latest indoor sample", "household_id", hh.String(), "err", err)
+			l.Log.Error("reading latest indoor sample", "household_id", hh.ID.String(), "err", err)
 		}
 		env.IndoorDataStale = true
 		return env
@@ -63,17 +62,17 @@ func (l *Loop) PlantEnv(ctx context.Context, hh domain.HouseholdID, p domain.Pla
 	return env
 }
 
-func (l *Loop) envRange() (from, to domain.Date) {
-	today := l.today()
+func envRange(today domain.Date) (from, to domain.Date) {
 	return today.AddDays(-envLookbackDays), today.AddDays(envHorizonDays)
 }
 
-func (l *Loop) outdoorSeries(ctx context.Context) (care.EnvSeries, error) {
-	if l.Weather == nil {
+func (l *Loop) outdoorSeries(ctx context.Context, hh domain.Household, today domain.Date) (care.EnvSeries, error) {
+	at := hh.Settings.Coordinates
+	if l.Weather == nil || at == nil {
 		return care.EnvSeries{}, nil
 	}
-	from, to := l.envRange()
-	got, err := l.Weather.Series(ctx, from, to)
+	from, to := envRange(today)
+	got, err := l.Weather.Series(ctx, *at, today, from, to)
 	if err != nil {
 		return care.EnvSeries{}, fmt.Errorf("weather series: %w", err)
 	}

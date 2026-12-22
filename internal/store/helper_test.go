@@ -106,9 +106,24 @@ func resetData(t *testing.T, pool *pgxpool.Pool) {
 	if err != nil {
 		t.Fatalf("resetData: %v", err)
 	}
+	if _, err := pool.Exec(ctx, `TRUNCATE household_settings, notification_targets`); err != nil {
+		t.Fatalf("resetData: %v", err)
+	}
 	if _, err := pool.Exec(ctx, `DELETE FROM households WHERE id <> $1`, uuid.UUID(home)); err != nil {
 		t.Fatalf("resetData: %v", err)
 	}
+	if _, err := NewHouseholdRepo(pool).ImportSettings(ctx, home, settingsIn(t, "UTC"), ""); err != nil {
+		t.Fatalf("resetData: %v", err)
+	}
+}
+
+func settingsIn(t *testing.T, zone string) domain.HouseholdSettings {
+	t.Helper()
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return domain.HouseholdSettings{Zone: loc, DigestHour: 9}
 }
 
 func openFreshDB(t *testing.T) *pgxpool.Pool {

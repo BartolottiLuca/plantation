@@ -1,8 +1,8 @@
 {{- if gt (.Values.replicaCount | int) 1 }}
 {{- fail "replicaCount must stay 1 — SPEC.md §9/§14: two schedulers race Tado token refreshes and can double-send the Discord digest." }}
 {{- end }}
-{{- if and .Values.config.weatherEnabled (or (eq .Values.config.latitude nil) (eq .Values.config.longitude nil)) }}
-{{- fail "config.weatherEnabled is true but config.latitude/config.longitude are unset — fill them in (see deploy/README.md) or set config.weatherEnabled: false." }}
+{{- if ne (kindIs "invalid" .Values.config.latitude) (kindIs "invalid" .Values.config.longitude) }}
+{{- fail "config.latitude and config.longitude go together: set both or neither (see deploy/README.md)." }}
 {{- end }}
 {{- if and .Values.postgresql.enabled (not (eq .Values.externalDatabase.existingSecretName "")) }}
 {{- fail "postgresql.enabled and externalDatabase.existingSecretName are both set — pick one database source." }}

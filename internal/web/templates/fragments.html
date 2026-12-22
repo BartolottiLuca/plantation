@@ -40,3 +40,11 @@
   <button type="submit">Save</button>
 </form>
 {{end}}
+
+{{define "settings-links"}}
+<p class="settings-links">
+  <a href="/settings/household"{{if eq . "household"}} aria-current="page"{{end}}>Household</a>
+  <a href="/settings/tado"{{if eq . "tado"}} aria-current="page"{{end}}>Tado</a>
+  <a href="/settings/diagnostics"{{if eq . "diagnostics"}} aria-current="page"{{end}}>Diagnostics</a>
+</p>
+{{end}}

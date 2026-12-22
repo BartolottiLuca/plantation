@@ -88,7 +88,7 @@ func (s *Server) draftingEnabled() bool {
 	return !noop
 }
 
-func (s *Server) speciesList(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) speciesList(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	all, err := s.Species.List(r.Context())
 	if err != nil {
 		s.internal(w, hh, "listing species", err)
@@ -118,7 +118,7 @@ func originLabel(o domain.SpeciesOrigin) string {
 	}
 }
 
-func (s *Server) newSpeciesGET(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) newSpeciesGET(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	q := r.URL.Query()
 	if q.Get("manual") == "1" || !s.draftingEnabled() {
 		f := blankSpeciesForm()
@@ -138,7 +138,7 @@ func (s *Server) newSpeciesGET(w http.ResponseWriter, r *http.Request, hh domain
 	})
 }
 
-func (s *Server) draftPOST(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) draftPOST(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	if !s.draftingEnabled() {
 		s.redirect(w, r, "/species/new?manual=1")
 		return
@@ -165,12 +165,12 @@ func (s *Server) draftPOST(w http.ResponseWriter, r *http.Request, hh domain.Hou
 			return
 		}
 	}
-	if !s.draftLimit.allow(hh, s.Clock.Now()) {
+	if !s.draftLimit.allow(hh.ID, s.Clock.Now()) {
 		ask.Error = "That is a lot of drafts for one hour. Try again a little later, or fill the species in by hand."
 		s.render(w, http.StatusTooManyRequests, "species_ask.html", ask)
 		return
 	}
-	id, err := s.drafts.start(s.Clock.Now(), hh, req, s.draftAndSave(hh, req))
+	id, err := s.drafts.start(s.Clock.Now(), hh.ID, req, s.draftAndSave(hh, req))
 	if err != nil {
 		s.internal(w, hh, "starting species draft", err)
 		return
@@ -209,7 +209,7 @@ var errSaveFailed = errors.New("saving the drafted species failed")
 // draftAndSave is the whole background job: draft, and if the draft is clean and
 // the model was reasonably sure of the plant, store it straight away. Anything
 // else waits for a person, and an existing species is never overwritten.
-func (s *Server) draftAndSave(hh domain.HouseholdID, req species.Request) func(context.Context) draftOutcome {
+func (s *Server) draftAndSave(hh domain.Household, req species.Request) func(context.Context) draftOutcome {
 	drafter, repo := s.Drafter, s.Species
 	return func(ctx context.Context) draftOutcome {
 		res, err := drafter.Draft(ctx, req)
@@ -231,14 +231,14 @@ func (s *Server) draftAndSave(hh domain.HouseholdID, req species.Request) func(c
 			case err == nil:
 				out.Existing = &existing
 			case !errors.Is(err, store.ErrNotFound):
-				slog.Warn("checking a drafted species against the catalog", "household_id", hh.String(), "slug", res.Species.Slug, "err", err)
+				slog.Warn("checking a drafted species against the catalog", "household_id", hh.ID.String(), "slug", res.Species.Slug, "err", err)
 			}
 			return out
 		}
 		err = repo.Create(ctx, res.Species)
 		switch {
 		case err == nil:
-			slog.Info("drafted species saved", "household_id", hh.String(), "slug", res.Species.Slug, "model", res.Model)
+			slog.Info("drafted species saved", "household_id", hh.ID.String(), "slug", res.Species.Slug, "model", res.Model)
 			return draftOutcome{State: draftSaved, Result: res}
 		case errors.Is(err, store.ErrConflict):
 			existing, gerr := repo.Get(ctx, res.Species.Slug)
@@ -247,7 +247,7 @@ func (s *Server) draftAndSave(hh domain.HouseholdID, req species.Request) func(c
 			}
 			err = gerr
 		}
-		slog.Error("saving drafted species", "household_id", hh.String(), "slug", res.Species.Slug, "err", err)
+		slog.Error("saving drafted species", "household_id", hh.ID.String(), "slug", res.Species.Slug, "err", err)
 		return draftOutcome{State: draftFailed, Err: fmt.Errorf("%w: %w", errSaveFailed, err)}
 	}
 }
@@ -259,8 +259,8 @@ func capitalise(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
-func (s *Server) draftGET(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
-	job, ok := s.drafts.get(hh, r.PathValue("id"))
+func (s *Server) draftGET(w http.ResponseWriter, r *http.Request, hh domain.Household) {
+	job, ok := s.drafts.get(hh.ID, r.PathValue("id"))
 	if !ok {
 		s.notFound(w)
 		return
@@ -294,7 +294,7 @@ func (s *Server) draftGET(w http.ResponseWriter, r *http.Request, hh domain.Hous
 			Existing: job.Existing,
 		})
 	default:
-		slog.Warn("species draft failed", "household_id", hh.String(), "err", job.Err)
+		slog.Warn("species draft failed", "household_id", hh.ID.String(), "err", job.Err)
 		s.render(w, http.StatusOK, "species_drafting.html", draftStatusData{
 			page:    s.page(r, hh, "add"),
 			ID:      job.ID,
@@ -334,7 +334,7 @@ func draftFailureMessage(err error) string {
 	}
 }
 
-func (s *Server) renderReview(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID, job draftJob) {
+func (s *Server) renderReview(w http.ResponseWriter, r *http.Request, hh domain.Household, job draftJob) {
 	res := job.Result
 	f := speciesFormFromDraft(res)
 	info := &draftInfo{
@@ -357,7 +357,7 @@ func (s *Server) renderReview(w http.ResponseWriter, r *http.Request, hh domain.
 	})
 }
 
-func (s *Server) createSpeciesPOST(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) createSpeciesPOST(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	f := parseSpeciesForm(r)
 	sp, rows := f.build()
 	recomputed := f.reconcileIntervals(&sp)
@@ -395,7 +395,7 @@ func (s *Server) createSpeciesPOST(w http.ResponseWriter, r *http.Request, hh do
 	s.redirect(w, r, "/plants/new?species="+queryEscape(sp.Slug))
 }
 
-func (s *Server) editSpeciesGET(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) editSpeciesGET(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	sp, err := s.Species.Get(r.Context(), r.PathValue("slug"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -418,7 +418,7 @@ func editData(sp domain.Species, f speciesForm) speciesFormData {
 	}
 }
 
-func (s *Server) editSpeciesPOST(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) editSpeciesPOST(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	current, err := s.Species.Get(r.Context(), r.PathValue("slug"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -454,7 +454,7 @@ func (s *Server) editSpeciesPOST(w http.ResponseWriter, r *http.Request, hh doma
 	s.redirect(w, r, "/species")
 }
 
-func (s *Server) renderSpeciesForm(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID, status int, d speciesFormData) {
+func (s *Server) renderSpeciesForm(w http.ResponseWriter, r *http.Request, hh domain.Household, status int, d speciesFormData) {
 	nav := "add"
 	if d.Edit {
 		nav = "species"

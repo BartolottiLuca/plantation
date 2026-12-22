@@ -136,15 +136,17 @@ func serve() int {
 			}
 			return
 		}
-		if err := store.Migrate(ctx, pool); err != nil {
-			log.Error("migrate", "err", err)
+		if err := prepareDatabase(ctx, pool, cfg.Seeds, log); err != nil {
+			log.Error("preparing database", "err", err)
 			pool.Close()
 			return
 		}
 
 		// Mount UI and start the scheduler before flipping /readyz so a
 		// ready pod already has routes and the tick is running.
-		startRuntime(ctx, mux, pool, cfg, log)
+		loop, ui := newRuntime(pool, cfg, wallClock{}, weather.NewClient(), log)
+		ui.Register(mux)
+		go loop.Run(ctx)
 		db.set(pool)
 		log.Info("database ready")
 	}()
@@ -153,11 +155,9 @@ func serve() int {
 		"version", web.Version,
 		"commit", web.Commit,
 		"http_addr", ln.Addr().String(),
-		"tz", cfg.Timezone,
-		"digest_hour", cfg.DigestHour,
 		"weather_enabled", cfg.WeatherEnabled,
 		"tado_enabled", cfg.TadoEnabled,
-		"discord_configured", cfg.DiscordWebhook != "",
+		"discord_enabled", cfg.DiscordEnabled,
 	)
 
 	select {
@@ -182,8 +182,11 @@ func serve() int {
 	return 0
 }
 
-func startRuntime(ctx context.Context, mux *http.ServeMux, pool *pgxpool.Pool, cfg config.Config, log *slog.Logger) {
-	clk := wallClock{}
+// newRuntime wires the scheduler and the UI and starts neither. The clock and
+// the weather provider are arguments so a test can run the real thing.
+func newRuntime(pool *pgxpool.Pool, cfg config.Config, clk care.Clock, forecast weather.WeatherProvider, log *slog.Logger) (*scheduler.Loop, *web.Server) {
+	householdRepo := store.NewHouseholdRepo(pool)
+	targetRepo := store.NewNotificationTargetRepo(pool)
 	plantRepo := store.NewPlantRepo(pool)
 	eventRepo := store.NewCareEventRepo(pool)
 	// One repo, both readers: the dashboard and the digest must apply the
@@ -195,12 +198,10 @@ func startRuntime(ctx context.Context, mux *http.ServeMux, pool *pgxpool.Pool, c
 	var weatherSvc *weather.Service
 	var weatherRepo *store.WeatherRepo
 	var weatherAge scheduler.WeatherAge
-	var locationKey string
 	if cfg.WeatherEnabled {
 		weatherRepo = store.NewWeatherRepo(pool)
-		weatherSvc = weather.NewService(weather.NewClient(cfg.Timezone), weatherRepo, cfg.Latitude, cfg.Longitude, clk, log)
+		weatherSvc = weather.NewService(forecast, weatherRepo, clk, log)
 		weatherAge = weatherRepo
-		locationKey = fmt.Sprintf("%.3f,%.3f", cfg.Latitude, cfg.Longitude)
 	}
 
 	var auth *tado.Client
@@ -213,8 +214,8 @@ func startRuntime(ctx context.Context, mux *http.ServeMux, pool *pgxpool.Pool, c
 	var notifier scheduler.Notifier = &notify.NoopNotifier{}
 	var uiNotify notify.Notifier
 	var sweeper scheduler.Sweeper
-	if cfg.DiscordWebhook != "" {
-		outbox := notify.NewOutboxNotifier(store.NewNotificationRepo(pool), cfg.DiscordWebhook, notify.WithNow(clk.Now))
+	if cfg.DiscordEnabled {
+		outbox := notify.NewOutboxNotifier(store.NewNotificationRepo(pool), targetRepo, notify.WithNow(clk.Now))
 		notifier = outbox
 		sweeper = outbox
 		uiNotify = outbox
@@ -222,14 +223,11 @@ func startRuntime(ctx context.Context, mux *http.ServeMux, pool *pgxpool.Pool, c
 
 	loop := scheduler.New(scheduler.Loop{
 		Clock:          clk,
-		Location:       cfg.Location,
-		DigestHour:     cfg.DigestHour,
 		BaseURL:        cfg.BaseURL,
-		LocationKey:    locationKey,
 		WeatherEnabled: cfg.WeatherEnabled,
 		TadoEnabled:    cfg.TadoEnabled,
 		Lock:           scheduler.PoolLocker{Pool: pool},
-		Households:     store.NewHouseholdRepo(pool),
+		Households:     householdRepo,
 		Weather:        weatherSource(weatherSvc),
 		WAge:           weatherAge,
 		Sampler:        asSampler(sampler),
@@ -254,33 +252,75 @@ func startRuntime(ctx context.Context, mux *http.ServeMux, pool *pgxpool.Pool, c
 	log.Info("species drafting", "enabled", cfg.OpenAIAPIKey != "")
 
 	ui := web.NewServer(web.Server{
-		Drafter:     drafter,
-		Plants:      plantRepo,
-		Species:     store.NewSpeciesRepo(pool),
-		Events:      eventRepo,
-		Tasks:       taskRepo,
-		Clock:       clk,
-		Location:    cfg.Location,
-		WriteToken:  cfg.WriteToken,
-		Rooms:       roomLister(sampler),
-		Env:         loop.PlantEnv,
-		Tado:        tadoLinker(auth),
-		Notifier:    uiNotify,
-		BaseURL:     cfg.BaseURL,
-		WeatherAge:  webWeatherAge(weatherRepo),
-		Weather:     weatherSeries(weatherSvc),
-		LocationKey: locationKey,
-		Scheduler:   loop,
-		Household:   defaultHousehold,
+		Drafter:    drafter,
+		Plants:     plantRepo,
+		Species:    store.NewSpeciesRepo(pool),
+		Events:     eventRepo,
+		Tasks:      taskRepo,
+		Clock:      clk,
+		Settings:   householdRepo,
+		Targets:    targetRepo,
+		WriteToken: cfg.WriteToken,
+		Rooms:      roomLister(sampler),
+		Env:        loop.PlantEnv,
+		Tado:       tadoLinker(auth),
+		Notifier:   uiNotify,
+		BaseURL:    cfg.BaseURL,
+		WeatherAge: webWeatherAge(weatherRepo),
+		Weather:    weatherSeries(weatherSvc),
+		Scheduler:  loop,
+		Household:  defaultHousehold(householdRepo),
 	})
-	ui.Register(mux)
+	return loop, ui
+}
 
-	go loop.Run(ctx)
+// prepareDatabase migrates, then gives the default household its first settings
+// from the seeds if it has none (SPEC §18). Every command that opens the
+// database goes through it.
+func prepareDatabase(ctx context.Context, pool *pgxpool.Pool, seeds config.Seeds, log *slog.Logger) error {
+	if err := store.Migrate(ctx, pool); err != nil {
+		return fmt.Errorf("migrating: %w", err)
+	}
+	households := store.NewHouseholdRepo(pool)
+	has, err := households.HasSettings(ctx, domain.DefaultHouseholdID)
+	if err != nil {
+		return err
+	}
+	if has {
+		if len(seeds.Set) > 0 {
+			log.Info("ignoring variables that only seed a new database; the settings page decides now", "variables", seeds.Set)
+		}
+		return nil
+	}
+
+	if seeds.Zone == nil {
+		return errors.New("PLANTATION_TZ is required the first time: the household has no timezone yet")
+	}
+	settings := domain.HouseholdSettings{Zone: seeds.Zone, DigestHour: seeds.DigestHour}
+	if seeds.Latitude != nil && seeds.Longitude != nil {
+		settings.Coordinates = &domain.Coordinates{Lat: *seeds.Latitude, Lon: *seeds.Longitude}
+	}
+	var webhook string
+	if seeds.DiscordWebhook != "" {
+		if webhook, err = notify.ParseWebhook(seeds.DiscordWebhook); err != nil {
+			return fmt.Errorf("PLANTATION_DISCORD_WEBHOOK_URL: %w", err)
+		}
+	}
+	imported, err := households.ImportSettings(ctx, domain.DefaultHouseholdID, settings, webhook)
+	if err != nil {
+		return err
+	}
+	if imported {
+		log.Info("household settings created from the environment", "variables", seeds.Set)
+	}
+	return nil
 }
 
 // Sign-in (ROADMAP phase 3) replaces this resolver and nothing else (SPEC §17).
-func defaultHousehold(*http.Request) (domain.HouseholdID, error) {
-	return domain.DefaultHouseholdID, nil
+func defaultHousehold(households *store.HouseholdRepo) func(*http.Request) (domain.Household, error) {
+	return func(r *http.Request) (domain.Household, error) {
+		return households.Get(r.Context(), domain.DefaultHouseholdID)
+	}
 }
 
 func weatherSource(svc *weather.Service) scheduler.WeatherSource {
@@ -334,7 +374,8 @@ func webWeatherAge(r *store.WeatherRepo) web.WeatherAge {
 
 // backfillWeather is a one-off wider fetch (default 30 days of history vs.
 // Refresh's fixed 7, per SPEC.md §10.1) for recovering the cache after an
-// outage longer than a week. It opens and migrates its own pool rather than
+// outage longer than a week, or for giving a new location some history. It
+// covers every location any household has. It opens and migrates its own pool rather than
 // requiring serve to be running, since it is meant to be run by hand.
 func backfillWeather(args []string) int {
 	cfg, err := config.Load()
@@ -343,8 +384,7 @@ func backfillWeather(args []string) int {
 		return 1
 	}
 	if !cfg.WeatherEnabled {
-		fmt.Fprintln(os.Stderr, "backfill-weather: weather is not enabled "+
-			"(set PLANTATION_WEATHER_ENABLED=true with PLANTATION_LATITUDE/PLANTATION_LONGITUDE)")
+		fmt.Fprintln(os.Stderr, "backfill-weather: weather is off (PLANTATION_WEATHER_ENABLED=false)")
 		return 1
 	}
 
@@ -369,24 +409,50 @@ func backfillWeather(args []string) int {
 		return 1
 	}
 	defer pool.Close()
-	if err := store.Migrate(ctx, pool); err != nil {
-		log.Error("migrate", "err", err)
+	if err := prepareDatabase(ctx, pool, cfg.Seeds, log); err != nil {
+		log.Error("preparing database", "err", err)
 		return 1
 	}
 
-	client := weather.NewClient(cfg.Timezone)
-	repo := store.NewWeatherRepo(pool)
-	if err := weather.RunBackfill(ctx, client, repo, cfg.Latitude, cfg.Longitude, wideDays); err != nil {
-		log.Error("backfill weather", "err", err)
+	n, err := backfillLocations(ctx, pool, weather.NewClient(), wideDays)
+	if err != nil {
+		log.Error("backfill weather", "locations_done", n, "err", err)
 		return 1
 	}
-	log.Info("weather backfill complete", "days", wideDays)
+	if n == 0 {
+		fmt.Fprintln(os.Stderr, "backfill-weather: no household has a location")
+		return 1
+	}
+	log.Info("weather backfill complete", "days", wideDays, "locations", n)
 	return 0
+}
+
+// backfillLocations fetches each distinct location once and counts the ones
+// that succeeded. One failure does not stop the rest.
+func backfillLocations(ctx context.Context, pool *pgxpool.Pool, forecast weather.WeatherProvider, wideDays int) (int, error) {
+	households, err := store.NewHouseholdRepo(pool).List(ctx)
+	errs := []error{err}
+	repo := store.NewWeatherRepo(pool)
+	seen := map[string]bool{}
+	done := 0
+	for _, hh := range households {
+		at := hh.Settings.Coordinates
+		if at == nil || seen[at.Key()] {
+			continue
+		}
+		seen[at.Key()] = true
+		if err := weather.RunBackfill(ctx, forecast, repo, *at, wideDays); err != nil {
+			errs = append(errs, fmt.Errorf("the location of household %s: %w", hh.ID, err))
+			continue
+		}
+		done++
+	}
+	return done, errors.Join(errs...)
 }
 
 // sendTestDigest sends a single synthetic digest through the real Discord
 // outbox (SendOnce's claim-then-send protocol, per SPEC.md §8), so an
-// operator can verify PLANTATION_DISCORD_WEBHOOK_URL end-to-end. It needs a
+// operator can verify a household's webhook end-to-end. It needs a
 // live pool because OutboxNotifier's claim row lives in Postgres, same as
 // the eventual scheduled sends.
 func sendTestDigest(args []string) int {
@@ -400,8 +466,8 @@ func sendTestDigest(args []string) int {
 		fmt.Fprintf(os.Stderr, "config: %v\n", err)
 		return 1
 	}
-	if cfg.DiscordWebhook == "" {
-		fmt.Fprintln(os.Stderr, "send-test-digest: PLANTATION_DISCORD_WEBHOOK_URL is not set")
+	if !cfg.DiscordEnabled {
+		fmt.Fprintln(os.Stderr, "send-test-digest: notifications are off (PLANTATION_DISCORD_ENABLED=false)")
 		return 1
 	}
 
@@ -416,8 +482,8 @@ func sendTestDigest(args []string) int {
 		return 1
 	}
 	defer pool.Close()
-	if err := store.Migrate(ctx, pool); err != nil {
-		log.Error("migrate", "err", err)
+	if err := prepareDatabase(ctx, pool, cfg.Seeds, log); err != nil {
+		log.Error("preparing database", "err", err)
 		return 1
 	}
 
@@ -430,7 +496,18 @@ func sendTestDigest(args []string) int {
 		return 1
 	}
 
-	notifier := notify.NewOutboxNotifier(store.NewNotificationRepo(pool), cfg.DiscordWebhook)
+	targets := store.NewNotificationTargetRepo(pool)
+	has, err := targets.HasWebhook(ctx, hh)
+	if err != nil {
+		log.Error("check notification target", "household_id", hh.String(), "err", err)
+		return 1
+	}
+	if !has {
+		fmt.Fprintf(os.Stderr, "send-test-digest: household %s has no Discord webhook; set one on its settings page\n", hh)
+		return 1
+	}
+
+	notifier := notify.NewOutboxNotifier(store.NewNotificationRepo(pool), targets)
 	// Pass time.Now explicitly rather than relying on RunSendTestDigest's
 	// nil-fallback, so the clock read stays visibly owned by cmd (AGENTS.md:
 	// "no time.Now() outside cmd").

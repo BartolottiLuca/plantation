@@ -5,7 +5,6 @@ import (
 	"html/template"
 	"log/slog"
 	"net/http"
-	"time"
 
 	"github.com/BartolottiLuca/plantation/internal/care"
 	"github.com/BartolottiLuca/plantation/internal/climate"
@@ -57,27 +56,44 @@ type RoomLister interface {
 }
 
 // EnvFunc builds the environment series for a plant. Nil means empty EnvSeries.
-type EnvFunc func(ctx context.Context, hh domain.HouseholdID, plant domain.Plant, species domain.Species) care.EnvSeries
+type EnvFunc func(ctx context.Context, hh domain.Household, plant domain.Plant, species domain.Species) care.EnvSeries
+
+// SettingsRepo saves a household's settings; Server.Household reads them.
+// *store.HouseholdRepo satisfies it.
+type SettingsRepo interface {
+	UpdateSettings(ctx context.Context, hh domain.HouseholdID, settings domain.HouseholdSettings) error
+}
+
+// NotificationTargets sets, removes and asks after a household's webhook. It
+// leaves out the method that reads the URL, so no page can show it (SPEC §18).
+// *store.NotificationTargetRepo satisfies it.
+type NotificationTargets interface {
+	HasWebhook(ctx context.Context, hh domain.HouseholdID) (bool, error)
+	SetWebhook(ctx context.Context, hh domain.HouseholdID, url string) error
+	ClearWebhook(ctx context.Context, hh domain.HouseholdID) error
+}
 
 var (
-	_ PlantRepo     = (*store.PlantRepo)(nil)
-	_ SpeciesRepo   = (*store.SpeciesRepo)(nil)
-	_ CareEventRepo = (*store.CareEventRepo)(nil)
-	_ CareTaskRepo  = (*store.CareTaskRepo)(nil)
-	_ RoomLister    = (*climate.NoopClimate)(nil)
+	_ SettingsRepo        = (*store.HouseholdRepo)(nil)
+	_ NotificationTargets = (*store.NotificationTargetRepo)(nil)
+	_ PlantRepo           = (*store.PlantRepo)(nil)
+	_ SpeciesRepo         = (*store.SpeciesRepo)(nil)
+	_ CareEventRepo       = (*store.CareEventRepo)(nil)
+	_ CareTaskRepo        = (*store.CareTaskRepo)(nil)
+	_ RoomLister          = (*climate.NoopClimate)(nil)
 )
 
 // Server is the plant tracker UI. Health routes stay on RegisterHealth.
 type Server struct {
-	// Household names the household a request acts for (SPEC §17).
-	Household func(*http.Request) (domain.HouseholdID, error)
+	// Household resolves the household a request acts for, settings included
+	// (SPEC §17, §18). Every page shows dates in its timezone.
+	Household func(*http.Request) (domain.Household, error)
 
-	Plants   PlantRepo
-	Species  SpeciesRepo
-	Events   CareEventRepo
-	Tasks    CareTaskRepo
-	Clock    care.Clock
-	Location *time.Location
+	Plants  PlantRepo
+	Species SpeciesRepo
+	Events  CareEventRepo
+	Tasks   CareTaskRepo
+	Clock   care.Clock
 	// WriteToken, when non-empty, is required as Authorization: Bearer on POSTs.
 	WriteToken string
 	Rooms      RoomLister
@@ -89,13 +105,15 @@ type Server struct {
 	// disables drafting and leaves the manual form as the only way in.
 	Drafter species.Drafter
 
-	// Settings (C11). Nil optional seams render a disabled explanation, not a 500.
+	Settings SettingsRepo
+	Targets  NotificationTargets
+
+	// Settings pages (C11). Nil optional seams render a disabled explanation, not a 500.
 	Tado              TadoLinker
 	Notifier          notify.Notifier
 	BaseURL           string
 	WeatherAge        WeatherAge
 	Weather           WeatherSeries
-	LocationKey       string
 	Scheduler         SchedulerStat
 	LastNotifications func(context.Context, domain.HouseholdID) (NotificationSnapshot, error)
 
@@ -105,7 +123,7 @@ type Server struct {
 	draftLimit *draftLimits
 }
 
-// NewServer copies opts, parses embedded templates, and defaults a nil Location to UTC.
+// NewServer copies opts and parses embedded templates.
 // Clock and Household must be non-nil; cmd passes a wall clock and its resolver.
 func NewServer(opts Server) *Server {
 	if opts.Clock == nil {
@@ -115,9 +133,6 @@ func NewServer(opts Server) *Server {
 		panic("web.NewServer: Household is required")
 	}
 	s := opts
-	if s.Location == nil {
-		s.Location = time.UTC
-	}
 	s.pages = parsePages()
 	s.tadoFlows = newTadoFlows()
 	s.drafts = newDraftStore()
@@ -154,7 +169,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 }
 
 // scopedHandler is a route that acts for one household.
-type scopedHandler func(http.ResponseWriter, *http.Request, domain.HouseholdID)
+type scopedHandler func(http.ResponseWriter, *http.Request, domain.Household)
 
 func (s *Server) read(next scopedHandler) http.HandlerFunc {
 	return s.scoped(false, next)
@@ -180,25 +195,18 @@ func (s *Server) scoped(requireWrite bool, next scopedHandler) http.HandlerFunc 
 	})
 }
 
-func (s *Server) loc() *time.Location {
-	if s.Location == nil {
-		return time.UTC
-	}
-	return s.Location
+func (s *Server) today(hh domain.Household) domain.Date {
+	return domain.TodayIn(s.Clock.Now(), hh.Settings.Zone)
 }
 
-func (s *Server) today() domain.Date {
-	return domain.TodayIn(s.Clock.Now(), s.loc())
-}
-
-func (s *Server) digestFailed(ctx context.Context, hh domain.HouseholdID) bool {
+func (s *Server) digestFailed(ctx context.Context, hh domain.Household) bool {
 	if s.LastDigestFailed == nil {
 		return false
 	}
-	return s.LastDigestFailed(ctx, hh)
+	return s.LastDigestFailed(ctx, hh.ID)
 }
 
-func (s *Server) envFor(ctx context.Context, hh domain.HouseholdID, p domain.Plant, sp domain.Species) care.EnvSeries {
+func (s *Server) envFor(ctx context.Context, hh domain.Household, p domain.Plant, sp domain.Species) care.EnvSeries {
 	if s.Env == nil {
 		return care.EnvSeries{}
 	}

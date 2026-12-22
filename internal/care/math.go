@@ -134,11 +134,6 @@ func normalizeBounds(lo, hi int) (int, int) {
 	return lo, hi
 }
 
-func civilDate(t time.Time) domain.Date {
-	y, m, d := t.Date()
-	return domain.Date{Year: y, Month: m, Day: d}
-}
-
 func lastEvent(events []domain.CareEvent, kind domain.TaskKind) (domain.CareEvent, bool) {
 	var best domain.CareEvent
 	found := false
@@ -154,17 +149,17 @@ func lastEvent(events []domain.CareEvent, kind domain.TaskKind) (domain.CareEven
 	return best, found
 }
 
-func startDate(acquiredAt *time.Time, events []domain.CareEvent, kind domain.TaskKind, today domain.Date) domain.Date {
+func startDate(acquiredAt *time.Time, events []domain.CareEvent, kind domain.TaskKind, zone *time.Location, today domain.Date) domain.Date {
 	if e, ok := lastEvent(events, kind); ok {
-		return civilDate(e.DoneAt)
+		return domain.TodayIn(e.DoneAt, zone)
 	}
-	return addedOn(acquiredAt, today)
+	return addedOn(acquiredAt, zone, today)
 }
 
 // Counting from today instead would restart on every read, and the task would never come due.
-func addedOn(acquiredAt *time.Time, today domain.Date) domain.Date {
+func addedOn(acquiredAt *time.Time, zone *time.Location, today domain.Date) domain.Date {
 	if acquiredAt != nil && !acquiredAt.IsZero() {
-		return civilDate(*acquiredAt)
+		return domain.TodayIn(*acquiredAt, zone)
 	}
 	return today
 }

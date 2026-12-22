@@ -3,6 +3,7 @@ package weather
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -32,9 +33,6 @@ const (
 // Client fetches daily weather from Open-Meteo's forecast endpoint. It
 // implements WeatherProvider.
 type Client struct {
-	// Timezone is the IANA string sent as Open-Meteo's timezone parameter,
-	// which controls where the API's notion of "today" falls.
-	Timezone string
 	// BaseURL overrides the public endpoint; tests point it at an httptest
 	// server. Empty means the real Open-Meteo host.
 	BaseURL string
@@ -44,8 +42,8 @@ type Client struct {
 }
 
 // NewClient returns a Client that talks to the real Open-Meteo endpoint.
-func NewClient(timezone string) *Client {
-	return &Client{Timezone: timezone}
+func NewClient() *Client {
+	return &Client{}
 }
 
 var _ WeatherProvider = (*Client)(nil)
@@ -54,8 +52,8 @@ var _ WeatherProvider = (*Client)(nil)
 // one coordinate, ascending by date. Callers label their own semantics: the
 // normal refresh path always passes 7 (SPEC.md §10.1's self-healing window),
 // a one-off backfill after a long outage passes something wider.
-func (c *Client) Daily(ctx context.Context, lat, lon float64, pastDays int) ([]DailyWeather, error) {
-	reqURL := c.requestURL(lat, lon, pastDays)
+func (c *Client) Daily(ctx context.Context, at domain.Coordinates, pastDays int) ([]DailyWeather, error) {
+	reqURL := c.requestURL(at, pastDays)
 
 	body, err := fetchWithRetry(ctx, c.httpClient(), reqURL)
 	if err != nil {
@@ -70,11 +68,13 @@ func (c *Client) Daily(ctx context.Context, lat, lon float64, pastDays int) ([]D
 	return toDailyWeather(resp, pastDays)
 }
 
-func (c *Client) requestURL(lat, lon float64, pastDays int) string {
+func (c *Client) requestURL(at domain.Coordinates, pastDays int) string {
 	q := url.Values{}
-	q.Set("latitude", strconv.FormatFloat(lat, 'f', -1, 64))
-	q.Set("longitude", strconv.FormatFloat(lon, 'f', -1, 64))
-	q.Set("timezone", c.Timezone)
+	q.Set("latitude", strconv.FormatFloat(at.Lat, 'f', -1, 64))
+	q.Set("longitude", strconv.FormatFloat(at.Lon, 'f', -1, 64))
+	// The cache is shared by location, so its days must not depend on which
+	// household asked: auto cuts them where the coordinates are.
+	q.Set("timezone", "auto")
 	q.Set("past_days", strconv.Itoa(pastDays))
 	q.Set("forecast_days", strconv.Itoa(forecastDays))
 	q.Set("daily", dailyParams)
@@ -183,7 +183,7 @@ func fetchOnce(ctx context.Context, client *http.Client, reqURL string) (body []
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return nil, false, fmt.Errorf("building request: %w", err)
+		return nil, false, errors.New("building request: invalid URL")
 	}
 
 	resp, err := client.Do(req)
@@ -192,9 +192,9 @@ func fetchOnce(ctx context.Context, client *http.Client, reqURL string) (body []
 			// The caller's context, not our per-attempt timeout, is done:
 			// retrying cannot help and the outer select would just bail
 			// anyway, but return promptly instead of spending a slot.
-			return nil, false, err
+			return nil, false, ctx.Err()
 		}
-		return nil, true, fmt.Errorf("requesting open-meteo: %w", err)
+		return nil, true, sanitizeTransportError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -207,9 +207,18 @@ func fetchOnce(ctx context.Context, client *http.Client, reqURL string) (body []
 	case resp.StatusCode >= 500:
 		return nil, true, fmt.Errorf("open-meteo status %d", resp.StatusCode)
 	case resp.StatusCode >= 400:
-		return nil, false, fmt.Errorf("open-meteo status %d: %s", resp.StatusCode, string(data))
+		return nil, false, fmt.Errorf("open-meteo status %d", resp.StatusCode)
 	}
 	return data, false, nil
+}
+
+// sanitizeTransportError drops the error's text: *url.Error quotes the request
+// URL, and with it the coordinates of somebody's home.
+func sanitizeTransportError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("requesting open-meteo: timed out")
+	}
+	return errors.New("requesting open-meteo: network error")
 }
 
 func backoffWithJitter(attempt int) time.Duration {

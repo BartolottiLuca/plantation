@@ -1,27 +1,29 @@
 package config
 
 import (
+	"reflect"
 	"strings"
 	"testing"
-	"time"
 )
 
 func setRequired(t *testing.T) {
 	t.Helper()
 	t.Setenv("PLANTATION_DATABASE_URL", "postgres://plantation:plantation@localhost:5432/plantation")
-	t.Setenv("PLANTATION_TZ", "Europe/London")
+	for _, seed := range []string{
+		"PLANTATION_TZ", "PLANTATION_DIGEST_HOUR", "PLANTATION_LATITUDE", "PLANTATION_LONGITUDE", "PLANTATION_DISCORD_WEBHOOK_URL",
+	} {
+		t.Setenv(seed, "")
+	}
 	t.Setenv("PLANTATION_BASE_URL", "http://localhost:8080")
 }
 
 func TestLoadMinimalBoot(t *testing.T) {
 	setRequired(t)
 	t.Setenv("PLANTATION_HTTP_ADDR", "")
-	t.Setenv("PLANTATION_DIGEST_HOUR", "")
 	t.Setenv("PLANTATION_LOG_LEVEL", "")
 	t.Setenv("PLANTATION_WEATHER_ENABLED", "")
-	t.Setenv("PLANTATION_LATITUDE", "")
-	t.Setenv("PLANTATION_LONGITUDE", "")
 	t.Setenv("PLANTATION_TADO_ENABLED", "")
+	t.Setenv("PLANTATION_DISCORD_ENABLED", "")
 
 	cfg, err := Load()
 	if err != nil {
@@ -30,34 +32,50 @@ func TestLoadMinimalBoot(t *testing.T) {
 	if cfg.HTTPAddr != ":8080" {
 		t.Fatalf("HTTPAddr = %q, want :8080", cfg.HTTPAddr)
 	}
-	if cfg.DigestHour != 9 {
-		t.Fatalf("DigestHour = %d, want 9", cfg.DigestHour)
+	if !cfg.WeatherEnabled || !cfg.TadoEnabled || !cfg.DiscordEnabled {
+		t.Fatalf("weather, tado, discord = %v, %v, %v; all default to on", cfg.WeatherEnabled, cfg.TadoEnabled, cfg.DiscordEnabled)
 	}
-	if cfg.WeatherEnabled {
-		t.Fatal("weather should be off when coordinates are absent")
-	}
-	if !cfg.TadoEnabled {
-		t.Fatal("TadoEnabled default is true")
-	}
-	if cfg.Location == nil || cfg.Location.String() != "Europe/London" {
-		t.Fatalf("Location = %v", cfg.Location)
+	if want := (Seeds{DigestHour: 9}); !reflect.DeepEqual(cfg.Seeds, want) {
+		t.Fatalf("Seeds = %+v, want %+v", cfg.Seeds, want)
 	}
 }
 
-func TestLoadWeatherWhenCoordsPresent(t *testing.T) {
+func TestLoadSeeds(t *testing.T) {
 	setRequired(t)
-	t.Setenv("PLANTATION_LATITUDE", "51.5")
+	t.Setenv("PLANTATION_TZ", "Europe/London")
+	t.Setenv("PLANTATION_DIGEST_HOUR", "0")
+	t.Setenv("PLANTATION_LATITUDE", "0")
 	t.Setenv("PLANTATION_LONGITUDE", "-0.1")
+	t.Setenv("PLANTATION_DISCORD_WEBHOOK_URL", " https://discord.com/api/webhooks/1/x\n")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if !cfg.WeatherEnabled {
-		t.Fatal("weather should be on when coordinates are set")
+	s := cfg.Seeds
+	if s.Zone == nil || s.Zone.String() != "Europe/London" || s.DigestHour != 0 {
+		t.Errorf("zone, hour = %v, %d", s.Zone, s.DigestHour)
 	}
-	if cfg.Latitude != 51.5 || cfg.Longitude != -0.1 {
-		t.Fatalf("coords = %v,%v", cfg.Latitude, cfg.Longitude)
+	if s.Latitude == nil || *s.Latitude != 0 || s.Longitude == nil || *s.Longitude != -0.1 {
+		t.Error("the coordinates were not read; a latitude of 0 is a latitude")
+	}
+	if s.DiscordWebhook != "https://discord.com/api/webhooks/1/x" {
+		t.Error("the webhook was not trimmed")
+	}
+	if len(s.Set) != 5 {
+		t.Errorf("Set = %v, want all five names", s.Set)
+	}
+}
+
+func TestLoadNeverQuotesACoordinate(t *testing.T) {
+	for _, bad := range []string{"123.456", "12,3456", "NaN"} {
+		setRequired(t)
+		t.Setenv("PLANTATION_LATITUDE", bad)
+		t.Setenv("PLANTATION_LONGITUDE", "1")
+		_, err := Load()
+		if err == nil || strings.Contains(err.Error(), bad) {
+			t.Errorf("latitude %q: err = %v, want an error without the value", bad, err)
+		}
 	}
 }
 
@@ -73,8 +91,8 @@ func TestLoadRejects(t *testing.T) {
 			wantSub: "PLANTATION_DATABASE_URL",
 		},
 		{
-			name:    "missing timezone",
-			env:     map[string]string{"PLANTATION_TZ": ""},
+			name:    "the machine's timezone",
+			env:     map[string]string{"PLANTATION_TZ": "Local"},
 			wantSub: "PLANTATION_TZ",
 		},
 		{
@@ -113,21 +131,14 @@ func TestLoadRejects(t *testing.T) {
 			wantSub: "PLANTATION_LOG_LEVEL",
 		},
 		{
-			name: "weather explicitly on without coords",
-			env: map[string]string{
-				"PLANTATION_WEATHER_ENABLED": "true",
-				"PLANTATION_LATITUDE":        "",
-				"PLANTATION_LONGITUDE":       "",
-			},
-			wantSub: "PLANTATION_LATITUDE",
+			name:    "latitude alone",
+			env:     map[string]string{"PLANTATION_LATITUDE": "51.5"},
+			wantSub: "PLANTATION_LONGITUDE",
 		},
 		{
-			name: "weather on missing longitude",
-			env: map[string]string{
-				"PLANTATION_WEATHER_ENABLED": "true",
-				"PLANTATION_LATITUDE":        "51.5",
-			},
-			wantSub: "PLANTATION_LONGITUDE",
+			name:    "longitude alone, with weather off",
+			env:     map[string]string{"PLANTATION_LONGITUDE": "1", "PLANTATION_WEATHER_ENABLED": "false"},
+			wantSub: "PLANTATION_LATITUDE",
 		},
 		{
 			name:    "latitude out of range",
@@ -143,6 +154,11 @@ func TestLoadRejects(t *testing.T) {
 			name:    "bad tado flag",
 			env:     map[string]string{"PLANTATION_TADO_ENABLED": "maybe"},
 			wantSub: "PLANTATION_TADO_ENABLED",
+		},
+		{
+			name:    "bad discord flag",
+			env:     map[string]string{"PLANTATION_DISCORD_ENABLED": "maybe"},
+			wantSub: "PLANTATION_DISCORD_ENABLED",
 		},
 	}
 
@@ -160,18 +176,6 @@ func TestLoadRejects(t *testing.T) {
 				t.Fatalf("error %q does not name %q", err, tt.wantSub)
 			}
 		})
-	}
-}
-
-func TestLoadResolvesLocationOnce(t *testing.T) {
-	setRequired(t)
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
-	now := time.Date(2026, time.July, 1, 12, 0, 0, 0, time.UTC)
-	if got := now.In(cfg.Location).Location().String(); got != "Europe/London" {
-		t.Fatalf("resolved location = %s", got)
 	}
 }
 

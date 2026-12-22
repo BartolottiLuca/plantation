@@ -13,7 +13,7 @@ import (
 
 func mustHousehold(t *testing.T, repo *HouseholdRepo, name string) domain.HouseholdID {
 	t.Helper()
-	h, err := repo.Create(context.Background(), name)
+	h, err := repo.Create(context.Background(), name, settingsIn(t, "UTC"))
 	if err != nil {
 		t.Fatalf("Create household %s: %v", name, err)
 	}
@@ -34,6 +34,8 @@ func householdRows(t *testing.T, pool *pgxpool.Pool, hh domain.HouseholdID) stri
 			FROM room_climate_samples s WHERE s.household_id = $1`,
 		`SELECT jsonb_agg(to_jsonb(n) ORDER BY n.id) FROM notifications n WHERE n.household_id = $1`,
 		`SELECT jsonb_agg(to_jsonb(k)) FROM tado_token k WHERE k.household_id = $1`,
+		`SELECT jsonb_agg(to_jsonb(s)) FROM household_settings s WHERE s.household_id = $1`,
+		`SELECT jsonb_agg(to_jsonb(n)) FROM notification_targets n WHERE n.household_id = $1`,
 	}
 	var dump string
 	for _, q := range queries {
@@ -91,6 +93,7 @@ func TestHouseholdIsolation(t *testing.T) {
 	climate := NewClimateRepo(pool)
 	notes := NewNotificationRepo(pool)
 	tado := NewTadoTokenRepo(pool)
+	targets := NewNotificationTargetRepo(pool)
 	mustSpecies(t, NewSpeciesRepo(pool), "monstera-deliciosa")
 
 	a := mustHousehold(t, households, "A")
@@ -163,6 +166,12 @@ func TestHouseholdIsolation(t *testing.T) {
 	}
 	for _, key := range []string{bOnlyKey, bOnlyKey2} {
 		if _, err := notes.Claim(ctx, b, key, "ops"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for hh, url := range map[domain.HouseholdID]string{a: "https://hooks.example/a", b: "https://hooks.example/b"} {
+		if err := targets.SetWebhook(ctx, hh, url); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -364,11 +373,11 @@ func TestHouseholdIsolation(t *testing.T) {
 		notFound(t, "LatestSample", err)
 	})
 	check("ClimateRepo.DailyMeans", func(t *testing.T) {
-		got, err := climate.DailyMeans(ctx, a, room, day, day)
+		got, err := climate.DailyMeans(ctx, a, room, time.UTC, day, day)
 		if err != nil || len(got) != 1 || got[0].TempC != tempA {
 			t.Errorf("DailyMeans(A, %q) = %+v, %v; want A's %.1f °C alone", room, got, err, tempA)
 		}
-		got, err = climate.DailyMeans(ctx, a, bOnlyRoom, day, day)
+		got, err = climate.DailyMeans(ctx, a, bOnlyRoom, time.UTC, day, day)
 		if err != nil || len(got) != 0 {
 			t.Errorf("DailyMeans(A, B's room) = %+v, %v; want empty", got, err)
 		}
@@ -458,6 +467,56 @@ func TestHouseholdIsolation(t *testing.T) {
 		}
 		if got, _ := tado.Load(ctx, neverLinked); got.State != TadoNeedsReauth {
 			t.Errorf("row created by WithLock = %+v", got)
+		}
+	})
+
+	check("HouseholdRepo.HasSettings", func(t *testing.T) {
+		if ok, err := households.HasSettings(ctx, a); err != nil || !ok {
+			t.Errorf("HasSettings(A) = %v, %v", ok, err)
+		}
+	})
+	check("HouseholdRepo.UpdateSettings", func(t *testing.T) {
+		if err := households.UpdateSettings(ctx, a, settingsIn(t, "Asia/Kathmandu")); err != nil {
+			t.Fatalf("UpdateSettings(A): %v", err)
+		}
+		if got, _ := households.Get(ctx, a); got.Settings.Zone.String() != "Asia/Kathmandu" {
+			t.Errorf("A's zone = %v after its update", got.Settings.Zone)
+		}
+	})
+	check("HouseholdRepo.ImportSettings", func(t *testing.T) {
+		if imported, err := households.ImportSettings(ctx, a, settingsIn(t, "UTC"), "https://hooks.example/new"); err != nil || imported {
+			t.Errorf("ImportSettings over A's settings = %v, %v; want false", imported, err)
+		}
+	})
+	check("NotificationTargetRepo.Webhook", func(t *testing.T) {
+		if got, err := targets.Webhook(ctx, a); err != nil || got != "https://hooks.example/a" {
+			t.Errorf("Webhook(A) = %q, %v", got, err)
+		}
+		if got, err := targets.Webhook(ctx, neverLinked); err != nil || got != "" {
+			t.Errorf("Webhook(no target) = %q, %v; want empty and no error", got, err)
+		}
+	})
+	check("NotificationTargetRepo.SetWebhook", func(t *testing.T) {
+		if err := targets.SetWebhook(ctx, a, "https://hooks.example/a2"); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := targets.Webhook(ctx, a); got != "https://hooks.example/a2" {
+			t.Errorf("Webhook(A) after replacing = %q", got)
+		}
+	})
+	check("NotificationTargetRepo.ClearWebhook", func(t *testing.T) {
+		for range 2 {
+			if err := targets.ClearWebhook(ctx, a); err != nil {
+				t.Errorf("ClearWebhook(A): %v", err)
+			}
+		}
+	})
+	check("NotificationTargetRepo.HasWebhook", func(t *testing.T) {
+		if ok, err := targets.HasWebhook(ctx, a); err != nil || ok {
+			t.Errorf("HasWebhook(A) after clearing = %v, %v", ok, err)
+		}
+		if ok, err := targets.HasWebhook(ctx, b); err != nil || !ok {
+			t.Errorf("HasWebhook(B) = %v, %v; want its own still there", ok, err)
 		}
 	})
 

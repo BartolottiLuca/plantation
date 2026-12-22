@@ -10,14 +10,22 @@ metadata:
     {{- include "plantation.labels" . | nindent 4 }}
 data:
   PLANTATION_HTTP_ADDR: {{ .Values.config.httpAddr | quote }}
-  PLANTATION_TZ: {{ .Values.config.tz | quote }}
   PLANTATION_BASE_URL: {{ .Values.config.baseURL | quote }}
-  PLANTATION_DIGEST_HOUR: {{ .Values.config.digestHour | quote }}
   PLANTATION_WEATHER_ENABLED: {{ .Values.config.weatherEnabled | quote }}
   PLANTATION_TADO_ENABLED: {{ .Values.config.tadoEnabled | quote }}
+  PLANTATION_DISCORD_ENABLED: {{ .Values.config.discordEnabled | quote }}
   PLANTATION_LOG_LEVEL: {{ .Values.config.logLevel | quote }}
-  {{- if .Values.config.weatherEnabled }}
+  {{- with .Values.config.tz }}
+  PLANTATION_TZ: {{ . | quote }}
+  {{- end }}
+  {{- /* "with" would drop a 0, which is a real hour and a real coordinate. */}}
+  {{- if not (kindIs "invalid" .Values.config.digestHour) }}
+  PLANTATION_DIGEST_HOUR: {{ .Values.config.digestHour | quote }}
+  {{- end }}
+  {{- if not (kindIs "invalid" .Values.config.latitude) }}
   PLANTATION_LATITUDE: {{ .Values.config.latitude | quote }}
+  {{- end }}
+  {{- if not (kindIs "invalid" .Values.config.longitude) }}
   PLANTATION_LONGITUDE: {{ .Values.config.longitude | quote }}
   {{- end }}
   {{- with .Values.openai.model }}

@@ -85,7 +85,7 @@ func (d *discordStub) deliveriesFor(hh domain.HouseholdID) int {
 }
 
 func newTestNotifier(repo OutboxRepo, webhookURL string) *OutboxNotifier {
-	return NewOutboxNotifier(repo, webhookURL, WithSleep(func(time.Duration) {}))
+	return NewOutboxNotifier(repo, everyone(webhookURL), WithSleep(func(time.Duration) {}))
 }
 
 // Isolation tests run once per entry: code that quietly acts for the default

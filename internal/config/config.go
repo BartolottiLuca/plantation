@@ -2,6 +2,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -13,23 +14,32 @@ import (
 )
 
 type Config struct {
-	DatabaseURL    string
-	HTTPAddr       string
-	Timezone       string
-	Location       *time.Location
-	DigestHour     int
-	BaseURL        string
-	Latitude       float64
-	Longitude      float64
+	DatabaseURL string
+	HTTPAddr    string
+	BaseURL     string
+	// Seeds are not settings: outside the import at first boot, read the household's own.
+	Seeds          Seeds
 	WeatherEnabled bool
 	TadoEnabled    bool
-	DiscordWebhook string
+	DiscordEnabled bool
 	WriteToken     string
 	// OpenAIAPIKey enables species drafting; empty leaves it disabled. Never logged.
 	OpenAIAPIKey string
 	// OpenAIModel overrides the drafter's default model; empty means the default.
 	OpenAIModel string
 	LogLevel    slog.Level
+}
+
+// Seeds give the default household its settings when it has none yet (SPEC §18).
+type Seeds struct {
+	Zone       *time.Location // nil when unset
+	DigestHour int
+	// Latitude and Longitude are both set or both nil. Never logged.
+	Latitude, Longitude *float64
+	// DiscordWebhook is unchecked: cmd passes it through notify.ParseWebhook. Never logged.
+	DiscordWebhook string
+	// Set names the variables that were given, for logging without their values.
+	Set []string
 }
 
 func Load() (Config, error) {
@@ -39,14 +49,6 @@ func Load() (Config, error) {
 	cfg.DatabaseURL, err = require("PLANTATION_DATABASE_URL")
 	if err != nil {
 		return Config{}, err
-	}
-	cfg.Timezone, err = require("PLANTATION_TZ")
-	if err != nil {
-		return Config{}, err
-	}
-	cfg.Location, err = time.LoadLocation(cfg.Timezone)
-	if err != nil {
-		return Config{}, fmt.Errorf("PLANTATION_TZ is not a valid IANA timezone %q: %w", cfg.Timezone, err)
 	}
 	cfg.BaseURL, err = require("PLANTATION_BASE_URL")
 	if err != nil {
@@ -58,7 +60,7 @@ func Load() (Config, error) {
 
 	cfg.HTTPAddr = envOr("PLANTATION_HTTP_ADDR", ":8080")
 
-	cfg.DigestHour, err = envInt("PLANTATION_DIGEST_HOUR", 9, 0, 23)
+	cfg.Seeds, err = loadSeeds()
 	if err != nil {
 		return Config{}, err
 	}
@@ -69,7 +71,6 @@ func Load() (Config, error) {
 	}
 
 	cfg.WriteToken = strings.TrimSpace(os.Getenv("PLANTATION_WRITE_TOKEN"))
-	cfg.DiscordWebhook = strings.TrimSpace(os.Getenv("PLANTATION_DISCORD_WEBHOOK_URL"))
 	cfg.OpenAIAPIKey = strings.TrimSpace(os.Getenv("PLANTATION_OPENAI_API_KEY"))
 
 	cfg.OpenAIModel = strings.TrimSpace(os.Getenv("PLANTATION_OPENAI_MODEL"))
@@ -82,43 +83,55 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	weather, weatherSet, err := envBoolSet("PLANTATION_WEATHER_ENABLED", true)
+	cfg.WeatherEnabled, err = envBool("PLANTATION_WEATHER_ENABLED", true)
 	if err != nil {
 		return Config{}, err
 	}
-	lat, latSet, err := envFloat("PLANTATION_LATITUDE")
+	cfg.DiscordEnabled, err = envBool("PLANTATION_DISCORD_ENABLED", true)
 	if err != nil {
 		return Config{}, err
-	}
-	lon, lonSet, err := envFloat("PLANTATION_LONGITUDE")
-	if err != nil {
-		return Config{}, err
-	}
-	if latSet {
-		if lat < -90 || lat > 90 {
-			return Config{}, fmt.Errorf("PLANTATION_LATITUDE must be between -90 and 90, got %v", lat)
-		}
-		cfg.Latitude = lat
-	}
-	if lonSet {
-		if lon < -180 || lon > 180 {
-			return Config{}, fmt.Errorf("PLANTATION_LONGITUDE must be between -180 and 180, got %v", lon)
-		}
-		cfg.Longitude = lon
-	}
-
-	coordsReady := latSet && lonSet
-	switch {
-	case weather && coordsReady:
-		cfg.WeatherEnabled = true
-	case weather && weatherSet && !coordsReady:
-		missing := missingCoords(latSet, lonSet)
-		return Config{}, fmt.Errorf("PLANTATION_WEATHER_ENABLED is true but %s", missing)
-	default:
-		cfg.WeatherEnabled = false
 	}
 
 	return cfg, nil
+}
+
+func loadSeeds() (Seeds, error) {
+	var s Seeds
+	var err error
+	if name := strings.TrimSpace(os.Getenv("PLANTATION_TZ")); name != "" {
+		s.Zone, err = time.LoadLocation(name)
+		if err != nil || name == "Local" {
+			return Seeds{}, fmt.Errorf("PLANTATION_TZ is not a valid IANA timezone: %q", name)
+		}
+	}
+	s.DigestHour, err = envInt("PLANTATION_DIGEST_HOUR", 9, 0, 23)
+	if err != nil {
+		return Seeds{}, err
+	}
+	s.Latitude, err = envDegrees("PLANTATION_LATITUDE", 90)
+	if err != nil {
+		return Seeds{}, err
+	}
+	s.Longitude, err = envDegrees("PLANTATION_LONGITUDE", 180)
+	if err != nil {
+		return Seeds{}, err
+	}
+	switch {
+	case s.Latitude == nil && s.Longitude != nil:
+		return Seeds{}, errors.New("PLANTATION_LONGITUDE is set but PLANTATION_LATITUDE is not")
+	case s.Latitude != nil && s.Longitude == nil:
+		return Seeds{}, errors.New("PLANTATION_LATITUDE is set but PLANTATION_LONGITUDE is not")
+	}
+	s.DiscordWebhook = strings.TrimSpace(os.Getenv("PLANTATION_DISCORD_WEBHOOK_URL"))
+
+	for _, key := range []string{
+		"PLANTATION_TZ", "PLANTATION_DIGEST_HOUR", "PLANTATION_LATITUDE", "PLANTATION_LONGITUDE", "PLANTATION_DISCORD_WEBHOOK_URL",
+	} {
+		if strings.TrimSpace(os.Getenv(key)) != "" {
+			s.Set = append(s.Set, key)
+		}
+	}
+	return s, nil
 }
 
 // modelID accepts model id shapes (letters, digits, dots, hyphens, colons,
@@ -155,35 +168,32 @@ func envInt(key string, fallback, lo, hi int) (int, error) {
 }
 
 func envBool(key string, fallback bool) (bool, error) {
-	v, _, err := envBoolSet(key, fallback)
-	return v, err
-}
-
-func envBoolSet(key string, fallback bool) (value bool, set bool, err error) {
 	raw := strings.TrimSpace(os.Getenv(key))
-	if raw == "" {
-		return fallback, false, nil
-	}
 	switch strings.ToLower(raw) {
+	case "":
+		return fallback, nil
 	case "true", "1", "yes":
-		return true, true, nil
+		return true, nil
 	case "false", "0", "no":
-		return false, true, nil
+		return false, nil
 	default:
-		return false, true, fmt.Errorf("%s must be true or false, got %q", key, raw)
+		return false, fmt.Errorf("%s must be true or false, got %q", key, raw)
 	}
 }
 
-func envFloat(key string) (float64, bool, error) {
+// envDegrees returns nil when key is unset. Its errors leave the value out: it
+// is where someone lives.
+func envDegrees(key string, limit float64) (*float64, error) {
 	raw := strings.TrimSpace(os.Getenv(key))
 	if raw == "" {
-		return 0, false, nil
+		return nil, nil
 	}
 	f, err := strconv.ParseFloat(raw, 64)
-	if err != nil {
-		return 0, true, fmt.Errorf("%s must be a number, got %q", key, raw)
+	// Written this way round so NaN, which ParseFloat accepts, is refused.
+	if err != nil || !(f >= -limit && f <= limit) {
+		return nil, fmt.Errorf("%s must be a number between -%v and %v", key, limit, limit)
 	}
-	return f, true, nil
+	return &f, nil
 }
 
 func parseLogLevel(raw string) (slog.Level, error) {
@@ -207,15 +217,4 @@ func validateBaseURL(raw string) error {
 		return fmt.Errorf("PLANTATION_BASE_URL must be an absolute URL, got %q", raw)
 	}
 	return nil
-}
-
-func missingCoords(latSet, lonSet bool) string {
-	switch {
-	case !latSet && !lonSet:
-		return "PLANTATION_LATITUDE and PLANTATION_LONGITUDE are not set"
-	case !latSet:
-		return "PLANTATION_LATITUDE is not set"
-	default:
-		return "PLANTATION_LONGITUDE is not set"
-	}
 }
