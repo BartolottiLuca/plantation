@@ -166,7 +166,7 @@ type fakeWeather struct {
 	err    error
 }
 
-func (f fakeWeather) Series(context.Context, domain.Date, domain.Date) (care.EnvSeries, error) {
+func (f fakeWeather) Series(context.Context, domain.Coordinates, domain.Date, domain.Date, domain.Date) (care.EnvSeries, error) {
 	return f.series, f.err
 }
 
@@ -321,7 +321,6 @@ func TestSettingsTadoPOSTThenLinked(t *testing.T) {
 
 func TestSettingsDiagnosticsStaleWeather(t *testing.T) {
 	_, mux := testSettings(t, func(s *Server) {
-		s.LocationKey = "51.500,-0.120"
 		s.WeatherAge = fakeWeatherAge{at: testNow.Add(-72 * time.Hour)}
 		s.Weather = fakeWeather{series: care.EnvSeries{
 			OutdoorStale: true,
@@ -338,7 +337,6 @@ func TestSettingsDiagnosticsStaleWeather(t *testing.T) {
 	assertStatus(t, rec, http.StatusOK)
 	assertNoIndex(t, rec)
 	assertContains(t, rec,
-		"51.500,-0.120",
 		"Outdoor stale", "yes",
 		"Estimated days",
 		"Weather is stale",
@@ -347,6 +345,7 @@ func TestSettingsDiagnosticsStaleWeather(t *testing.T) {
 		"21 or more days",
 		"this pod holds the lock",
 	)
+	assertNotContains(t, rec, "51.5", "-0.12")
 	assertNoSecrets(t, rec)
 }
 
@@ -382,17 +381,40 @@ func TestSettingsDiagnosticsFailedDigest(t *testing.T) {
 	assertNoSecrets(t, rec)
 }
 
-func TestSettingsTestNotificationNoWebhook(t *testing.T) {
-	_, mux := testSettings(t, nil)
-	page := doGET(t, mux, "/settings/diagnostics")
-	assertContains(t, page, "No Discord webhook is configured")
-	assertNoSecrets(t, page)
+func TestSettingsTestNotificationSaysWhyNothingWasSent(t *testing.T) {
+	sent := []domain.HouseholdID{}
+	tests := []struct {
+		name     string
+		notifier notify.Notifier
+		targets  memTargets
+		want     string
+	}{
+		{"off for the deployment", nil, memTargets{hhA: secretWebhook}, "Notifications are off for this deployment"},
+		{"no webhook", fakeNotifier{sent: &sent}, memTargets{hhB: secretWebhook}, "This household has no Discord webhook"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, mux := testSettings(t, func(s *Server) {
+				if tc.notifier != nil {
+					s.Notifier = tc.notifier
+				}
+				s.Targets = tc.targets
+			})
+			page := doGET(t, mux, "/settings/diagnostics")
+			assertContains(t, page, tc.want)
+			assertNoSecrets(t, page)
 
-	rec := doPOST(t, mux, "/settings/test-notification", nil)
-	assertStatus(t, rec, http.StatusOK)
-	assertNoIndex(t, rec)
-	assertContains(t, rec, "No Discord webhook is configured", "Nothing was sent")
-	assertNoSecrets(t, rec)
+			rec := doPOST(t, mux, "/settings/test-notification", nil)
+			assertStatus(t, rec, http.StatusOK)
+			assertNoIndex(t, rec)
+			assertContains(t, rec, tc.want, "Nothing was sent")
+			assertNotContains(t, rec, "Test notification sent")
+			assertNoSecrets(t, rec)
+		})
+	}
+	if len(sent) != 0 {
+		t.Errorf("sent for %v with no webhook", sent)
+	}
 }
 
 func TestSettingsTestNotificationFailure(t *testing.T) {
@@ -437,7 +459,6 @@ func TestSettingsWriteTokenOnPOST(t *testing.T) {
 		Species:    memSpecies{db},
 		Events:     db,
 		Clock:      clock,
-		Location:   time.UTC,
 		WriteToken: "secret",
 		Tado: &fakeTado{
 			waitFn: func(ctx context.Context, _ domain.HouseholdID, _ tado.DeviceCode) error {
@@ -451,7 +472,10 @@ func TestSettingsWriteTokenOnPOST(t *testing.T) {
 	s.Register(mux)
 	t.Cleanup(func() { cancelTadoFlow(s) })
 
-	for _, path := range []string{"/settings/tado", "/settings/test-notification"} {
+	for _, path := range []string{
+		"/settings/tado", "/settings/test-notification", "/settings/household",
+		"/settings/household/webhook", "/settings/household/webhook/delete",
+	} {
 		denied := doPOST(t, mux, path, nil)
 		assertStatus(t, denied, http.StatusUnauthorized)
 		assertNoIndex(t, denied)
@@ -466,8 +490,10 @@ func TestSettingsMutationsArePOSTOnly(t *testing.T) {
 		s.Tado = &fakeTado{}
 		s.Notifier = fakeNotifier{}
 	})
-	rec := doGET(t, mux, "/settings/test-notification")
-	if rec.Code == http.StatusOK || rec.Code == http.StatusSeeOther {
-		t.Fatalf("GET /settings/test-notification status = %d", rec.Code)
+	for _, path := range []string{"/settings/test-notification", "/settings/household/webhook", "/settings/household/webhook/delete"} {
+		rec := doGET(t, mux, path)
+		if rec.Code == http.StatusOK || rec.Code == http.StatusSeeOther {
+			t.Errorf("GET %s status = %d", path, rec.Code)
+		}
 	}
 }

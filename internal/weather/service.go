@@ -35,52 +35,43 @@ type Store interface {
 }
 
 // Service is the storage-backed weather source the care engine reads from.
-// It owns one location; cmd wiring constructs one per configured coordinate.
+// It holds no location of its own: every call names one (SPEC §18).
 type Service struct {
 	Provider WeatherProvider
 	Store    Store
-	Lat      float64
-	Lon      float64
 	// Clock supplies "now" for staleness comparisons and for choosing the
 	// trailing-mean window in Series. Refresh never reads the clock: rows are
 	// written with FetchedAt left zero, and the store's upsert defaults
 	// fetched_at to the database's own now() — one clock of record instead
 	// of two that can drift.
 	Clock care.Clock
-	// Log is optional. If set, only the rounded location_key is ever logged,
-	// never raw coordinates (AGENTS.md).
+	// Log is optional. Neither it nor a returned error may carry coordinates or
+	// the location key made from them (SPEC §10.1).
 	Log *slog.Logger
 }
 
-// NewService builds a Service for one coordinate.
-func NewService(provider WeatherProvider, st Store, lat, lon float64, clock care.Clock, log *slog.Logger) *Service {
-	return &Service{Provider: provider, Store: st, Lat: lat, Lon: lon, Clock: clock, Log: log}
-}
-
-func locationKey(lat, lon float64) string {
-	return fmt.Sprintf("%.3f,%.3f", lat, lon)
+func NewService(provider WeatherProvider, st Store, clock care.Clock, log *slog.Logger) *Service {
+	return &Service{Provider: provider, Store: st, Clock: clock, Log: log}
 }
 
 // Refresh fetches the current forecast (with SPEC.md §10.1's past_days=7)
 // and upserts it into the cache. It is the scheduler's job to decide when to
 // call this; this method just does the one fetch-and-store.
-func (s *Service) Refresh(ctx context.Context) error {
-	key := locationKey(s.Lat, s.Lon)
-
-	days, err := s.Provider.Daily(ctx, s.Lat, s.Lon, refreshPastDays)
+func (s *Service) Refresh(ctx context.Context, at domain.Coordinates) error {
+	days, err := s.Provider.Daily(ctx, at, refreshPastDays)
 	if err != nil {
-		return fmt.Errorf("fetching weather for %s: %w", key, err)
+		return fmt.Errorf("fetching weather: %w", err)
 	}
 	if len(days) == 0 {
 		return nil
 	}
 
-	rows := toWeatherDays(key, days)
+	rows := toWeatherDays(at.Key(), days)
 	if err := s.Store.UpsertDays(ctx, rows); err != nil {
-		return fmt.Errorf("caching weather for %s: %w", key, err)
+		return fmt.Errorf("caching weather: %w", err)
 	}
 	if s.Log != nil {
-		s.Log.Info("weather refreshed", "location_key", key, "days", len(rows))
+		s.Log.Info("weather refreshed", "days", len(rows))
 	}
 	return nil
 }
@@ -109,17 +100,17 @@ func toWeatherDays(key string, days []DailyWeather) []store.WeatherDay {
 // requested range that the cache does not have is filled with the trailing
 // 14-day mean of observed ET0 and zero rain, flagged Estimated. An empty or
 // fully-estimated result is valid output — only a genuine store failure is
-// an error.
-func (s *Service) Series(ctx context.Context, from, to domain.Date) (care.EnvSeries, error) {
-	key := locationKey(s.Lat, s.Lon)
+// an error. today is the household's date; the trailing mean ends the day before.
+func (s *Service) Series(ctx context.Context, at domain.Coordinates, today, from, to domain.Date) (care.EnvSeries, error) {
+	key := at.Key()
 
 	cached, err := s.Store.Range(ctx, key, from, to)
 	if err != nil {
-		return care.EnvSeries{}, fmt.Errorf("reading cached weather for %s: %w", key, err)
+		return care.EnvSeries{}, fmt.Errorf("reading cached weather: %w", err)
 	}
 	lastFetched, err := s.Store.LastFetchedAt(ctx, key)
 	if err != nil {
-		return care.EnvSeries{}, fmt.Errorf("reading weather freshness for %s: %w", key, err)
+		return care.EnvSeries{}, fmt.Errorf("reading weather freshness: %w", err)
 	}
 
 	now := s.now()
@@ -133,7 +124,6 @@ func (s *Service) Series(ctx context.Context, from, to domain.Date) (care.EnvSer
 	var meanET0 float64
 	var haveMean bool
 	if stale {
-		today := domain.TodayIn(now, time.UTC)
 		meanET0, haveMean, err = s.trailingObservedMeanET0(ctx, key, today)
 		if err != nil {
 			return care.EnvSeries{}, err
@@ -186,7 +176,7 @@ func dayEnvFromRow(d domain.Date, row store.WeatherDay) care.DayEnv {
 func (s *Service) trailingObservedMeanET0(ctx context.Context, key string, today domain.Date) (float64, bool, error) {
 	rows, err := s.Store.Range(ctx, key, today.AddDays(-trailingMeanDays), today.AddDays(-1))
 	if err != nil {
-		return 0, false, fmt.Errorf("reading trailing weather for %s: %w", key, err)
+		return 0, false, fmt.Errorf("reading trailing weather: %w", err)
 	}
 	var sum float64
 	n := 0
@@ -215,19 +205,17 @@ func (s *Service) now() time.Time {
 // longer than SPEC.md §10.1's self-healing week. It takes its dependencies
 // as arguments rather than a *Service so cmd can wire it as a standalone
 // subcommand without constructing a full Service.
-func RunBackfill(ctx context.Context, provider WeatherProvider, st Store, lat, lon float64, wideDays int) error {
-	key := locationKey(lat, lon)
-
-	days, err := provider.Daily(ctx, lat, lon, wideDays)
+func RunBackfill(ctx context.Context, provider WeatherProvider, st Store, at domain.Coordinates, wideDays int) error {
+	days, err := provider.Daily(ctx, at, wideDays)
 	if err != nil {
-		return fmt.Errorf("backfilling weather for %s: %w", key, err)
+		return fmt.Errorf("backfilling weather: %w", err)
 	}
 	if len(days) == 0 {
 		return nil
 	}
 
-	if err := st.UpsertDays(ctx, toWeatherDays(key, days)); err != nil {
-		return fmt.Errorf("caching backfilled weather for %s: %w", key, err)
+	if err := st.UpsertDays(ctx, toWeatherDays(at.Key(), days)); err != nil {
+		return fmt.Errorf("caching backfilled weather: %w", err)
 	}
 	return nil
 }

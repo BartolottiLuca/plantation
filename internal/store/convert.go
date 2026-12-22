@@ -12,6 +12,12 @@ func civilDate(d domain.Date) time.Time {
 	return time.Date(d.Year, d.Month, d.Day, 0, 0, 0, 0, time.UTC)
 }
 
+// midnight is the instant d begins in zone. Where a DST change skips midnight,
+// time.Date lands within the hour around it.
+func midnight(d domain.Date, zone *time.Location) time.Time {
+	return time.Date(d.Year, d.Month, d.Day, 0, 0, 0, 0, zone)
+}
+
 func dateFromTime(t time.Time) domain.Date {
 	y, m, day := t.UTC().Date()
 	return domain.Date{Year: y, Month: m, Day: day}

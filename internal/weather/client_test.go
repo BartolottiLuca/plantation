@@ -40,15 +40,15 @@ func TestClientDailySendsExpectedQueryParams(t *testing.T) {
 	srv := newFixtureServer(t, &got)
 	defer srv.Close()
 
-	c := &Client{Timezone: "Europe/London", BaseURL: srv.URL}
-	if _, err := c.Daily(context.Background(), 51.5, -0.12, 7); err != nil {
+	c := &Client{BaseURL: srv.URL}
+	if _, err := c.Daily(context.Background(), domain.Coordinates{Lat: 51.5, Lon: -0.12}, 7); err != nil {
 		t.Fatalf("Daily: %v", err)
 	}
 
 	want := map[string]string{
 		"latitude":      "51.5",
 		"longitude":     "-0.12",
-		"timezone":      "Europe/London",
+		"timezone":      "auto",
 		"past_days":     "7",
 		"forecast_days": "16",
 		"daily":         dailyParams,
@@ -64,8 +64,8 @@ func TestClientDailyCountAndObservedForecastSplit(t *testing.T) {
 	srv := newFixtureServer(t, nil)
 	defer srv.Close()
 
-	c := &Client{Timezone: "Europe/London", BaseURL: srv.URL}
-	got, err := c.Daily(context.Background(), 51.5, -0.12, 7)
+	c := &Client{BaseURL: srv.URL}
+	got, err := c.Daily(context.Background(), domain.Coordinates{Lat: 51.5, Lon: -0.12}, 7)
 	if err != nil {
 		t.Fatalf("Daily: %v", err)
 	}
@@ -95,8 +95,8 @@ func TestClientDailyDifferentPastDaysMovesTheSplit(t *testing.T) {
 	srv := newFixtureServer(t, nil)
 	defer srv.Close()
 
-	c := &Client{Timezone: "Europe/London", BaseURL: srv.URL}
-	got, err := c.Daily(context.Background(), 51.5, -0.12, 3)
+	c := &Client{BaseURL: srv.URL}
+	got, err := c.Daily(context.Background(), domain.Coordinates{Lat: 51.5, Lon: -0.12}, 3)
 	if err != nil {
 		t.Fatalf("Daily: %v", err)
 	}
@@ -115,8 +115,8 @@ func TestClientDailyNullEntriesBecomeNilNotZero(t *testing.T) {
 	srv := newFixtureServer(t, nil)
 	defer srv.Close()
 
-	c := &Client{Timezone: "Europe/London", BaseURL: srv.URL}
-	got, err := c.Daily(context.Background(), 51.5, -0.12, 7)
+	c := &Client{BaseURL: srv.URL}
+	got, err := c.Daily(context.Background(), domain.Coordinates{Lat: 51.5, Lon: -0.12}, 7)
 	if err != nil {
 		t.Fatalf("Daily: %v", err)
 	}
@@ -168,8 +168,8 @@ func TestClientDailyRetriesOn5xxThenSucceeds(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := &Client{Timezone: "Europe/London", BaseURL: srv.URL}
-	got, err := c.Daily(context.Background(), 51.5, -0.12, 7)
+	c := &Client{BaseURL: srv.URL}
+	got, err := c.Daily(context.Background(), domain.Coordinates{Lat: 51.5, Lon: -0.12}, 7)
 	if err != nil {
 		t.Fatalf("Daily: %v", err)
 	}
@@ -190,8 +190,8 @@ func TestClientDailyDoesNotRetryOn4xx(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := &Client{Timezone: "Europe/London", BaseURL: srv.URL}
-	_, err := c.Daily(context.Background(), 51.5, -0.12, 7)
+	c := &Client{BaseURL: srv.URL}
+	_, err := c.Daily(context.Background(), domain.Coordinates{Lat: 51.5, Lon: -0.12}, 7)
 	if err == nil {
 		t.Fatal("Daily: want error for 4xx response")
 	}
@@ -208,8 +208,8 @@ func TestClientDailyGivesUpAfterMaxAttemptsOn5xx(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := &Client{Timezone: "Europe/London", BaseURL: srv.URL}
-	_, err := c.Daily(context.Background(), 51.5, -0.12, 7)
+	c := &Client{BaseURL: srv.URL}
+	_, err := c.Daily(context.Background(), domain.Coordinates{Lat: 51.5, Lon: -0.12}, 7)
 	if err == nil {
 		t.Fatal("Daily: want error after exhausting retries")
 	}

@@ -20,6 +20,8 @@ const (
 	// maxDiscordBodyRead caps how much of an error response we read, so a
 	// misbehaving endpoint cannot make us buffer an unbounded body.
 	maxDiscordBodyRead = 64 * 1024
+	// maxRetryAfterSeconds keeps an absurd retry_after from overflowing a Duration.
+	maxRetryAfterSeconds = 24 * 60 * 60
 )
 
 // discordEmbed mirrors the subset of Discord's embed schema this client
@@ -40,18 +42,41 @@ type discordPayload struct {
 // 429 honours retry_after from the JSON body, 5xx retries, 404 is permanent.
 // At most discordMaxAttempts attempts total. sleep is a plain func field
 // (not internal/care's Clock — this package has no mandate to depend on it)
-// so tests can assert on sleep duration without a real wait.
+// so tests can assert on sleep duration without a real wait; nil waits for real.
 type discordClient struct {
-	webhookURL string
 	httpClient *http.Client
 	sleep      func(time.Duration)
 }
 
-func newDiscordClient(webhookURL string) *discordClient {
-	return &discordClient{
-		webhookURL: webhookURL,
-		httpClient: &http.Client{Timeout: discordTimeout},
-		sleep:      time.Sleep,
+func newDiscordClient() *discordClient {
+	return &discordClient{httpClient: withoutRedirects(&http.Client{Timeout: discordTimeout})}
+}
+
+// A webhook URL is checked before it is stored (ParseWebhook); following a
+// redirect would send the message to an address that never was.
+func withoutRedirects(c *http.Client) *http.Client {
+	out := *c
+	out.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &out
+}
+
+// wait reports whether d passed before ctx ended. A wait that would outlast the
+// deadline is refused at once: the tick serves other households too (SPEC §8).
+func (c *discordClient) wait(ctx context.Context, d time.Duration) bool {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= d {
+		return false
+	}
+	if c.sleep != nil {
+		c.sleep(d)
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -84,16 +109,16 @@ func (e *discordStatusError) Error() string {
 	return fmt.Sprintf("discord returned status %d", e.status)
 }
 
-// send posts msg as a single embed, retrying per SPEC.md §8.
+// send posts msg to webhookURL as a single embed, retrying per SPEC.md §8.
 //
-// The returned error never contains c.webhookURL. net/http wraps every
+// The returned error never contains webhookURL. net/http wraps every
 // transport-level failure (DNS, dial, TLS, timeout, and even a malformed
 // URL) in *url.Error, whose Error() interpolates the request URL verbatim —
 // that is the "easy thing to get wrong" the card calls out twice. Every
 // return path here goes through a value we constructed ourselves or through
 // sanitizeTransportError, never through a bare %w/%v of the http.Client
 // error or the request-construction error.
-func (c *discordClient) send(ctx context.Context, msg Message) error {
+func (c *discordClient) send(ctx context.Context, webhookURL string, msg Message) error {
 	body, err := json.Marshal(discordPayload{Embeds: []discordEmbed{{
 		Title:       msg.Title,
 		Description: msg.Description,
@@ -105,7 +130,7 @@ func (c *discordClient) send(ctx context.Context, msg Message) error {
 
 	var lastErr error
 	for attempt := 1; attempt <= discordMaxAttempts; attempt++ {
-		err := c.postOnce(ctx, body)
+		err := c.postOnce(ctx, webhookURL, body)
 		if err == nil {
 			return nil
 		}
@@ -121,8 +146,8 @@ func (c *discordClient) send(ctx context.Context, msg Message) error {
 		}
 
 		var rateLimited *rateLimitError
-		if errors.As(err, &rateLimited) {
-			c.sleep(rateLimited.retryAfter)
+		if errors.As(err, &rateLimited) && !c.wait(ctx, rateLimited.retryAfter) {
+			return err
 		}
 		// 5xx and sanitized transport errors: retry immediately, no
 		// additional backoff beyond what 429's retry_after already gives us.
@@ -130,10 +155,10 @@ func (c *discordClient) send(ctx context.Context, msg Message) error {
 	return lastErr
 }
 
-func (c *discordClient) postOnce(ctx context.Context, body []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.webhookURL, bytes.NewReader(body))
+func (c *discordClient) postOnce(ctx context.Context, webhookURL string, body []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(body))
 	if err != nil {
-		// A malformed c.webhookURL surfaces here as a *url.Error whose
+		// A malformed webhookURL surfaces here as a *url.Error whose
 		// Error() includes the URL text; never let that escape.
 		return errors.New("posting to discord: invalid webhook configuration")
 	}
@@ -176,11 +201,11 @@ func parseRetryAfter(body []byte) time.Duration {
 	if err := json.Unmarshal(body, &payload); err != nil || payload.RetryAfter <= 0 {
 		return time.Second
 	}
-	return time.Duration(payload.RetryAfter * float64(time.Second))
+	return time.Duration(min(payload.RetryAfter, maxRetryAfterSeconds) * float64(time.Second))
 }
 
 // sanitizeTransportError collapses a transport-level failure to a fixed set
-// of generic messages that cannot contain c.webhookURL.
+// of generic messages that cannot contain the webhook URL.
 func sanitizeTransportError(err error) error {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {

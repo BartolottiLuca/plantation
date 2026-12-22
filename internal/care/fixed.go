@@ -11,11 +11,12 @@ import (
 // with no physics, counted from the task's last event or else from the day
 // the plant was added. task carries the identity (Slug, Kind, Label) and the
 // interval/months to apply — the caller (ScheduleAll) has already applied any
-// per-plant interval override before calling this.
-func ScheduleFixed(task domain.SpeciesTask, acquiredAt *time.Time, events []domain.CareEvent, today domain.Date) (Due, Explanation) {
-	start := addedOn(acquiredAt, today)
+// per-plant interval override before calling this. zone is the household's: it
+// decides which day an event happened on (SPEC §6).
+func ScheduleFixed(task domain.SpeciesTask, acquiredAt *time.Time, events []domain.CareEvent, zone *time.Location, today domain.Date) (Due, Explanation) {
+	start := addedOn(acquiredAt, zone, today)
 	if e, ok := lastTaskEvent(events, task); ok {
-		start = civilDate(e.DoneAt)
+		start = domain.TodayIn(e.DoneAt, zone)
 	}
 	n := task.IntervalDays
 	if n < 1 {

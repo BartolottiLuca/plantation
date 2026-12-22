@@ -105,7 +105,7 @@ func TestSpeciesPlantAndCareRoundTrip(t *testing.T) {
 	if err != nil || sample.TempC != 21.5 {
 		t.Fatalf("LatestSample = %+v err=%v", sample, err)
 	}
-	means, err := climate.DailyMeans(ctx, home, room,
+	means, err := climate.DailyMeans(ctx, home, room, time.UTC,
 		domain.Date{Year: 2026, Month: time.September, Day: 11},
 		domain.Date{Year: 2026, Month: time.September, Day: 11})
 	if err != nil || len(means) != 1 {

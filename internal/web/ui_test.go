@@ -50,7 +50,7 @@ func testUI(t *testing.T, extra func(*memDB, *Server)) (*Server, *memDB, *http.S
 		Species:   memSpecies{db},
 		Events:    db,
 		Clock:     clock,
-		Location:  time.UTC,
+		Targets:   memTargets{hhA: secretWebhook, hhB: secretWebhook},
 	})
 	if extra != nil {
 		extra(db, s)
@@ -569,7 +569,7 @@ func TestWriteTokenRequiredOnPOST(t *testing.T) {
 		Species:    memSpecies{db},
 		Events:     db,
 		Clock:      clock,
-		Location:   time.UTC,
+		Targets:    memTargets{hhA: secretWebhook, hhB: secretWebhook},
 		WriteToken: "secret",
 	})
 	mux := http.NewServeMux()

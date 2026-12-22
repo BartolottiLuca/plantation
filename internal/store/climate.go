@@ -43,13 +43,12 @@ func (r *ClimateRepo) AddSamples(ctx context.Context, hh domain.HouseholdID, sam
 	})
 }
 
-// DailyMeans groups samples by UTC civil date. The household timezone is
-// applied by the caller when converting domain.Date bounds.
-func (r *ClimateRepo) DailyMeans(ctx context.Context, hh domain.HouseholdID, roomID string, from, to domain.Date) ([]ClimateDailyMean, error) {
+// DailyMeans groups samples by civil day in zone, the household's timezone.
+func (r *ClimateRepo) DailyMeans(ctx context.Context, hh domain.HouseholdID, roomID string, zone *time.Location, from, to domain.Date) ([]ClimateDailyMean, error) {
 	var out []ClimateDailyMean
 	err := Retry(ctx, func(ctx context.Context) error {
 		rows, err := r.pool.Query(ctx, `
-			SELECT (observed_at AT TIME ZONE 'UTC')::date AS day,
+			SELECT (observed_at AT TIME ZONE $5)::date AS day,
 				avg(temp_c), avg(humidity_pct)
 			FROM room_climate_samples
 			WHERE household_id = $1
@@ -58,7 +57,7 @@ func (r *ClimateRepo) DailyMeans(ctx context.Context, hh domain.HouseholdID, roo
 				AND observed_at < $4
 			GROUP BY day
 			ORDER BY day`,
-			uuid.UUID(hh), roomID, civilDate(from), civilDate(to).AddDate(0, 0, 1))
+			uuid.UUID(hh), roomID, midnight(from, zone), midnight(to.AddDays(1), zone), zone.String())
 		if err != nil {
 			return fmt.Errorf("climate daily means: %w", err)
 		}

@@ -46,17 +46,21 @@ unsure which plant it is (check or edit it afterwards) — see
 ```sh
 docker compose up -d          # Postgres
 export PLANTATION_DATABASE_URL=postgres://plantation:plantation@localhost:5432/plantation
-export PLANTATION_TZ=Europe/London
+export PLANTATION_TZ=Europe/London   # only read on the first boot, see below
 export PLANTATION_BASE_URL=http://localhost:8080
 go run ./cmd/plantation serve
 ```
 
+`PLANTATION_TZ` seeds a new database: the first boot copies it, and the digest hour,
+coordinates and Discord webhook if you set them, into the household's settings. After that
+**Settings → Household** is where they change, and the variables do nothing.
+
 To try species drafting locally, add `export PLANTATION_OPENAI_API_KEY=...`. Without it
 the app runs as usual and the species screens show the manual form.
 
-Weather and Tado are off unless configured; with both disabled every plant schedules on
-its species' base interval, which is a working app rather than a stub. Point
-`PLANTATION_DISCORD_WEBHOOK_URL` at a throwaway channel and run
+Without a location there is no weather and without a link there is no Tado; every plant then
+schedules on its species' base interval, which is a working app rather than a stub. Set the
+webhook of a throwaway channel in Settings → Household and run
 `go run ./cmd/plantation send-test-digest` to see a digest without waiting for morning.
 
 Full config table: [SPEC.md](SPEC.md) §12.
@@ -90,8 +94,8 @@ Cluster prerequisites:
   something in front of it is doing the authenticating. Without Access, every mutation is
   one misconfiguration away from being world-writable.
 
-Coordinates, hostname, the Discord webhook URL and the OpenAI API key are supplied on
-the cluster and are never committed. The API key is normally a SealedSecret in the cluster
+Hostname, the OpenAI API key, and the coordinates and Discord webhook URL that seed the first
+boot are supplied on the cluster and are never committed. The API key is normally a SealedSecret in the cluster
 overlay, referenced by `openai.existingSecretName`; see [deploy/README.md](deploy/README.md).
 
 The species catalog is only in the database, so the database backup is its recovery path:

@@ -6,17 +6,19 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/BartolottiLuca/plantation/internal/domain"
 )
 
 // TestClientDailyLiveSmoke hits the real api.open-meteo.com endpoint. It is
 // excluded from normal test runs by the smoke build tag; run explicitly with
 // `go test -tags smoke ./internal/weather/...`.
 func TestClientDailyLiveSmoke(t *testing.T) {
-	c := NewClient("Europe/London")
+	c := NewClient()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	got, err := c.Daily(ctx, 51.5074, -0.1278, 7)
+	got, err := c.Daily(ctx, domain.Coordinates{Lat: 51.5074, Lon: -0.1278}, 7)
 	if err != nil {
 		t.Fatalf("Daily: %v", err)
 	}

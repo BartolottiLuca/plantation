@@ -18,8 +18,10 @@ driven by room temperature and humidity from a Tado X thermostat.
 It is becoming a hosted service: many households on one deployment, each seeing only its
 own plants, with a web client and an Android app over a JSON API. ROADMAP.md orders that
 work into phases. **A phase is contract only once this document describes it.** Today
-that is phase 1, households (§17): data is scoped to a household, and a deployment still
-serves exactly one — the default household — with no sign-in of its own (§14).
+that is phase 1, households (§17), and phase 2, household settings (§18): data is scoped
+to a household, each household has its own timezone, digest hour, location and
+notification target, and every request still acts as one household — the default one —
+with no sign-in of its own (§14).
 
 ### Name
 
@@ -44,8 +46,6 @@ namespace. Documents that record past work keep the name they were written under
 Planned in ROADMAP.md and absent from this contract until their phase is carded. A card
 builds one of these only when the card names it.
 
-- Per-household timezone, digest hour, location and notification target (phase 2). Until
-  then §12's variables apply to every household on the deployment.
 - Accounts, sign-in and roles (phase 3).
 - Row-level security as a second line behind §17's scoping (phase 3).
 - A JSON API (phase 4) and the clients built on it (phases 6 and 7). Until then the web
@@ -143,7 +143,25 @@ type Household struct {
     ID        HouseholdID
     Name      string
     CreatedAt time.Time
+    Settings  HouseholdSettings
 }
+
+// HouseholdSettings is what a household decides for itself (§18). The Discord
+// webhook is not here: it is a secret, and this struct travels everywhere.
+type HouseholdSettings struct {
+    Zone        *time.Location   // never nil; Zone.String() is the stored IANA name
+    DigestHour  int              // 0–23, in Zone
+    Coordinates *Coordinates     // nil: no location, so no weather
+    UpdatedAt   time.Time
+}
+
+// Coordinates are where a household's outdoor plants stand, to 3 decimals
+// (about 110 m). Never logged (§13).
+type Coordinates struct {
+    Lat, Lon float64
+}
+
+func (c Coordinates) Key() string  // "%.3f,%.3f", the key of weather_daily (§5)
 
 type Species struct {
     Slug             string          // stable identity, e.g. "monstera-deliciosa"
@@ -243,7 +261,8 @@ returns `care.Params`; putting it in `domain` would cycle the two packages.
 // internal/weather
 type WeatherProvider interface {
     // Daily returns ascending days covering past `pastDays` and the forecast horizon.
-    Daily(ctx context.Context, lat, lon float64, pastDays int) ([]DailyWeather, error)
+    // A day is a civil day where the coordinates are (§10.1).
+    Daily(ctx context.Context, at domain.Coordinates, pastDays int) ([]DailyWeather, error)
 }
 
 // internal/climate
@@ -259,7 +278,8 @@ type IndoorClimateProvider interface {
 // internal/notify
 type Notifier interface {
     // SendOnce is idempotent on (hh, dedupeKey): a key that household already
-    // claimed is a no-op.
+    // claimed is a no-op. So is a household with no notification target, and
+    // that records nothing (§8).
     SendOnce(ctx context.Context, hh domain.HouseholdID, dedupeKey, kind string, msg Message) error
 }
 
@@ -328,6 +348,22 @@ CREATE TABLE households (
   id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   name       text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE household_settings (
+  household_id uuid PRIMARY KEY REFERENCES households(id),
+  timezone     text NOT NULL,          -- IANA name
+  digest_hour  int NOT NULL DEFAULT 9 CHECK (digest_hour BETWEEN 0 AND 23),
+  latitude     double precision CHECK (latitude BETWEEN -90 AND 90),
+  longitude    double precision CHECK (longitude BETWEEN -180 AND 180),
+  updated_at   timestamptz NOT NULL DEFAULT now(),
+  CHECK ((latitude IS NULL) = (longitude IS NULL))
+);
+
+CREATE TABLE notification_targets (
+  household_id        uuid PRIMARY KEY REFERENCES households(id),
+  discord_webhook_url text NOT NULL,   -- a secret, like a Tado token
+  updated_at          timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE TABLE species (
@@ -471,6 +507,12 @@ Rules that the schema alone does not express:
   held to that, is §17. `care_tasks` and `care_events` have no `household_id` on purpose:
   they belong to whichever household owns their plant.
 - Nothing deletes a household yet, so no foreign key to `households` cascades.
+- Every household has a `household_settings` row: creating a household writes both in one
+  transaction, and the default household gets its row at boot (§18). A household with no
+  `notification_targets` row gets no notifications.
+- `weather_daily` is keyed by place, not by household: two households at the same
+  `location_key` share its rows, and a household reaches only the rows of its own
+  coordinates.
 - `tado_token` holds at most one row per household. A household with no row is
   `unlinked`; the row is created the first time that household's link is written.
 - `species` is **the catalog, and the only copy of it**. Nothing is seeded: a fresh
@@ -522,8 +564,8 @@ every read by a pure function:
 ```go
 // internal/care
 func Effective(p domain.Plant, s domain.Species) Params
-func ScheduleWater(p Params, events []domain.CareEvent, env EnvSeries, today domain.Date) (Due, Explanation)
-func ScheduleFixed(task domain.SpeciesTask, acquiredAt *time.Time, events []domain.CareEvent, today domain.Date) (Due, Explanation)
+func ScheduleWater(p Params, events []domain.CareEvent, env EnvSeries, zone *time.Location, today domain.Date) (Due, Explanation)
+func ScheduleFixed(task domain.SpeciesTask, acquiredAt *time.Time, events []domain.CareEvent, zone *time.Location, today domain.Date) (Due, Explanation)
 
 type Params struct {
     Location         domain.Location
@@ -603,8 +645,13 @@ type Explanation struct {
 ```
 
 Time discipline: every timestamp column is `timestamptz`; every scheduling comparison
-happens on `domain.Date` in the household timezone, obtained through the single converter
-`domain.TodayIn(clock.Now(), cfg.Location)`.
+happens on `domain.Date` in the household's timezone, obtained through the single
+converter `domain.TodayIn(instant, household.Settings.Zone)`. That holds for every
+instant, not only for now. A watering's `done_at` and a plant's `acquired_at` become dates
+the same way, inside the engine, which is why it takes `zone`. Reading the date off the
+`time.Time` as it arrives gives the date in the process's own zone, UTC in the image: an
+18:30 watering in Los Angeles would count from the next day, an 08:30 one in Auckland from
+the day before.
 
 ## 7. The care algorithm
 
@@ -708,8 +755,8 @@ radiator in winter.
 
 - Reject `T ∉ [0, 45] °C` or `RH ∉ [10, 95] %` as sensor faults and treat the sample as
   missing.
-- Average samples per day and integrate day by day. Never schedule off a single spot
-  reading taken while a window was open.
+- Average samples per civil day in the household's timezone and integrate day by day.
+  Never schedule off a single spot reading taken while a window was open.
 - If the newest sample for the plant's room is older than 3 hours, or the plant has no
   `tado_room_id`, use `f_dry = 1.0` and set `Explanation.IndoorDataStale`.
 - When Tado reports exactly one room, the plant form stores that id and omits the picker.
@@ -788,8 +835,12 @@ plant indoors or outdoors changes which of its species' tasks it owes, and nothi
 
 ## 8. Notifications
 
-One Discord incoming webhook. Every send goes through the outbox, on behalf of one
-household (§17):
+One Discord incoming webhook per household, its **notification target** (§18). Every send
+goes through the outbox, on behalf of one household (§17).
+
+A household with no target is a no-op before step 1 and records nothing, not even a skip,
+so a target added at noon still gets that day's digest on the next tick. If the target
+cannot be read, the send fails before anything is claimed and the next tick tries again.
 
 1. Compute that household's actionable set for today's civil date.
 2. Empty → `INSERT (status='skipped') ON CONFLICT DO NOTHING`, and stop. Recording the
@@ -797,11 +848,13 @@ household (§17):
    trail proving "nothing was due" rather than "the digest broke".
 3. Non-empty → `INSERT (status='claimed') ON CONFLICT DO NOTHING RETURNING id`. No row
    returned means today is already handled; stop.
-4. POST to the webhook, then `UPDATE … SET status='sent', sent_at=now()`.
+4. POST to that household's webhook, then `UPDATE … SET status='sent', sent_at=now()`.
 
 This is at-most-once. A crash between claim and POST loses one digest, which is strictly
 better than double-notifying. Recover cheaply: at startup and hourly, sweep `claimed` rows
-older than 10 minutes and retry them while `attempts < 3`.
+older than 10 minutes and retry them while `attempts < 3`. Each row is retried against the
+target of the household that owns it, and a row whose household no longer has one is
+marked `failed`.
 
 Dedupe keys encode the **event**, not the send, so re-polling the forecast twelve times
 cannot re-alert. A key is unique within its household, so every household has its own
@@ -828,9 +881,11 @@ species above the 2 °C threshold.
 
 Discord failure handling: `429` honour `retry_after` (float seconds, in the JSON body);
 `5xx` retry; `404` is permanent — stop and mark `failed`. At most 3 attempts, then record
-`last_error` and surface a banner in the web UI. The UI is the source of truth; Discord is
-a convenience channel. A failed digest must never block tomorrow's, which the per-day key
-already guarantees.
+`last_error` and surface a banner in the web UI. A `retry_after` that outlasts the
+activity's timeout (§9) counts as a failed attempt instead of a wait: one household's
+rate-limited channel must not hold up the tick for the rest. Redirects are not followed.
+The UI is the source of truth; Discord is a convenience channel. A failed digest must
+never block tomorrow's, which the per-day key already guarantees.
 
 Digest format: one embed, grouped by `overdue` then `due today`, one line per task as
 `<plant name> — <task> — <explanation summary>`, each linking to
@@ -848,22 +903,31 @@ of them re-derivable from the database, so a pod restart loses nothing:
 
 | Activity | Condition |
 |---|---|
-| refresh weather | last successful fetch older than 1 h |
+| refresh weather | for each distinct location: last successful fetch older than 1 h |
 | sample Tado rooms | last sample older than 30 min |
 | refresh Tado token | the household's link is `linked`, **and** its access token is within 5 min of expiry **or** `refresh_obtained_at` is older than 7 days |
-| digest + alerts | local wall clock at or past `DIGEST_HOUR` today **and** no `digest:<today>` row |
-| outbox sweep | hourly |
+| digest + alerts | the household's wall clock at or past its digest hour today **and** no `digest:<today>` row, today being the date in its timezone |
+| outbox sweep | hourly, at minute 0 UTC |
 | purge telemetry | `weather_daily` / `room_climate_samples` / `notifications` older than 6 months |
 
-Weather refresh, the outbox sweep and the purge are shared (§17) and run once per tick.
-Tado sampling, Tado token refresh, and digest + alerts are scoped: each tick runs them
-once for every household, oldest household first, each run under its own timeout. A
-household whose run fails is logged with its `household_id` and the tick moves to the
-next household — one broken Tado link must never cost another household its digest.
+A tick reads the households, with their settings, once at the start and uses that reading
+throughout. A changed setting therefore takes effect on the next tick, with no restart.
+
+The outbox sweep and the purge are shared (§17) and run once per tick. Weather refresh
+runs once per distinct location among the households, however many share it, before any
+household's turn; one location's failed fetch does not stop the next. If the households
+cannot be read, only the sweep and the purge run. Tado sampling, Tado token refresh, and
+digest + alerts are scoped: each tick runs them once for every household, oldest household
+first, each run under its own timeout. A household whose run fails is logged with its
+`household_id` and the tick moves to the next household — one broken Tado link must never
+cost another household its digest.
 
 Expressing the digest that way — rather than a timer aimed at 09:00 — is DST-proof (no
 offset arithmetic), restart-proof (a pod booting at 09:07 sends immediately), and has no
-missed-wakeup semantics.
+missed-wakeup semantics. It also settles what a changed setting does. Moving the digest
+hour never sends a second digest for a date, because the key is the date. Moving the
+timezone can bring two digests closer together or further apart than a day, but never
+sends two for one date.
 
 Urgent rules: frost when a forecast `tmin ≤ species.min_temp_c` for an outdoor
 frost-tender plant, aggregated per plant under the earliest qualifying night as described
@@ -871,7 +935,8 @@ in §8; heatwave at `tmax ≥ 32 °C`; plus the aggregated rain-skip and the ops
 
 **`main.go` must `import _ "time/tzdata"`.** A distroless or scratch image carries no
 zoneinfo database, so `time.LoadLocation` fails and the app silently falls back to UTC —
-discovered a day late, in the wrong timezone.
+discovered a day late, in the wrong timezone. Every household's timezone is loaded from
+that database.
 
 ## 10. Integrations
 
@@ -881,7 +946,7 @@ discovered a day late, in the wrong timezone.
 forecast days.
 
 ```
-latitude, longitude, timezone=<IANA>, past_days=7, forecast_days=16,
+latitude, longitude, timezone=auto, past_days=7, forecast_days=16,
 daily=et0_fao_evapotranspiration,precipitation_sum,precipitation_probability_max,
       temperature_2m_min,temperature_2m_max
 ```
@@ -894,10 +959,21 @@ observed values the moment service returns, and no separate backfill path is eve
 Days strictly before today are stored as `kind='observed'`, today and later as
 `kind='forecast'`.
 
+`timezone=auto` makes Open-Meteo cut its days at midnight where the coordinates are. The
+cache is shared by location (§5), so its days cannot depend on the timezone of whichever
+household asked first. For a household whose timezone matches its location, which is nearly
+all of them, these are the household's own civil days.
+
+Coordinates reach a log in two ways that are easy to miss: the `location_key` is the
+coordinates to 110 m, and Go's `*url.Error` quotes the whole request URL. Neither may appear
+in a log line or in an error this package returns.
+
 Degradation ladder, never blocking the digest: last-known forecast → if older than 48 h,
-trailing 14-day mean ET0 with zero rain, annotated `Estimated` → alert
-`ops:weather_stale` only after 24 h of staleness. Staleness is typed data on the result,
-not an error. 3 retries, exponential backoff with jitter, 10 s timeout.
+trailing 14-day mean ET0 with zero rain, annotated `Estimated` → alert `ops:weather_stale`
+only after 24 h of staleness, to the households at that location. A location never fetched
+counts as stale from the household's `Settings.UpdatedAt`, so a newly entered one is not
+reported before it has had its day. Staleness is typed data on the result, not an error. 3
+retries, exponential backoff with jitter, 10 s timeout.
 
 ### 10.2 Tado X
 
@@ -943,8 +1019,17 @@ fail to render, or fail to send a digest because Tado is unhappy.
 
 ### 10.3 Discord
 
-`POST <webhook url>` with an embed payload. The URL is a secret: it arrives by env var
-from a Kubernetes Secret and is never logged, never rendered, and never committed.
+`POST <webhook url>` with an embed payload. The URL is a secret: anyone holding it can post
+to the channel. It is stored per household in `notification_targets` (§5) and is never
+logged, never rendered — not even back to the household that entered it — and never
+committed.
+
+A person types this URL and the server then calls it, so it is checked before it is
+stored, by one function, `notify.ParseWebhook`: `https`, no port or userinfo, a host of
+`discord.com`, `discordapp.com`, or their `ptb.` and `canary.` subdomains, and a path of
+`/api/webhooks/<id>/<token>`, with or without a `/v<n>` after `/api`. The only query
+parameter accepted is a numeric `thread_id`. Anything else is refused. Without this check
+the form would let its user aim the server at any address the cluster can reach.
 
 ## 11. Web UI
 
@@ -968,6 +1053,9 @@ be usable at phone width.
 | `/species/draft` | POST | start a draft in the background and redirect to `/drafts/{id}`; rate limited. A name that matches the catalog is answered with those species first, and drafts only with `anyway=1`. A clean draft of high or medium confidence is saved by the job itself |
 | `/drafts/{id}` | GET | the draft while it runs (polled by htmx); then a redirect to `/plants/new?species={slug}&drafted=1` once saved, the form when problems survived or confidence was low, a note when the species already exists, or the reason it failed |
 | `/species/{slug}/edit` | GET, POST | edit a species; the slug is identity and comes from the path |
+| `/settings/household` | GET, POST | timezone, digest hour, and latitude and longitude (both or neither); says whether a Discord webhook is set |
+| `/settings/household/webhook` | POST | set or replace the Discord webhook |
+| `/settings/household/webhook/delete` | POST | remove the Discord webhook |
 | `/settings/tado` | GET, POST | start and complete the device flow |
 | `/settings/tado/status` | GET | the link status fragment of that page, polled by htmx while a flow is pending |
 | `/settings/diagnostics` | GET | weather staleness, last digest, token countdown, catalog version |
@@ -981,39 +1069,45 @@ bearer token.
 
 Every route in the table except the two health checks acts for one household (§17). A
 plant, event or draft id belonging to another household gets the same 404 as an id that
-does not exist.
+does not exist. Every date and time on a page is in that household's timezone.
 
 ## 12. Configuration
 
-All config is environment variables, parsed into a typed struct and validated at boot;
-an invalid value is a fatal startup error, never a silent default.
+What the operator decides for the whole deployment is an environment variable, parsed into
+a typed struct and validated at boot; an invalid value is a fatal startup error, never a
+silent default. What a household decides for itself is in the database (§18).
+
+Five variables are **seeds**: they give the default household its settings the first time
+the app boots against a database where it has none, and are not used again (§18).
 
 | Variable | Required | Default | Notes |
 |---|---|---|---|
 | `PLANTATION_DATABASE_URL` | yes | — | from the CNPG `*-app` Secret key `uri` |
 | `PLANTATION_HTTP_ADDR` | no | `:8080` | |
-| `PLANTATION_TZ` | yes | — | IANA name, e.g. `Europe/London` |
-| `PLANTATION_DIGEST_HOUR` | no | `9` | 0–23, local |
+| `PLANTATION_TZ` | first boot | — | seed. IANA name, e.g. `Europe/London` |
+| `PLANTATION_DIGEST_HOUR` | no | `9` | seed. 0–23, local |
 | `PLANTATION_BASE_URL` | yes | — | for deep links in Discord |
-| `PLANTATION_LATITUDE` | if weather explicitly enabled | — | never logged |
-| `PLANTATION_LONGITUDE` | if weather explicitly enabled | — | never logged |
-| `PLANTATION_WEATHER_ENABLED` | no | `true` | false wires `NoopWeather`. Unset + missing coordinates disables weather (a three-variable local boot must work). An explicit `true` without both coordinates is fatal. |
+| `PLANTATION_LATITUDE` | no | — | seed. Set with the longitude or not at all; never logged |
+| `PLANTATION_LONGITUDE` | no | — | seed. Never logged |
+| `PLANTATION_WEATHER_ENABLED` | no | `true` | false wires `NoopWeather` for every household. When true, a household with no location simply has no weather |
 | `PLANTATION_TADO_ENABLED` | no | `true` | false wires `NoopClimate` |
-| `PLANTATION_DISCORD_WEBHOOK_URL` | no | — | absent wires `NoopNotifier` |
+| `PLANTATION_DISCORD_ENABLED` | no | `true` | false wires `NoopNotifier` for every household, so a copy of a live database can be booted without posting to anyone's channel |
+| `PLANTATION_DISCORD_WEBHOOK_URL` | no | — | seed. Checked as §10.3 says; never logged |
 | `PLANTATION_WRITE_TOKEN` | no | — | optional bearer on POST routes |
 | `PLANTATION_OPENAI_API_KEY` | no | — | enables species drafting (§16); absent wires `NoopDrafter` and the species screens show the manual form. Never logged. |
 | `PLANTATION_OPENAI_MODEL` | no | `gpt-6-astra` | model id for drafting; a malformed value is a fatal startup error |
 | `PLANTATION_LOG_LEVEL` | no | `info` | `debug\|info\|warn\|error` |
 
-The Discord webhook URL, Tado tokens and OpenAI API key are supplied on the cluster and
-must never be committed to git. The API key reaches the pod as a Secret (in practice
-unsealed from a SealedSecret in the cluster overlay). Coordinates may live in the cluster Helm overlay.
+The seed webhook URL and the OpenAI API key are supplied on the cluster, Tado tokens and
+household webhooks live in the database, and none of them may be committed to git. The API
+key reaches the pod as a Secret (in practice unsealed from a SealedSecret in the cluster
+overlay). Coordinates may live in the cluster Helm overlay.
 
 ## 13. Conventions
 
 - Structured logging with `log/slog`, JSON handler, level from config. Log keys are
   `snake_case`. **Never log** the Discord webhook URL, Tado tokens, the OpenAI API key, or
-  coordinates.
+  coordinates, in any precision (§10.1).
 - Errors wrap with `fmt.Errorf("doing x: %w", err)`. Sentinel errors are exported only
   where callers branch on them. Providers return typed staleness/status data rather than
   errors for expected degraded states.
@@ -1072,17 +1166,18 @@ unsealed from a SealedSecret in the cluster overlay). Coordinates may live in th
 
 | Area | What must be proven |
 |---|---|
-| care engine | the five calibration scenarios within ±10 %; a property test showing the interval always lands within `[min,max]_interval_days` for randomised inputs including NaN, negative and absurd weather; a plant with no logged events comes due one interval after `acquired_at` and is overdue after that, for water and for a fixed task, however many days pass; `internal/care` imports nothing outside stdlib |
+| care engine | the five calibration scenarios within ±10 %; a property test showing the interval always lands within `[min,max]_interval_days` for randomised inputs including NaN, negative and absurd weather; a plant with no logged events comes due one interval after `acquired_at` and is overdue after that, for water and for a fixed task, however many days pass; an event and an `acquired_at` count from their date in the zone given, with zones on both sides of UTC, whatever location the `time.Time` carries; `internal/care` imports nothing outside stdlib |
 | store | migrations run twice against a fresh database with identical end state; migration 0007 fills a NULL `acquired_at` from `created_at`, keeps one already set, and changes no other column |
-| weather | a fresh forecast cannot overwrite a stored observed row; missing or null fields never panic |
+| weather | a fresh forecast cannot overwrite a stored observed row; missing or null fields never panic; no log line or returned error contains a coordinate, a failed request's included |
 | tado auth | successful rotation, `invalid_grant`, `slow_down`, and two concurrent goroutines refreshing where exactly one token spend occurs |
-| notifier | a simulated crash between claim and send yields at most one duplicate; empty days record `skipped` |
-| scheduler | a fake `Clock` over 30 days including a DST transition yields exactly one digest per actionable day, zero on empty days, and one alert per forecast frost event regardless of poll count |
+| notifier | a simulated crash between claim and send yields at most one duplicate; empty days record `skipped`; two households' messages reach their own webhooks; a household with no target records nothing; `ParseWebhook` refuses every URL that is not a Discord webhook |
+| scheduler | a fake `Clock` over 30 days including a DST transition yields exactly one digest per actionable day, zero on empty days, and one alert per forecast frost event regardless of poll count; the same holds for two households in different timezones across both their DST transitions, each digest under its own local date and at its own hour; households sharing a location cost one fetch |
 | web | a plant created through `/plants/new` has `acquired_at` from the server clock; "Last watered" rejects a future date, a date more than 365 days back and a malformed one, logs nothing when blank or today, and logs one `water` event for an earlier date; a low-confidence draft is not stored until its form is submitted; a name already in the catalog reaches the drafter only with `anyway=1` |
 | image | `/healthz` returns 200 with no database present while `/readyz` returns 503; the built image contains a non-empty `/etc/ssl/certs/ca-certificates.crt` |
 | species drafting | against `httptest`: a clean draft; a draft corrected on its one retry; a draft that fails twice, returned with its problems and never retried a third time; a 429; a refusal; a truncated response. The request carries no `tools`/`tool_choice`, and the output schema uses no keyword structured outputs reject. The API key never reaches a log line. Computing the interval fields from kc/mad/substrate yields a species `catalog.Validate` accepts across the whole parameter grid, except a modelled base interval of 1 day, which must surface as a `min_interval_days` error |
 | catalog | a freshly migrated database has an empty catalog; migration 0005 over a database that already holds species keeps every species, task, plant and care event, and drops only `species.placement` |
 | households | with two households holding the same plant name, Tado room id and dedupe key, every scoped store method returns and changes only its own household's rows; the scope guard fails when a store method is neither scoped nor on §17's shared list; migration 0006 over a seeded database keeps every plant, care event, care task, notification, climate sample and the Tado link, all under the default household; one household's failing scheduler run leaves the other's digest intact; a route given another household's id answers 404 |
+| household settings | the seeds are imported once: a second boot with different values changes nothing, and a removed webhook stays removed; migration 0008 changes no existing row; a timezone that Go or Postgres does not know is refused; no page contains a webhook URL; **phase 2's proof**, against Postgres: two households in Auckland and Los Angeles, each with its own location, hour and webhook, each receive their own correct digest once per local day |
 | CI | a push to `main` publishes the next `X.Y.Z` (from the tagging strategy) and `sha-<short>`, writes `image.tag` once, pushes git tag `vX.Y.Z`, and that write-back does not retrigger the workflow |
 
 `go test ./... -race` is the gate. Integration tests that need Postgres read
@@ -1181,9 +1276,9 @@ deployment.
 
 | | Scoped | Shared |
 |---|---|---|
-| Tables | `plants`, and through `plant_id` `care_tasks` and `care_events`; `tado_token`; `room_climate_samples`; `notifications` | `households`; `species` and `species_tasks`; `weather_daily` |
+| Tables | `household_settings`; `notification_targets`; `plants`, and through `plant_id` `care_tasks` and `care_events`; `tado_token`; `room_climate_samples`; `notifications` | `households`; `species` and `species_tasks`; `weather_daily` |
 | In-memory state | species draft jobs and the draft rate limit (§16); Tado device-flow state and the raw-response ring (§10.2); the scheduler's lost-token flag | the scheduler lock and last-tick time |
-| Configuration | — | every variable in §12 |
+| Configuration | timezone, digest hour, location and notification target (§18) | every variable in §12 |
 
 **Scope is an argument.** Every `internal/store` repository method takes a
 `domain.HouseholdID` as its second parameter, directly after the context, and every
@@ -1191,7 +1286,8 @@ statement it runs is held to that household. The shared methods are a closed lis
 the **scope guard**, a test in `internal/store` that fails when a method is neither
 scoped nor listed:
 
-- every method of `HouseholdRepo`, `SpeciesRepo` and `WeatherRepo`;
+- `HouseholdRepo.Create`, `HouseholdRepo.Get` and `HouseholdRepo.List`;
+- every method of `SpeciesRepo` and `WeatherRepo`;
 - `NotificationRepo.StaleClaims` and `RetentionRepo.PurgeOlderThan`, which are
   deployment-wide maintenance.
 
@@ -1210,9 +1306,10 @@ store returns `ErrNotFound` and the UI answers 404. A 403 would confirm the id i
 Batch reads drop ids from other households without an error.
 
 **Where a request's household comes from.** `web.Server` holds one resolver,
-`Household func(*http.Request) (domain.HouseholdID, error)`, called once per request
-before any handler logic. `cmd` wires it to return `domain.DefaultHouseholdID`. Sign-in
-(ROADMAP phase 3) replaces that one function and nothing else.
+`Household func(*http.Request) (domain.Household, error)`, called once per request before
+any handler logic. It returns the household with its settings, so one read serves the
+whole request. `cmd` wires it to load `domain.DefaultHouseholdID`. Sign-in (ROADMAP
+phase 3) replaces that one function and nothing else.
 
 **The default household.** Migration `0006` creates it with the id
 `domain.DefaultHouseholdID` and the name `Home`, and gives it every existing plant,
@@ -1224,11 +1321,61 @@ self-hosted deployment is the hosted service with one household.
 **Logging.** `household_id` is a random identifier, not personal data. It may be logged,
 and every log line about scoped work carries it.
 
-**Safe only while one household exists.** Two shared things would leak between
-households, and sign-up (ROADMAP phase 3) is blocked until both are closed:
+**Safe only while one household exists.** One shared thing would still leak between
+households, and sign-up (ROADMAP phase 3) is blocked until it is closed: any household can
+edit the shared species catalog, and an edit changes every household's schedules. It is
+closed by household-private species, with writes to the shared catalog restricted to the
+operator (phase 3).
 
-- every household's notifications go to the one configured Discord webhook — closed by
-  per-household notification targets (phase 2);
-- any household can edit the shared species catalog, and an edit changes every
-  household's schedules — closed by household-private species, with writes to the
-  shared catalog restricted to the operator (phase 3).
+## 18. Household settings
+
+What a household decides for itself is a row it owns, not a variable the operator sets:
+
+| Setting | Stored in | Without it |
+|---|---|---|
+| timezone | `household_settings.timezone` | always present |
+| digest hour | `household_settings.digest_hour` | always present, 9 by default |
+| location | `household_settings.latitude`, `.longitude` | no weather: outdoor plants fall back as §7.6 says, and there are no frost, heatwave or rain alerts |
+| notification target | `notification_targets` | no notifications (§8) |
+
+Everything else in §12 stays the operator's, the base URL and the on/off switches included.
+
+**Settings travel with the household.** `HouseholdRepo.Get` and `List` return
+`domain.Household` with its settings filled in. Code that needs a timezone, an hour or a
+location takes the `domain.Household`; code that only needs scope keeps taking the
+`HouseholdID`. Neither `scheduler.Loop`, `web.Server` nor `weather.Service` holds a
+timezone or a location of its own. A leftover deployment-wide default is how one household
+would quietly get another's.
+
+**The webhook does not.** It is read only by `internal/notify`, at the moment of sending,
+through `NotificationTargetRepo`. The web UI can set it, remove it and ask whether there is
+one, and its interface has no method that returns it.
+
+**A timezone has two readers.** Go computes dates with it and Postgres groups climate
+samples by it (§7.3), so a name is stored only if both know it. `""` and `Local`, which
+`time.LoadLocation` accepts, are refused. If a stored name later stops loading, that
+household is reported and skipped, and the others are served: `HouseholdRepo.List` returns
+every household it could read, along with an error naming the ones it could not.
+
+**Coordinates are rounded to 3 decimals before they are stored**, the precision of
+`location_key`. Nothing uses more, and a stranger's exact address is not worth holding. The
+rounding must leave `Key()` unchanged, or the household's weather history is orphaned.
+
+**The seeds.** Migration `0008` creates both tables empty, because SQL cannot see the
+environment. After migrating, `cmd` calls `HouseholdRepo.ImportSettings` for the default
+household with §12's seeds. In one transaction it inserts the settings row if there is none
+and, only if it did, the notification target. So:
+
+- an existing deployment keeps its timezone, hour, location and channel across the upgrade
+  with nobody doing anything;
+- after that the settings page is the only authority. Editing a seed does nothing, and a
+  webhook removed on the page does not come back at the next restart;
+- the seeds can be deleted from the deployment once the first boot has succeeded. If the
+  import is needed and `PLANTATION_TZ` is unset, startup fails as a failed migration does;
+- when the row already exists and a seed is still set, startup logs the names, never the
+  values, of the variables it is ignoring.
+
+**Changing a setting** never rewrites history. Events are instants, so after a timezone
+change some of them count from the neighbouring day. A new location starts
+with the seven past days a refresh brings (§10.1), and older days use the trailing mean
+until `backfill-weather` is run.

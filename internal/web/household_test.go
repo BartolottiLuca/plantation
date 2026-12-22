@@ -59,6 +59,10 @@ func scopedRoutes(plantID uuid.UUID, eventID int64) []route {
 		{"GET", "/drafts/0123456789abcdef0123456789abcdef", nil},
 		{"GET", "/species/monstera-deliciosa/edit", nil},
 		{"POST", "/species/monstera-deliciosa/edit", url.Values{}},
+		{"GET", "/settings/household", nil},
+		{"POST", "/settings/household", householdSettingsForm()},
+		{"POST", "/settings/household/webhook", url.Values{"webhook": {secretWebhook}}},
+		{"POST", "/settings/household/webhook/delete", nil},
 		{"GET", "/settings/tado", nil},
 		{"POST", "/settings/tado", nil},
 		{"GET", "/settings/tado/status", nil},
@@ -71,7 +75,8 @@ func TestEveryRouteButHealthAndStaticResolvesTheHouseholdOnce(t *testing.T) {
 	var calls atomic.Int32
 	_, db, mux := testUI(t, func(db *memDB, s *Server) {
 		s.Tasks = newMemTasks(db)
-		s.Household = func(r *http.Request) (domain.HouseholdID, error) {
+		s.Settings = memHouseholds{}
+		s.Household = func(r *http.Request) (domain.Household, error) {
 			calls.Add(1)
 			return headerHousehold(r)
 		}
@@ -107,8 +112,8 @@ func TestAResolverErrorIsA500BeforeAnythingHappens(t *testing.T) {
 	_, db, mux := testUI(t, func(db *memDB, s *Server) {
 		s.Tasks = newMemTasks(db)
 		s.Drafter = drafter
-		s.Household = func(*http.Request) (domain.HouseholdID, error) {
-			return domain.HouseholdID{}, errors.New("no session")
+		s.Household = func(*http.Request) (domain.Household, error) {
+			return domain.Household{}, errors.New("no session")
 		}
 	})
 	p := thirstyPlant(t, db)
@@ -389,9 +394,9 @@ func TestSeamsAreAskedForTheRequestsHousehold(t *testing.T) {
 	var mu sync.Mutex
 	envFor := map[domain.HouseholdID]int{}
 	_, db, mux := testUI(t, func(_ *memDB, s *Server) {
-		s.Env = func(_ context.Context, hh domain.HouseholdID, _ domain.Plant, _ domain.Species) (env care.EnvSeries) {
+		s.Env = func(_ context.Context, hh domain.Household, _ domain.Plant, _ domain.Species) (env care.EnvSeries) {
 			mu.Lock()
-			envFor[hh]++
+			envFor[hh.ID]++
 			mu.Unlock()
 			return env
 		}

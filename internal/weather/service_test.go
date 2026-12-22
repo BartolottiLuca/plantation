@@ -23,7 +23,7 @@ type fakeProvider struct {
 	calls       int
 }
 
-func (f *fakeProvider) Daily(_ context.Context, _, _ float64, pastDays int) ([]DailyWeather, error) {
+func (f *fakeProvider) Daily(_ context.Context, _ domain.Coordinates, pastDays int) ([]DailyWeather, error) {
 	f.calls++
 	f.gotPastDays = pastDays
 	if f.err != nil {
@@ -38,7 +38,7 @@ func (f *fakeProvider) Daily(_ context.Context, _, _ float64, pastDays int) ([]D
 // invariant already holding at the store level, so the fake must honour it
 // for the tests exercising it to mean anything.
 type fakeStore struct {
-	rows        map[string]store.WeatherDay // key: date.String()+"|"+kind
+	rows        map[string]store.WeatherDay // key: location, date and kind
 	lastFetched time.Time
 	rangeErr    error
 	upsertErr   error
@@ -50,12 +50,12 @@ func newFakeStore() *fakeStore {
 	return &fakeStore{rows: map[string]store.WeatherDay{}}
 }
 
-func rowKey(d domain.Date, kind string) string {
-	return d.String() + "|" + kind
+func rowKey(location string, d domain.Date, kind string) string {
+	return location + "|" + d.String() + "|" + kind
 }
 
 func (f *fakeStore) put(d store.WeatherDay) {
-	f.rows[rowKey(d.Date, d.Kind)] = d
+	f.rows[rowKey(d.LocationKey, d.Date, d.Kind)] = d
 }
 
 func (f *fakeStore) UpsertDays(_ context.Context, days []store.WeatherDay) error {
@@ -65,7 +65,7 @@ func (f *fakeStore) UpsertDays(_ context.Context, days []store.WeatherDay) error
 	f.upsertCalls = append(f.upsertCalls, days)
 	for _, d := range days {
 		if d.Kind == store.WeatherForecast {
-			if _, exists := f.rows[rowKey(d.Date, store.WeatherObserved)]; exists {
+			if _, exists := f.rows[rowKey(d.LocationKey, d.Date, store.WeatherObserved)]; exists {
 				continue
 			}
 		}
@@ -74,17 +74,17 @@ func (f *fakeStore) UpsertDays(_ context.Context, days []store.WeatherDay) error
 	return nil
 }
 
-func (f *fakeStore) Range(_ context.Context, _ string, from, to domain.Date) ([]store.WeatherDay, error) {
+func (f *fakeStore) Range(_ context.Context, key string, from, to domain.Date) ([]store.WeatherDay, error) {
 	if f.rangeErr != nil {
 		return nil, f.rangeErr
 	}
 	var out []store.WeatherDay
 	for d := from; !to.Before(d); d = d.AddDays(1) {
-		if row, ok := f.rows[rowKey(d, store.WeatherObserved)]; ok {
+		if row, ok := f.rows[rowKey(key, d, store.WeatherObserved)]; ok {
 			out = append(out, row)
 			continue
 		}
-		if row, ok := f.rows[rowKey(d, store.WeatherForecast)]; ok {
+		if row, ok := f.rows[rowKey(key, d, store.WeatherForecast)]; ok {
 			out = append(out, row)
 		}
 	}
@@ -99,6 +99,8 @@ func (f *fakeStore) LastFetchedAt(_ context.Context, _ string) (time.Time, error
 }
 
 var _ Store = (*fakeStore)(nil)
+
+var somewhere = domain.Coordinates{Lat: 51.5, Lon: -0.12}
 
 func TestFakeStoreForecastNeverOverwritesObserved(t *testing.T) {
 	st := newFakeStore()
@@ -140,9 +142,9 @@ func TestServiceRefreshUpsertsExpectedRows(t *testing.T) {
 		{Date: date2, Kind: KindForecast, ET0MM: &fcET0},
 	}}
 	st := newFakeStore()
-	svc := &Service{Provider: provider, Store: st, Lat: 51.5, Lon: -0.12}
+	svc := &Service{Provider: provider, Store: st}
 
-	if err := svc.Refresh(context.Background()); err != nil {
+	if err := svc.Refresh(context.Background(), somewhere); err != nil {
 		t.Fatalf("Refresh: %v", err)
 	}
 	if provider.gotPastDays != refreshPastDays {
@@ -156,7 +158,7 @@ func TestServiceRefreshUpsertsExpectedRows(t *testing.T) {
 		t.Fatalf("rows = %d, want 2", len(rows))
 	}
 
-	wantKey := "51.500,-0.120"
+	wantKey := somewhere.Key()
 	for _, row := range rows {
 		if row.LocationKey != wantKey {
 			t.Errorf("LocationKey = %q, want %q", row.LocationKey, wantKey)
@@ -173,9 +175,9 @@ func TestServiceRefreshUpsertsExpectedRows(t *testing.T) {
 func TestServiceRefreshWrapsProviderError(t *testing.T) {
 	provider := &fakeProvider{err: errors.New("boom")}
 	st := newFakeStore()
-	svc := &Service{Provider: provider, Store: st, Lat: 1, Lon: 2}
+	svc := &Service{Provider: provider, Store: st}
 
-	if err := svc.Refresh(context.Background()); err == nil {
+	if err := svc.Refresh(context.Background(), somewhere); err == nil {
 		t.Fatal("Refresh: want error when provider fails")
 	}
 	if len(st.upsertCalls) != 0 {
@@ -185,12 +187,12 @@ func TestServiceRefreshWrapsProviderError(t *testing.T) {
 
 func TestServiceSeriesEmptyCacheIsStaleWithNoDaysAndNoPanic(t *testing.T) {
 	st := newFakeStore() // LastFetchedAt is the zero value: never fetched.
-	svc := &Service{Store: st, Lat: 1, Lon: 2, Clock: fixedClock{time.Now()}}
+	svc := &Service{Store: st, Clock: fixedClock{time.Now()}}
 
 	from := domain.Date{Year: 2026, Month: time.September, Day: 1}
 	to := from.AddDays(2)
 
-	series, err := svc.Series(context.Background(), from, to)
+	series, err := svc.Series(context.Background(), somewhere, from, from, to)
 	if err != nil {
 		t.Fatalf("Series: %v", err)
 	}
@@ -210,10 +212,10 @@ func TestServiceSeriesFreshCacheKeepsRealDataUnchanged(t *testing.T) {
 	day := domain.Date{Year: 2026, Month: time.September, Day: 15}
 	et0 := 2.5
 	precip := 1.1
-	st.put(store.WeatherDay{LocationKey: "k", Date: day, Kind: store.WeatherObserved, ET0MM: &et0, PrecipMM: &precip})
+	st.put(store.WeatherDay{LocationKey: somewhere.Key(), Date: day, Kind: store.WeatherObserved, ET0MM: &et0, PrecipMM: &precip})
 
-	svc := &Service{Store: st, Lat: 1, Lon: 2, Clock: fixedClock{now}}
-	series, err := svc.Series(context.Background(), day, day)
+	svc := &Service{Store: st, Clock: fixedClock{now}}
+	series, err := svc.Series(context.Background(), somewhere, day.AddDays(1), day, day)
 	if err != nil {
 		t.Fatalf("Series: %v", err)
 	}
@@ -248,11 +250,11 @@ func TestServiceSeriesStaleCacheFillsMissingDaysWithTrailingMean(t *testing.T) {
 	// Trailing 14-day observed mean: today-2 and today-1, mean = 3.0.
 	obs1, obs2 := 2.0, 4.0
 	d1, d2 := today.AddDays(-2), today.AddDays(-1)
-	st.put(store.WeatherDay{LocationKey: "k", Date: d1, Kind: store.WeatherObserved, ET0MM: &obs1})
-	st.put(store.WeatherDay{LocationKey: "k", Date: d2, Kind: store.WeatherObserved, ET0MM: &obs2})
+	st.put(store.WeatherDay{LocationKey: somewhere.Key(), Date: d1, Kind: store.WeatherObserved, ET0MM: &obs1})
+	st.put(store.WeatherDay{LocationKey: somewhere.Key(), Date: d2, Kind: store.WeatherObserved, ET0MM: &obs2})
 
 	// Requested range: d2 (cached, real) through today (not cached, missing).
-	series, err := svc(st, fixedClock{now}).Series(context.Background(), d2, today)
+	series, err := svc(st, fixedClock{now}).Series(context.Background(), somewhere, today, d2, today)
 	if err != nil {
 		t.Fatalf("Series: %v", err)
 	}
@@ -290,9 +292,9 @@ func TestServiceSeriesSkipsDaysWithNilET0InsteadOfFabricatingZero(t *testing.T) 
 	st.lastFetched = now.Add(-1 * time.Hour) // fresh: no mean-filling in play
 
 	day := domain.Date{Year: 2026, Month: time.September, Day: 15}
-	st.put(store.WeatherDay{LocationKey: "k", Date: day, Kind: store.WeatherForecast, ET0MM: nil})
+	st.put(store.WeatherDay{LocationKey: somewhere.Key(), Date: day, Kind: store.WeatherForecast, ET0MM: nil})
 
-	series, err := svc(st, fixedClock{now}).Series(context.Background(), day, day)
+	series, err := svc(st, fixedClock{now}).Series(context.Background(), somewhere, day.AddDays(1), day, day)
 	if err != nil {
 		t.Fatalf("Series: %v", err)
 	}
@@ -304,13 +306,13 @@ func TestServiceSeriesSkipsDaysWithNilET0InsteadOfFabricatingZero(t *testing.T) 
 func TestServiceSeriesWrapsStoreErrors(t *testing.T) {
 	st := newFakeStore()
 	st.rangeErr = errors.New("boom")
-	if _, err := svc(st, fixedClock{time.Now()}).Series(context.Background(), domain.Date{}, domain.Date{}); err == nil {
+	if _, err := svc(st, fixedClock{time.Now()}).Series(context.Background(), somewhere, domain.Date{}, domain.Date{}, domain.Date{}); err == nil {
 		t.Fatal("Series: want error on Range failure")
 	}
 
 	st2 := newFakeStore()
 	st2.lastErr = errors.New("boom")
-	if _, err := svc(st2, fixedClock{time.Now()}).Series(context.Background(), domain.Date{}, domain.Date{}); err == nil {
+	if _, err := svc(st2, fixedClock{time.Now()}).Series(context.Background(), somewhere, domain.Date{}, domain.Date{}, domain.Date{}); err == nil {
 		t.Fatal("Series: want error on LastFetchedAt failure")
 	}
 }
@@ -321,7 +323,7 @@ func TestRunBackfillFetchesWiderWindowAndUpserts(t *testing.T) {
 	provider := &fakeProvider{days: []DailyWeather{{Date: date, Kind: KindObserved, ET0MM: &et0}}}
 	st := newFakeStore()
 
-	if err := RunBackfill(context.Background(), provider, st, 51.5, -0.12, 30); err != nil {
+	if err := RunBackfill(context.Background(), provider, st, somewhere, 30); err != nil {
 		t.Fatalf("RunBackfill: %v", err)
 	}
 	if provider.gotPastDays != 30 {
@@ -330,19 +332,19 @@ func TestRunBackfillFetchesWiderWindowAndUpserts(t *testing.T) {
 	if len(st.upsertCalls) != 1 {
 		t.Fatalf("upsert calls = %d, want 1", len(st.upsertCalls))
 	}
-	if len(st.upsertCalls[0]) != 1 || st.upsertCalls[0][0].LocationKey != "51.500,-0.120" {
-		t.Errorf("rows = %+v, want one row keyed 51.500,-0.120", st.upsertCalls[0])
+	if len(st.upsertCalls[0]) != 1 || st.upsertCalls[0][0].LocationKey != somewhere.Key() {
+		t.Errorf("rows = %+v, want one row keyed by its location", st.upsertCalls[0])
 	}
 }
 
 func TestRunBackfillWrapsProviderError(t *testing.T) {
 	provider := &fakeProvider{err: errors.New("boom")}
 	st := newFakeStore()
-	if err := RunBackfill(context.Background(), provider, st, 1, 2, 30); err == nil {
+	if err := RunBackfill(context.Background(), provider, st, somewhere, 30); err == nil {
 		t.Fatal("RunBackfill: want error when provider fails")
 	}
 }
 
 func svc(st Store, clock fixedClock) *Service {
-	return &Service{Store: st, Lat: 1, Lon: 2, Clock: clock}
+	return &Service{Store: st, Clock: clock}
 }

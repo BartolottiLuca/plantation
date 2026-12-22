@@ -26,12 +26,13 @@ type DailyWeather struct {
 
 type WeatherProvider interface {
 	// Daily returns ascending days covering past pastDays and the forecast horizon.
-	Daily(ctx context.Context, lat, lon float64, pastDays int) ([]DailyWeather, error)
+	// A day is a civil day where the coordinates are (SPEC §10.1).
+	Daily(ctx context.Context, at domain.Coordinates, pastDays int) ([]DailyWeather, error)
 }
 
 type NoopWeather struct{}
 
-func (*NoopWeather) Daily(context.Context, float64, float64, int) ([]DailyWeather, error) {
+func (*NoopWeather) Daily(context.Context, domain.Coordinates, int) ([]DailyWeather, error) {
 	return nil, nil
 }
 

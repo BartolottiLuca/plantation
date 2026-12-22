@@ -25,6 +25,14 @@ type OutboxRepo interface {
 	StaleClaims(ctx context.Context, olderThan time.Time) ([]store.Notification, error)
 }
 
+// Targets is where each household's webhook URL is kept; "" means it has none.
+// *store.NotificationTargetRepo satisfies it.
+type Targets interface {
+	Webhook(ctx context.Context, hh domain.HouseholdID) (string, error)
+}
+
+var _ Targets = (*store.NotificationTargetRepo)(nil)
+
 // OutboxNotifier implements Notifier per SPEC.md §8's claim-then-send
 // protocol: an empty Message is recorded as skipped and never reaches
 // Discord; a non-empty one is claimed first, and only the caller that wins
@@ -32,6 +40,7 @@ type OutboxRepo interface {
 // without re-alerting on the same event.
 type OutboxNotifier struct {
 	repo    OutboxRepo
+	targets Targets
 	client  *discordClient
 	nowFunc func() time.Time
 }
@@ -42,8 +51,8 @@ type OutboxNotifier struct {
 // setters on the zero-value struct.
 type OutboxOption func(*OutboxNotifier)
 
-// WithSleep overrides the sleep used before a 429 retry. Defaults to
-// time.Sleep.
+// WithSleep overrides the sleep used before a 429 retry. The default waits,
+// and stops waiting when the context ends.
 func WithSleep(sleep func(time.Duration)) OutboxOption {
 	return func(n *OutboxNotifier) { n.client.sleep = sleep }
 }
@@ -57,16 +66,17 @@ func WithNow(nowFunc func() time.Time) OutboxOption {
 // WithHTTPClient overrides the HTTP client used to reach Discord (or, in
 // tests, an httptest.Server). Defaults to a client with discordTimeout.
 func WithHTTPClient(c *http.Client) OutboxOption {
-	return func(n *OutboxNotifier) { n.client.httpClient = c }
+	return func(n *OutboxNotifier) { n.client.httpClient = withoutRedirects(c) }
 }
 
-// NewOutboxNotifier builds a Notifier that posts to webhookURL through repo.
-// webhookURL is held only inside the unexported discordClient it builds; it
-// is never copied anywhere this package logs or formats an error.
-func NewOutboxNotifier(repo OutboxRepo, webhookURL string, opts ...OutboxOption) *OutboxNotifier {
+// NewOutboxNotifier builds a Notifier that posts to each household's own
+// webhook. The URL is read at the moment of sending and never copied anywhere
+// this package logs or formats an error.
+func NewOutboxNotifier(repo OutboxRepo, targets Targets, opts ...OutboxOption) *OutboxNotifier {
 	n := &OutboxNotifier{
 		repo:    repo,
-		client:  newDiscordClient(webhookURL),
+		targets: targets,
+		client:  newDiscordClient(),
 		nowFunc: time.Now,
 	}
 	for _, opt := range opts {
@@ -85,11 +95,20 @@ func isEmptyMessage(msg Message) bool {
 }
 
 // SendOnce implements the four-step protocol from SPEC.md §8 for household
-// hh: skip empty content, claim, POST, mark the outcome. A crash between
+// hh: look up its webhook, skip empty content, claim, POST, mark the outcome. A crash between
 // Claim and the POST resolving leaves the row 'claimed' for SweepStale to
 // find later; see SweepStale's doc comment for exactly what recovery is
 // possible.
 func (n *OutboxNotifier) SendOnce(ctx context.Context, hh domain.HouseholdID, dedupeKey, kind string, msg Message) error {
+	webhookURL, err := n.targets.Webhook(ctx, hh)
+	if err != nil {
+		return fmt.Errorf("reading the household's webhook: %w", err)
+	}
+	// Nothing is recorded, so a webhook added later today still gets today's digest.
+	if webhookURL == "" {
+		return nil
+	}
+
 	if isEmptyMessage(msg) {
 		return n.repo.RecordSkipped(ctx, hh, dedupeKey, kind)
 	}
@@ -106,7 +125,7 @@ func (n *OutboxNotifier) SendOnce(ctx context.Context, hh domain.HouseholdID, de
 		return nil
 	}
 
-	if err := n.client.send(ctx, msg); err != nil {
+	if err := n.client.send(ctx, webhookURL, msg); err != nil {
 		lastError := err.Error() // already sanitized by discordClient
 		if markErr := n.repo.MarkFailed(ctx, hh, dedupeKey, lastError); markErr != nil {
 			return fmt.Errorf("marking notification failed (send error: %s): %w", lastError, markErr)
@@ -212,7 +231,19 @@ func (n *OutboxNotifier) retryStale(ctx context.Context, row store.Notification)
 		return nil
 	}
 
-	if err := n.client.send(ctx, msg); err != nil {
+	webhookURL, err := n.targets.Webhook(ctx, hh)
+	if err != nil {
+		return fmt.Errorf("reading the webhook of household %s: %w", hh, err)
+	}
+	if webhookURL == "" {
+		const reason = "the household no longer has a notification target"
+		if err := n.repo.MarkFailed(ctx, hh, row.DedupeKey, reason); err != nil {
+			return fmt.Errorf("marking stale claim %q of household %s failed: %w", row.Kind, hh, err)
+		}
+		return nil
+	}
+
+	if err := n.client.send(ctx, webhookURL, msg); err != nil {
 		if markErr := n.repo.MarkFailed(ctx, hh, row.DedupeKey, err.Error()); markErr != nil {
 			return fmt.Errorf("marking retried claim %q of household %s failed: %w", row.Kind, hh, markErr)
 		}

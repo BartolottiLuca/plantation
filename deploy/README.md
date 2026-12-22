@@ -18,15 +18,23 @@ placeholders.
 | Docker Hub username/repo | `image.repository` | e.g. `janedoe/plantation` |
 | Image tag | `image.tag` | Written by Release on each push to `main` (`0.1.0`, …); never `latest`. |
 | Ingress hostname | `ingress.host` (and `config.baseURL`) | Only needed if `ingress.enabled: true`; a Cloudflare Tunnel may target the Service directly instead |
-| IANA timezone | `config.tz` | e.g. `Europe/London` |
-| Digest hour | `config.digestHour` | 0-23, local; defaults to `9` |
-| Latitude / longitude | `config.latitude` / `config.longitude` | Required only if `config.weatherEnabled: true` (the default); the chart refuses to render otherwise |
-| Discord webhook URL | `discord.existingSecretName` / `discord.existingSecretKey` | Name/key of a Secret you create yourself, e.g. `kubectl create secret generic plantation-discord --from-literal=webhookUrl=...`; empty name disables Discord |
+| IANA timezone (seed) | `config.tz` | e.g. `Europe/London`. Required for the first boot; without it the pod never becomes ready |
+| Digest hour (seed) | `config.digestHour` | 0-23, local; `9` when unset |
+| Latitude / longitude (seed) | `config.latitude` / `config.longitude` | Both or neither. Without them the household starts with no weather |
+| Discord webhook URL (seed) | `discord.existingSecretName` / `discord.existingSecretKey` | Name/key of a Secret you create yourself, e.g. `kubectl create secret generic plantation-discord --from-literal=webhookUrl=...`; empty name starts the household without one |
 | Write token (optional) | `writeToken.existingSecretName` / `writeToken.existingSecretKey` | Same pattern; optional bearer token required on POST routes |
 | OpenAI API key (optional) | `openai.existingSecretName` / `openai.existingSecretKey` | Enables drafting new species with an OpenAI model. Name/key of a Secret — in practice the one a SealedSecret in your cluster overlay unseals to (`kubeseal` a Secret holding `apiKey`); empty name disables drafting and the species screens fall back to the manual form. `openai.model` optionally overrides the model |
 | ArgoCD git repo URL | `argocd/application.yaml` → `spec.source.repoURL` | Never committed; fill in on the cluster's copy of this manifest |
 | Postgres image (optional) | `postgresql.image` | CNPG `imageName`, e.g. `ghcr.io/cloudnative-pg/postgresql:18.6-system-trixie@sha256:...`; empty uses the operator's default. Pin it in the cluster values so Renovate can bump it |
 | External database DSN (only if `postgresql.enabled: false`) | `externalDatabase.existingSecretName` / `externalDatabase.existingSecretKey` | Secret must contain a full `PLANTATION_DATABASE_URL`-compatible DSN |
+
+The four rows marked **seed** are read once: they give the household its settings the first
+time the app boots against a database that has none (SPEC.md §18). From then on **Settings →
+Household** decides and changing a seed does nothing. They can be removed after that boot;
+"After the real rollout" below says when.
+
+`config.weatherEnabled`, `config.tadoEnabled` and `config.discordEnabled` switch a feature
+off for the whole deployment, whatever a household has set.
 
 ## Cluster prerequisites
 
@@ -120,6 +128,12 @@ pg_restore --clean --if-exists -h plantation-rw -U plantation -d plantation \
 kubectl -n plantation scale deploy/plantation --replicas=1
 ```
 
+**A dump holds live secrets.** The Tado tokens, every household's Discord webhook and its
+coordinates are rows in it. Restored over its own deployment that is what you want. Restored
+anywhere else, the copy posts to the real channels and spends the real Tado token, so scrub
+it first and boot it with `PLANTATION_DISCORD_ENABLED=false` and
+`PLANTATION_TADO_ENABLED=false`, as "Rehearsing a migration on a copy" does.
+
 Two things worth knowing before you need them. Care events and species are the data with
 no other copy. `weather_daily`, `room_climate_samples` and `notifications` are caches the
 app refills on its own, but `species` is no longer rebuilt from anywhere: every species
@@ -135,7 +149,8 @@ copy first: dump the live database, restore it into a throwaway Postgres, boot t
 binary against the copy, and compare. Migration `0006` (households) was the first to
 need it. Taking the dump is a read of production; nothing on the cluster changes.
 
-The copy holds the household's plants, its coordinates and its Tado link, so it never
+The copy holds the household's plants, its coordinates, its Tado link and its Discord
+webhook, so it never
 goes into the compose Postgres, which `compose.yaml` publishes on every interface with
 the password README.md prints. It goes into a container of its own that listens on
 127.0.0.1 only, keeps its data in memory, has a password made for the run, and is gone
@@ -144,9 +159,10 @@ once stopped. Its image matches the live server's major: the cluster's `backup.i
 The three token columns are replaced by a hash of themselves in the transaction that
 restores the dump, so no connection ever sees a live token. Tado's refresh tokens rotate
 (SPEC §10.2), and a refresh from the copy would otherwise spend the token the live
-deployment still holds and break its link. The binary still boots with Tado disabled,
-and with no Discord webhook, because a digest from the copy would post to the real
-channel. Indoor due dates still compare, because they come from the stored samples.
+deployment still holds and break its link. The same transaction empties
+`notification_targets`, which holds the live webhooks, when the dump has that table. The
+binary still boots with Tado and Discord disabled, because unsetting a variable is not
+enough to keep a copy quiet: what it sends and where is in the database. Indoor due dates still compare, because they come from the stored samples.
 
 From the repository root, with `kubectl` pointed at the cluster:
 
@@ -171,7 +187,10 @@ kubectl -n plantation exec "$P" -c postgres -- \
 { cat "$R/live.sql"; echo "UPDATE public.tado_token SET
     access_token = encode(sha256(convert_to(access_token, 'UTF8')), 'hex'),
     refresh_token = encode(sha256(convert_to(refresh_token, 'UTF8')), 'hex'),
-    previous_refresh_token = encode(sha256(convert_to(previous_refresh_token, 'UTF8')), 'hex');"
+    previous_refresh_token = encode(sha256(convert_to(previous_refresh_token, 'UTF8')), 'hex');
+  DO \$\$ BEGIN
+    IF to_regclass('public.notification_targets') IS NOT NULL THEN DELETE FROM public.notification_targets; END IF;
+  END \$\$;"
 } | psq -q --single-transaction > /dev/null
 psq -c "SELECT count(*) FROM tado_token WHERE refresh_token !~ '^[0-9a-f]{64}$'"   # 0
 ```
@@ -203,8 +222,9 @@ psq -c "$TADO" > "$R/tado-before"
 psq -c 'SELECT max(version) FROM schema_migrations'
 
 # 5. Boot this branch's binary on the copy. env -i leaves the Discord webhook and the
-#    OpenAI key unset; Tado is off. Timezone and digest hour are the cluster's config.tz
-#    and config.digestHour. The coordinates come back from the copy's weather cache, so
+#    OpenAI key unset; Tado and Discord are off. The seeds matter only if the dump is from
+#    before migration 0008: timezone and digest hour are then the cluster's config.tz and
+#    config.digestHour. The coordinates come back from the copy's weather cache, so
 #    outdoor plants see the live weather, and nothing prints them.
 LOC=$(psq -c 'SELECT location_key FROM weather_daily GROUP BY 1 ORDER BY max(fetched_at) DESC LIMIT 1')
 go build -o "$R/plantation" ./cmd/plantation
@@ -213,11 +233,11 @@ env -i PATH="$PATH" \
   PLANTATION_HTTP_ADDR=127.0.0.1:18081 PLANTATION_BASE_URL=http://localhost:18081 \
   PLANTATION_TZ=Europe/London PLANTATION_DIGEST_HOUR=9 \
   PLANTATION_LATITUDE="${LOC%,*}" PLANTATION_LONGITUDE="${LOC#*,}" \
-  PLANTATION_TADO_ENABLED=false \
+  PLANTATION_TADO_ENABLED=false PLANTATION_DISCORD_ENABLED=false \
   "$R/plantation" serve > "$R/serve.log" 2>&1 &
 SERVE=$!
 # Wait for "database ready" and "scheduler lock not acquired" in $R/serve.log; its first
-# line must say "tado_enabled":false and "discord_configured":false.
+# line must say "tado_enabled":false and "discord_enabled":false.
 
 # 6. After: counts equal, the Tado row unchanged, one household, owning the Tado row.
 psq -c "$COUNTS" > "$R/counts-after" && diff "$R/counts-before" "$R/counts-after" && echo counts equal
@@ -225,6 +245,9 @@ psq -c "$TADO" > "$R/tado-after" && cmp -s "$R/tado-before" "$R/tado-after" && e
 psq -c 'SELECT max(version) FROM schema_migrations'
 psq -c 'SELECT id, name FROM households'
 psq -c 'SELECT household_id, state FROM tado_token'
+#    One settings row, with the timezone and hour the household has, and no target.
+psq -c 'SELECT household_id, timezone, digest_hour, latitude IS NOT NULL FROM household_settings'
+psq -c 'SELECT count(*) FROM notification_targets'   # 0
 
 # 7. Every plant's due dates against the live instance, the same day. GETs only.
 kubectl -n plantation port-forward svc/plantation 18080:80 > /dev/null &
@@ -241,7 +264,7 @@ diff "$R/due-live" "$R/due-copy" && echo due dates match
 
 Then release the lock (Enter in the second terminal), restart the binary the same way,
 and let one tick run: Settings → Diagnostics on port 18081 shows a last tick, `$R/serve.log`
-shows no `scheduler activity failed` and no `scheduler skipped household activities`,
+shows no `scheduler activity failed` and no `scheduler could not read every household`,
 and the `notifications` count is unchanged, because the copy's notifier is a no-op.
 
 Clean up, whatever the outcome:
@@ -255,6 +278,11 @@ rm -rf "$R"
 Any difference in counts, the Tado row or a due date is explained before the migration
 ships. The live instance keeps sampling Tado and refreshing the weather after the dump,
 which can move a borderline due date, so take the dump and step 7 close together.
+
+Crossing migration `0008` moves some due dates on purpose. Before it, a care event, a plant's
+start date and a climate sample were dated in UTC; after it, in the household's timezone. A
+difference is expected exactly when one of those three falls on a different date in the two,
+and each one found is traced to such a row. Anything else stops the rollout.
 
 ### After the real rollout
 
@@ -275,6 +303,14 @@ lq() { kubectl -n plantation exec "$P" -c postgres -- psql -d plantation -XAt -c
   `lq "SELECT household_id, status, attempts FROM notifications WHERE dedupe_key = 'digest:$(date +%F)'"`
   shows one row under the default household, `sent` (or `skipped` on a day with nothing
   due, when no message is expected).
+
+- **The household kept its settings** (the release that brings migration `0008`). Settings →
+  Household shows the timezone, digest hour and location the seeds hold and says a webhook
+  is set. Settings → Diagnostics sends a test notification, and it arrives. The next digest
+  arrives once, at its hour.
+- **Then the seeds can go.** Keep `config.tz`, `config.digestHour`, the coordinates and
+  `discord.existingSecretName` until all of that has been seen, because the previous image
+  needs them to be rolled back to. Once they are removed, the log stops naming them at boot.
 
 ## Notes
 

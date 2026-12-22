@@ -86,7 +86,7 @@ func TestCalibrationScenarios(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, expl := ScheduleWater(tt.p, events, tt.env, today)
+			_, expl := ScheduleWater(tt.p, events, tt.env, time.UTC, today)
 			if relErr(expl.CapacityMM, tt.wantC) > 0.02 {
 				t.Fatalf("capacity %.3f, want %.1f", expl.CapacityMM, tt.wantC)
 			}
@@ -111,7 +111,7 @@ func TestInGroundUsesRootZoneCapacity(t *testing.T) {
 		MinIntervalDays: 1, MaxIntervalDays: 90, BaseIntervalDays: 14,
 		FExposure: 1, FRain: 0.9, InGround: true,
 	}
-	_, expl := ScheduleWater(p, nil, constantOutdoor(today, 3), today)
+	_, expl := ScheduleWater(p, nil, constantOutdoor(today, 3), time.UTC, today)
 	if expl.Mode != ModeWaterBalance {
 		t.Fatalf("mode = %q, want water_balance", expl.Mode)
 	}
@@ -134,8 +134,8 @@ func TestVoidedWaterEventIsIgnored(t *testing.T) {
 		{Kind: domain.Water, DoneAt: old},
 		{Kind: domain.Water, DoneAt: voided, VoidedAt: &voidedAt},
 	}
-	dueVoided, _ := ScheduleWater(p, events, constantOutdoor(today, 3), today)
-	dueOldOnly, _ := ScheduleWater(p, events[:1], constantOutdoor(today, 3), today)
+	dueVoided, _ := ScheduleWater(p, events, constantOutdoor(today, 3), time.UTC, today)
+	dueOldOnly, _ := ScheduleWater(p, events[:1], constantOutdoor(today, 3), time.UTC, today)
 	if dueVoided.On != dueOldOnly.On {
 		t.Fatalf("voided event shifted due from %s to %s", dueOldOnly.On, dueVoided.On)
 	}
@@ -148,7 +148,7 @@ func TestEmptyEnvFallsBackToBaseInterval(t *testing.T) {
 		BaseIntervalDays: 9, MinIntervalDays: 4, MaxIntervalDays: 21,
 		FExposure: 1, PotDiameterMM: 180,
 	}
-	due, expl := ScheduleWater(p, nil, EnvSeries{}, today)
+	due, expl := ScheduleWater(p, nil, EnvSeries{}, time.UTC, today)
 	if expl.Mode != ModeBaseInterval {
 		t.Fatalf("mode %q, want %q", expl.Mode, ModeBaseInterval)
 	}
@@ -175,7 +175,7 @@ func TestBaseIntervalSummaryNamesTheIntervalNotTheDaysLeft(t *testing.T) {
 		{12, "every 9 days — overdue"},
 	}
 	for _, tc := range tests {
-		_, expl := ScheduleWater(p, events, EnvSeries{}, watered.AddDays(tc.daysLater))
+		_, expl := ScheduleWater(p, events, EnvSeries{}, time.UTC, watered.AddDays(tc.daysLater))
 		if expl.Summary != tc.want {
 			t.Errorf("%d days after watering: summary %q, want %q", tc.daysLater, expl.Summary, tc.want)
 		}
@@ -201,7 +201,7 @@ func TestWaterNoEventCountsDownFromTheDayThePlantWasAdded(t *testing.T) {
 		{"stale indoor climate", EnvSeries{IndoorDataStale: true}, ModeWaterBalance},
 	}
 	for _, e := range envs {
-		first, expl := ScheduleWater(p, nil, e.env, addedOn)
+		first, expl := ScheduleWater(p, nil, e.env, time.UTC, addedOn)
 		if expl.Mode != e.mode {
 			t.Fatalf("%s: mode %q, want %q", e.name, expl.Mode, e.mode)
 		}
@@ -212,7 +212,7 @@ func TestWaterNoEventCountsDownFromTheDayThePlantWasAdded(t *testing.T) {
 		}
 		for _, daysLater := range []int{0, 1, interval - 1, interval, interval + 1, 30, 90, 365} {
 			today := addedOn.AddDays(daysLater)
-			due, _ := ScheduleWater(p, nil, e.env, today)
+			due, _ := ScheduleWater(p, nil, e.env, time.UTC, today)
 			want := StatusUpcoming
 			switch {
 			case daysLater == interval:
@@ -235,7 +235,7 @@ func TestStaleIndoorUsesUnitFDry(t *testing.T) {
 		BaseIntervalDays: 9, MinIntervalDays: 1, MaxIntervalDays: 90,
 		FExposure: 1, PotDiameterMM: 180,
 	}
-	_, expl := ScheduleWater(p, nil, EnvSeries{IndoorDataStale: true}, today)
+	_, expl := ScheduleWater(p, nil, EnvSeries{IndoorDataStale: true}, time.UTC, today)
 	if expl.Mode != ModeWaterBalance {
 		t.Fatalf("mode %q, want water_balance", expl.Mode)
 	}
@@ -259,7 +259,7 @@ func TestOutOfRangeIndoorTreatedAsMissing(t *testing.T) {
 			Date: today, TempC: 80, HumidityPct: 5,
 		}},
 	}
-	_, expl := ScheduleWater(p, nil, env, today)
+	_, expl := ScheduleWater(p, nil, env, time.UTC, today)
 	if expl.Mode != ModeWaterBalance {
 		t.Fatalf("mode %q", expl.Mode)
 	}
@@ -280,7 +280,7 @@ func TestIndoorNeverSeesOutdoorET0(t *testing.T) {
 		IndoorDataStale: true,
 		Days:            constantOutdoor(today, 9.0).Days,
 	}
-	_, expl := ScheduleWater(p, nil, env, today)
+	_, expl := ScheduleWater(p, nil, env, time.UTC, today)
 	if relErr(expl.MeanETcMMPerDay, 2.0) > 0.05 {
 		t.Fatalf("indoor ETc %.3f used outdoor ET0", expl.MeanETcMMPerDay)
 	}
@@ -312,7 +312,7 @@ func TestDeferral(t *testing.T) {
 	}
 
 	t.Run("all three conditions", func(t *testing.T) {
-		due, expl := ScheduleWater(p, events, withRain(40, 80, 0, 0), today)
+		due, expl := ScheduleWater(p, events, withRain(40, 80, 0, 0), time.UTC, today)
 		if !expl.Deferred {
 			t.Fatalf("want deferred, got %+v summary %q", due, expl.Summary)
 		}
@@ -321,13 +321,13 @@ func TestDeferral(t *testing.T) {
 		}
 	})
 	t.Run("rain too little", func(t *testing.T) {
-		_, expl := ScheduleWater(p, events, withRain(1, 80, 0, 0), today)
+		_, expl := ScheduleWater(p, events, withRain(1, 80, 0, 0), time.UTC, today)
 		if expl.Deferred {
 			t.Fatal("deferred when rain cannot cover deficit")
 		}
 	})
 	t.Run("probability too low", func(t *testing.T) {
-		_, expl := ScheduleWater(p, events, withRain(40, 20, 40, 20), today)
+		_, expl := ScheduleWater(p, events, withRain(40, 20, 40, 20), time.UTC, today)
 		if expl.Deferred {
 			t.Fatal("deferred on a 20% forecast")
 		}
@@ -339,7 +339,7 @@ func TestDeferral(t *testing.T) {
 				hot.Days[i].ET0MM = 80
 			}
 		}
-		_, expl := ScheduleWater(p, events, hot, today)
+		_, expl := ScheduleWater(p, events, hot, time.UTC, today)
 		if expl.Deferred {
 			t.Fatal("deferred into the stress zone")
 		}
@@ -347,7 +347,7 @@ func TestDeferral(t *testing.T) {
 	t.Run("mad too low", func(t *testing.T) {
 		low := p
 		low.MAD = 0.3
-		_, expl := ScheduleWater(low, events, withRain(40, 80, 0, 0), today)
+		_, expl := ScheduleWater(low, events, withRain(40, 80, 0, 0), time.UTC, today)
 		if expl.Deferred {
 			t.Fatal("deferred for MAD ≤ 0.35")
 		}
@@ -355,13 +355,13 @@ func TestDeferral(t *testing.T) {
 	t.Run("no rain factor", func(t *testing.T) {
 		dry := p
 		dry.FRain = 0
-		_, expl := ScheduleWater(dry, events, withRain(40, 80, 0, 0), today)
+		_, expl := ScheduleWater(dry, events, withRain(40, 80, 0, 0), time.UTC, today)
 		if expl.Deferred {
 			t.Fatal("deferred when f_rain = 0")
 		}
 	})
 	t.Run("never more than two days", func(t *testing.T) {
-		due, expl := ScheduleWater(p, events, withRain(20, 80, 20, 80), today)
+		due, expl := ScheduleWater(p, events, withRain(20, 80, 20, 80), time.UTC, today)
 		if !expl.Deferred {
 			t.Fatal("want a deferral")
 		}
@@ -375,7 +375,7 @@ func TestDeferral(t *testing.T) {
 			Kind:   domain.Water,
 			DoneAt: time.Date(old.Year, old.Month, old.Day, 8, 0, 0, 0, time.UTC),
 		}}
-		due, expl := ScheduleWater(p, ev, withRain(40, 80, 0, 0), today)
+		due, expl := ScheduleWater(p, ev, withRain(40, 80, 0, 0), time.UTC, today)
 		if expl.Deferred {
 			t.Fatal("chained deferral on an overdue plant")
 		}
@@ -392,7 +392,7 @@ func TestIntervalClamps(t *testing.T) {
 		BaseIntervalDays: 3, MinIntervalDays: 5, MaxIntervalDays: 6,
 		FExposure: 1.3, PotDiameterMM: 250,
 	}
-	_, expl := ScheduleWater(p, nil, constantOutdoor(today, 5.0), today)
+	_, expl := ScheduleWater(p, nil, constantOutdoor(today, 5.0), time.UTC, today)
 	if expl.ClampedBy != ClampMinInterval {
 		t.Fatalf("ClampedBy %q, want min_interval (physics ~2.4d)", expl.ClampedBy)
 	}
@@ -406,7 +406,7 @@ func TestProjectionCap(t *testing.T) {
 		FExposure: 1, PotDiameterMM: 80, DormantMonths: []time.Month{time.January},
 		DormancyFactor: 0.2,
 	}
-	due, expl := ScheduleWater(p, nil, EnvSeries{IndoorDataStale: true}, today)
+	due, expl := ScheduleWater(p, nil, EnvSeries{IndoorDataStale: true}, time.UTC, today)
 	if expl.ClampedBy != ClampProjectionCap && due.On.Sub(today) < 60 {
 		// either we hit the cap or min/max; a thirsty clamp would be a bug
 		if expl.ClampedBy == ClampMinInterval {
@@ -472,8 +472,8 @@ func TestPropertyIntervalWithinBounds(t *testing.T) {
 					t.Fatalf("panic on iter %d: %v p=%+v", i, rec, p)
 				}
 			}()
-			due, _ := ScheduleWater(p, events, env, today)
-			start := startDate(p.AcquiredAt, events, domain.Water, today)
+			due, _ := ScheduleWater(p, events, env, time.UTC, today)
+			start := startDate(p.AcquiredAt, events, domain.Water, time.UTC, today)
 			n := due.On.Sub(start)
 			wantMin, wantMax := normalizeBounds(minI, maxI)
 			if n < wantMin || n > wantMax {
@@ -561,7 +561,7 @@ func TestExplanationDeficitIsAsOfToday(t *testing.T) {
 				Kind:   domain.Water,
 				DoneAt: time.Date(w.Year, w.Month, w.Day, 8, 0, 0, 0, time.UTC),
 			}}
-			_, expl := ScheduleWater(p, events, EnvSeries{IndoorDataStale: true}, today)
+			_, expl := ScheduleWater(p, events, EnvSeries{IndoorDataStale: true}, time.UTC, today)
 			if math.Abs(expl.DeficitMM-tc.wantDeficit) > 0.05 {
 				t.Errorf("DeficitMM = %.2f, want %.2f (horizon saturation leaking in?)",
 					expl.DeficitMM, tc.wantDeficit)
@@ -609,7 +609,7 @@ func TestExplanationNeverContradictsDueDate(t *testing.T) {
 				DoneAt: time.Date(2026, time.June, 1+rng.IntN(14), 12, 0, 0, 0, time.UTC),
 			}}
 		}
-		due, expl := ScheduleWater(p, events, env, today)
+		due, expl := ScheduleWater(p, events, env, time.UTC, today)
 		if expl.DeficitMM < 0 || expl.DeficitMM > expl.CapacityMM+1e-9 {
 			t.Fatalf("iter %d: deficit %.3f outside [0, C=%.3f]", i, expl.DeficitMM, expl.CapacityMM)
 		}
@@ -658,7 +658,7 @@ func TestRainRefillEndsTheDueRun(t *testing.T) {
 	for i := 1; i <= 40; i++ {
 		days = append(days, DayEnv{Date: today.AddDays(i), ET0MM: 1})
 	}
-	due, expl := ScheduleWater(outdoorPlant(), wateredOn(start), EnvSeries{Days: days}, today)
+	due, expl := ScheduleWater(outdoorPlant(), wateredOn(start), EnvSeries{Days: days}, time.UTC, today)
 	if due.Status == StatusOverdue {
 		t.Errorf("overdue at %.1f mm of %.1f mm after 36 mm of rain: %q",
 			expl.DeficitMM, expl.ThresholdMM, expl.Summary)
@@ -687,7 +687,7 @@ func TestDeferralIsAnchoredToTheCrossingDay(t *testing.T) {
 
 	t.Run("holds on the day after the crossing", func(t *testing.T) {
 		for _, today := range []domain.Date{d0, d0.AddDays(1)} {
-			due, expl := ScheduleWater(outdoorPlant(), events, series(40, 80), today)
+			due, expl := ScheduleWater(outdoorPlant(), events, series(40, 80), time.UTC, today)
 			if !expl.Deferred {
 				t.Errorf("today=%s: not deferred (%q)", today, expl.Summary)
 			}
@@ -702,7 +702,7 @@ func TestDeferralIsAnchoredToTheCrossingDay(t *testing.T) {
 
 	t.Run("expires when the rain does not materialise", func(t *testing.T) {
 		// Same crossing, but the forecast has since collapsed to nothing.
-		due, expl := ScheduleWater(outdoorPlant(), events, series(0, 0), d0.AddDays(1))
+		due, expl := ScheduleWater(outdoorPlant(), events, series(0, 0), time.UTC, d0.AddDays(1))
 		if expl.Deferred {
 			t.Error("still deferred with no rain in the forecast")
 		}
@@ -718,7 +718,7 @@ func TestDeferralIsAnchoredToTheCrossingDay(t *testing.T) {
 		// genuinely deferred results are constrained here.
 		for i := 0; i <= 4; i++ {
 			today := d0.AddDays(i)
-			due, expl := ScheduleWater(outdoorPlant(), events, series(40, 80), today)
+			due, expl := ScheduleWater(outdoorPlant(), events, series(40, 80), time.UTC, today)
 			if !expl.Deferred {
 				continue
 			}

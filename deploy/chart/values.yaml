@@ -19,30 +19,37 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 config:
-  # CHANGEME — IANA timezone, e.g. "Europe/London" (PLANTATION_TZ). Required.
-  tz: "CHANGEME-set-an-IANA-timezone"
   # CHANGEME — public base URL used for Discord deep links (PLANTATION_BASE_URL).
   # Required. Cloudflare Access must sit in front of whatever this resolves to —
   # the app has no authentication of its own (SPEC.md §14).
   baseURL: "https://CHANGEME.example.invalid"
-  # 0-23, local time (PLANTATION_DIGEST_HOUR).
-  digestHour: 9
-  # CHANGEME — required only when weatherEnabled is true (PLANTATION_LATITUDE /
-  # PLANTATION_LONGITUDE). Left null deliberately: "0,0" is a real ocean point and
-  # a plausible-looking accident, not an obvious placeholder. deployment.yaml fails
-  # the render if weatherEnabled is true and either is still null.
+  # Seeds (SPEC.md §18): tz, digestHour, latitude, longitude and discord below give
+  # the household its settings the first time the app boots against a database that
+  # has none. After that the settings page decides, changing them here does nothing,
+  # and they can be removed (deploy/README.md, "After the real rollout").
+  #
+  # IANA timezone, e.g. "Europe/London" (PLANTATION_TZ). Required for that first
+  # boot: without it the app does not become ready, and its log says why.
+  tz: ""
+  # 0-23, local time (PLANTATION_DIGEST_HOUR). null means the app's default, 9.
+  digestHour: null
+  # Both or neither (PLANTATION_LATITUDE / PLANTATION_LONGITUDE). null means the
+  # household starts without weather. 0 is a real coordinate and is passed on.
   latitude: null
   longitude: null
+  # Switches for the whole deployment, whatever any household has set.
   weatherEnabled: true
   tadoEnabled: true
+  # false sends nothing to anyone, e.g. for a copy of a live database.
+  discordEnabled: true
   logLevel: info
   httpAddr: ":8080"
-# Discord incoming webhook URL. Never inline in values — create the Secret
+# Seed for the household's Discord webhook (see config above). Never inline in values — create the Secret
 # out-of-band, e.g.:
 #   kubectl create secret generic plantation-discord \
 #     --from-literal=webhookUrl=https://discord.com/api/webhooks/...
-# Empty existingSecretName disables Discord (PLANTATION_DISCORD_WEBHOOK_URL unset
-# wires NoopNotifier, SPEC.md §12).
+# Empty existingSecretName starts the household without one
+# (PLANTATION_DISCORD_WEBHOOK_URL unset). config.discordEnabled is the off switch.
 discord:
   existingSecretName: ""
   existingSecretKey: "webhookUrl"

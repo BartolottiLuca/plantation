@@ -22,7 +22,7 @@ var (
 
 const householdHeader = "X-Test-Household"
 
-func headerHousehold(r *http.Request) (domain.HouseholdID, error) {
+func headerHouseholdID(r *http.Request) (domain.HouseholdID, error) {
 	v := r.Header.Get(householdHeader)
 	if v == "" {
 		return hhA, nil
@@ -32,6 +32,49 @@ func headerHousehold(r *http.Request) (domain.HouseholdID, error) {
 		return domain.HouseholdID{}, fmt.Errorf("parsing test household: %w", err)
 	}
 	return domain.HouseholdID(id), nil
+}
+
+// headerHousehold gives every household the same settings; tests about
+// settings use memHouseholds.
+func headerHousehold(r *http.Request) (domain.Household, error) {
+	id, err := headerHouseholdID(r)
+	return domain.Household{ID: id, Settings: testHouseholdSettings()}, err
+}
+
+func testHouseholdSettings() domain.HouseholdSettings {
+	return domain.HouseholdSettings{Zone: time.UTC, DigestHour: 9, Coordinates: &domain.Coordinates{Lat: 51.5, Lon: -0.12}}
+}
+
+// memHouseholds is both the settings repo and the resolver that reads it back.
+type memHouseholds map[domain.HouseholdID]domain.HouseholdSettings
+
+func (m memHouseholds) resolve(r *http.Request) (domain.Household, error) {
+	id, err := headerHouseholdID(r)
+	return domain.Household{ID: id, Settings: m[id]}, err
+}
+
+func (m memHouseholds) UpdateSettings(_ context.Context, hh domain.HouseholdID, s domain.HouseholdSettings) error {
+	if s.Zone.String() == "Local" {
+		return fmt.Errorf("saving: %w", store.ErrInvalidTimezone)
+	}
+	m[hh] = s
+	return nil
+}
+
+type memTargets map[domain.HouseholdID]string
+
+func (m memTargets) HasWebhook(_ context.Context, hh domain.HouseholdID) (bool, error) {
+	return m[hh] != "", nil
+}
+
+func (m memTargets) SetWebhook(_ context.Context, hh domain.HouseholdID, url string) error {
+	m[hh] = url
+	return nil
+}
+
+func (m memTargets) ClearWebhook(_ context.Context, hh domain.HouseholdID) error {
+	delete(m, hh)
+	return nil
 }
 
 func as(hh domain.HouseholdID) http.Header {

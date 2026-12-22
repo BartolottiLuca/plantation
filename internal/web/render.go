@@ -19,7 +19,7 @@ var staticFS embed.FS
 
 func parsePages() map[string]*template.Template {
 	names := []string{
-		"dashboard.html", "plants.html", "detail.html", "form.html", "settings_tado.html", "settings_diagnostics.html",
+		"dashboard.html", "plants.html", "detail.html", "form.html", "settings_household.html", "settings_tado.html", "settings_diagnostics.html",
 		"species_list.html", "species_ask.html", "species_form.html", "species_drafting.html",
 	}
 	out := make(map[string]*template.Template, len(names))
@@ -64,7 +64,7 @@ type page struct {
 	StaticQuery string
 }
 
-func (s *Server) page(r *http.Request, hh domain.HouseholdID, nav string) page {
+func (s *Server) page(r *http.Request, hh domain.Household, nav string) page {
 	return page{Nav: nav, DigestFailed: s.digestFailed(r.Context(), hh), StaticQuery: Version}
 }
 
@@ -87,7 +87,7 @@ func (s *Server) notFound(w http.ResponseWriter) {
 	http.Error(w, "not found", http.StatusNotFound)
 }
 
-func (s *Server) internal(w http.ResponseWriter, hh domain.HouseholdID, msg string, err error) {
-	slog.Error(msg, "household_id", hh.String(), "err", err)
+func (s *Server) internal(w http.ResponseWriter, hh domain.Household, msg string, err error) {
+	slog.Error(msg, "household_id", hh.ID.String(), "err", err)
 	http.Error(w, "internal error", http.StatusInternalServerError)
 }

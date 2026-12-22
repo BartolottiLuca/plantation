@@ -53,10 +53,20 @@ type fakeHouseholds struct {
 	calls int
 }
 
-func households(ids ...domain.HouseholdID) *fakeHouseholds {
+var testLocation = domain.Coordinates{Lat: 1, Lon: 2}
+
+func household(id domain.HouseholdID, zone *time.Location, digestHour int) domain.Household {
+	at := testLocation
+	return domain.Household{ID: id, Name: id.String(), Settings: domain.HouseholdSettings{
+		Zone: zone, DigestHour: digestHour, Coordinates: &at,
+	}}
+}
+
+// households share a zone, a digest hour of 9 and a location.
+func households(zone *time.Location, ids ...domain.HouseholdID) *fakeHouseholds {
 	h := &fakeHouseholds{}
 	for _, id := range ids {
-		h.list = append(h.list, domain.Household{ID: id, Name: id.String()})
+		h.list = append(h.list, household(id, zone, 9))
 	}
 	return h
 }
@@ -65,10 +75,7 @@ func (h *fakeHouseholds) List(context.Context) ([]domain.Household, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.calls++
-	if h.err != nil {
-		return nil, h.err
-	}
-	return h.list, nil
+	return h.list, h.err
 }
 
 // sendKey mirrors the outbox's uniqueness: a dedupe key is unique within its
@@ -159,18 +166,24 @@ type fakeWeather struct {
 	mu        sync.Mutex
 	series    care.EnvSeries
 	refreshN  int
+	refreshed []domain.Coordinates
 	err       error
+	failAt    map[string]error
 	seriesErr error
 }
 
-func (w *fakeWeather) Refresh(context.Context) error {
+func (w *fakeWeather) Refresh(_ context.Context, at domain.Coordinates) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.refreshN++
+	w.refreshed = append(w.refreshed, at)
+	if err := w.failAt[at.Key()]; err != nil {
+		return err
+	}
 	return w.err
 }
 
-func (w *fakeWeather) Series(context.Context, domain.Date, domain.Date) (care.EnvSeries, error) {
+func (w *fakeWeather) Series(context.Context, domain.Coordinates, domain.Date, domain.Date, domain.Date) (care.EnvSeries, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.seriesErr != nil {
@@ -309,7 +322,7 @@ type fakeClimate struct {
 	latest map[roomKey]store.ClimateSample
 }
 
-func (c *fakeClimate) DailyMeans(_ context.Context, hh domain.HouseholdID, roomID string, _, _ domain.Date) ([]store.ClimateDailyMean, error) {
+func (c *fakeClimate) DailyMeans(_ context.Context, hh domain.HouseholdID, roomID string, _ *time.Location, _, _ domain.Date) ([]store.ClimateDailyMean, error) {
 	return c.means[roomKey{hh: hh, room: roomID}], nil
 }
 

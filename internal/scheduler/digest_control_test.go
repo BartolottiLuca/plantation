@@ -25,11 +25,9 @@ func digestLoop(t *testing.T, tasks TaskLister) (*Loop, *fakeNotify) {
 	n := newFakeNotify()
 	loop := New(Loop{
 		Clock:      &testClock{t: time.Date(2026, 7, 1, 10, 0, 0, 0, loc)},
-		Location:   loc,
-		DigestHour: 9,
 		BaseURL:    "https://plantation.example.invalid",
 		Lock:       AlwaysLock{},
-		Households: households(hhA),
+		Households: households(loc, hhA),
 		Plants:     plantsIn(hhA, plantRow(controlPlantID, watered)),
 		Events:     &fakeEvents{},
 		Tasks:      tasks,
@@ -103,11 +101,9 @@ func TestHeatwaveAlertOncePerForecastDay(t *testing.T) {
 	n := newFakeNotify()
 	loop := New(Loop{
 		Clock:      &testClock{t: time.Date(2026, 7, 1, 10, 0, 0, 0, loc)},
-		Location:   loc,
-		DigestHour: 9,
 		BaseURL:    "https://plantation.example.invalid",
 		Lock:       AlwaysLock{},
-		Households: households(hhA),
+		Households: households(loc, hhA),
 		Weather: &fakeWeather{series: care.EnvSeries{Days: []care.DayEnv{
 			{Date: hot, TMaxC: 34, Observed: false},
 			{Date: mild, TMaxC: 24, Observed: false},
@@ -168,11 +164,9 @@ func TestDigestUsesTaskLabelsNotKindNames(t *testing.T) {
 	n := newFakeNotify()
 	loop := New(Loop{
 		Clock:      &testClock{t: time.Date(2026, 7, 1, 10, 0, 0, 0, loc)},
-		Location:   loc,
-		DigestHour: 9,
 		BaseURL:    "https://plantation.example.invalid",
 		Lock:       AlwaysLock{},
-		Households: households(hhA),
+		Households: households(loc, hhA),
 		Plants:     plantsIn(hhA, row),
 		Events:     &fakeEvents{byHH: map[domain.HouseholdID]map[uuid.UUID][]domain.CareEvent{hhA: events}},
 		Notify:     n,

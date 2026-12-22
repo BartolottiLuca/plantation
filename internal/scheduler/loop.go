@@ -33,8 +33,8 @@ const (
 
 // WeatherSource is weather.Service (Refresh + Series). Nil disables weather.
 type WeatherSource interface {
-	Refresh(ctx context.Context) error
-	Series(ctx context.Context, from, to domain.Date) (care.EnvSeries, error)
+	Refresh(ctx context.Context, at domain.Coordinates) error
+	Series(ctx context.Context, at domain.Coordinates, today, from, to domain.Date) (care.EnvSeries, error)
 }
 
 // WeatherAge is *store.WeatherRepo.LastFetchedAt.
@@ -43,7 +43,8 @@ type WeatherAge interface {
 }
 
 // Households is *store.HouseholdRepo.List, oldest first: the order a tick
-// serves them in (SPEC §9).
+// serves them in (SPEC §9). It can return households along with an error naming
+// the ones it could not read.
 type Households interface {
 	List(ctx context.Context) ([]domain.Household, error)
 }
@@ -83,7 +84,7 @@ type TaskLister interface {
 
 // ClimateSource is *store.ClimateRepo.
 type ClimateSource interface {
-	DailyMeans(ctx context.Context, hh domain.HouseholdID, roomID string, from, to domain.Date) ([]store.ClimateDailyMean, error)
+	DailyMeans(ctx context.Context, hh domain.HouseholdID, roomID string, zone *time.Location, from, to domain.Date) ([]store.ClimateDailyMean, error)
 	LatestSample(ctx context.Context, hh domain.HouseholdID, roomID string) (store.ClimateSample, error)
 }
 
@@ -105,10 +106,7 @@ type Retainer interface {
 // Loop is the scheduler. Construct with New; call Run from cmd.
 type Loop struct {
 	Clock          care.Clock
-	Location       *time.Location
-	DigestHour     int
 	BaseURL        string
-	LocationKey    string
 	WeatherEnabled bool
 	TadoEnabled    bool
 
@@ -146,9 +144,6 @@ type loopState struct {
 func New(opts Loop) *Loop {
 	l := opts
 	l.state = &loopState{lostToken: map[domain.HouseholdID]bool{}}
-	if l.Location == nil {
-		l.Location = time.UTC
-	}
 	if l.Lock == nil {
 		l.Lock = AlwaysLock{}
 	}
@@ -233,24 +228,32 @@ func (l *Loop) Tick(ctx context.Context) {
 		l.state.mu.Unlock()
 	}
 
-	l.runActivity(ctx, "weather", l.refreshWeather)
-
 	households, err := l.listHouseholds(ctx)
 	if err != nil {
-		l.Log.Error("scheduler skipped household activities this tick", "err", err)
+		l.Log.Error("scheduler could not read every household this tick", "served", len(households), "err", err)
 	}
+
+	refreshed := map[string]bool{}
+	for _, hh := range households {
+		at := hh.Settings.Coordinates
+		if at == nil || refreshed[at.Key()] {
+			continue
+		}
+		refreshed[at.Key()] = true
+		// Logged under the first household at the location: the location itself is never logged.
+		l.runScoped(ctx, hh, "weather", l.refreshWeather)
+	}
+
 	for _, hh := range households {
 		if ctx.Err() != nil {
 			return
 		}
-		l.runScoped(ctx, hh.ID, "tado_sample", l.sampleTado)
-		l.runScoped(ctx, hh.ID, "tado_token", l.refreshToken)
-		if l.pastDigestHour(now) {
-			l.runScoped(ctx, hh.ID, "digest", l.digestAndAlerts)
-		}
+		l.runScoped(ctx, hh, "tado_sample", l.sampleTado)
+		l.runScoped(ctx, hh, "tado_token", l.refreshToken)
+		l.runScoped(ctx, hh, "digest", l.digestAndAlerts)
 	}
 
-	if now.In(l.loc()).Minute() == 0 {
+	if now.In(time.UTC).Minute() == 0 {
 		l.runActivity(ctx, "sweep", l.sweep)
 	}
 	l.runActivity(ctx, "purge", l.purgeTelemetry)
@@ -264,7 +267,7 @@ func (l *Loop) listHouseholds(ctx context.Context) ([]domain.Household, error) {
 	defer cancel()
 	out, err := l.Households.List(lctx)
 	if err != nil {
-		return nil, fmt.Errorf("listing households: %w", err)
+		return out, fmt.Errorf("listing households: %w", err)
 	}
 	return out, nil
 }
@@ -277,11 +280,11 @@ func (l *Loop) runActivity(ctx context.Context, name string, fn func(context.Con
 	}
 }
 
-func (l *Loop) runScoped(ctx context.Context, hh domain.HouseholdID, name string, fn func(context.Context, domain.HouseholdID) error) {
+func (l *Loop) runScoped(ctx context.Context, hh domain.Household, name string, fn func(context.Context, domain.Household) error) {
 	actx, cancel := context.WithTimeout(ctx, activityTimeout)
 	defer cancel()
 	if err := fn(actx, hh); err != nil {
-		l.Log.Error("scheduler activity failed", "activity", name, "household_id", hh.String(), "err", err)
+		l.Log.Error("scheduler activity failed", "activity", name, "household_id", hh.ID.String(), "err", err)
 	}
 }
 
@@ -292,19 +295,12 @@ func (l *Loop) now() time.Time {
 	return l.Clock.Now()
 }
 
-func (l *Loop) loc() *time.Location {
-	if l.Location == nil {
-		return time.UTC
-	}
-	return l.Location
+func (l *Loop) today(hh domain.Household) domain.Date {
+	return domain.TodayIn(l.now(), hh.Settings.Zone)
 }
 
-func (l *Loop) today() domain.Date {
-	return domain.TodayIn(l.now(), l.loc())
-}
-
-func (l *Loop) pastDigestHour(now time.Time) bool {
-	return now.In(l.loc()).Hour() >= l.DigestHour
+func pastDigestHour(hh domain.Household, now time.Time) bool {
+	return now.In(hh.Settings.Zone).Hour() >= hh.Settings.DigestHour
 }
 
 func (l *Loop) setHolding(v bool) {

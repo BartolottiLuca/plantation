@@ -72,7 +72,7 @@ type formData struct {
 	Drafted *domain.Species
 }
 
-func (s *Server) dashboard(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) dashboard(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	ctx := r.Context()
 	rows, err := s.activeRows(ctx, hh)
 	if err != nil {
@@ -89,12 +89,12 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request, hh domain.Hou
 		s.internal(w, hh, "scheduling dashboard", err)
 		return
 	}
-	data.Overdue, data.DueToday, data.Upcoming = s.groupDashboard(tasks)
+	data.Overdue, data.DueToday, data.Upcoming = groupDashboard(s.today(hh), tasks)
 	data.Quiet = len(data.Overdue)+len(data.DueToday)+len(data.Upcoming) == 0
 	s.render(w, http.StatusOK, "dashboard.html", data)
 }
 
-func (s *Server) listPlants(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) listPlants(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	ctx := r.Context()
 	rows, err := s.activeRows(ctx, hh)
 	if err != nil {
@@ -123,8 +123,8 @@ func (s *Server) listPlants(w http.ResponseWriter, r *http.Request, hh domain.Ho
 	s.render(w, http.StatusOK, "plants.html", data)
 }
 
-func (s *Server) newPlantGET(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
-	f := blankForm(s.today())
+func (s *Server) newPlantGET(w http.ResponseWriter, r *http.Request, hh domain.Household) {
+	f := blankForm(s.today(hh))
 	var drafted *domain.Species
 	// Arriving from "add a species": select it. Where this plant lives is asked
 	// here, on the plant, because the species does not decide it.
@@ -139,12 +139,12 @@ func (s *Server) newPlantGET(w http.ResponseWriter, r *http.Request, hh domain.H
 	s.renderFormWith(w, r, hh, http.StatusOK, "Add a plant", "/plants/new", "Add plant", f, "", drafted)
 }
 
-func (s *Server) newPlantPOST(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) newPlantPOST(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	f := parsePlantForm(r)
 	now := s.Clock.Now()
 	p := domain.Plant{Active: true, AcquiredAt: &now}
 	f.apply(&p)
-	watered := f.lastWatered(domain.TodayIn(now, s.loc()), s.loc())
+	watered := f.lastWatered(domain.TodayIn(now, hh.Settings.Zone), hh.Settings.Zone)
 	s.bindSoleTadoRoom(r.Context(), hh, &p)
 	if err := s.checkSpecies(r.Context(), &f, true, ""); err != nil {
 		s.internal(w, hh, "loading species", err)
@@ -155,14 +155,14 @@ func (s *Server) newPlantPOST(w http.ResponseWriter, r *http.Request, hh domain.
 		return
 	}
 	p.SpeciesSlug = f.SpeciesSlug
-	created, err := s.Plants.Create(r.Context(), hh, p)
+	created, err := s.Plants.Create(r.Context(), hh.ID, p)
 	if err != nil {
 		s.internal(w, hh, "creating plant", err)
 		return
 	}
 	if watered != nil {
 		slug := domain.WaterSlug
-		if _, err := s.Events.Add(r.Context(), hh, domain.CareEvent{
+		if _, err := s.Events.Add(r.Context(), hh.ID, domain.CareEvent{
 			PlantID:  created.ID,
 			Kind:     domain.Water,
 			TaskSlug: &slug,
@@ -176,7 +176,7 @@ func (s *Server) newPlantPOST(w http.ResponseWriter, r *http.Request, hh domain.
 	s.redirect(w, r, "/plants/"+created.ID.String())
 }
 
-func (s *Server) plantDetail(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) plantDetail(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	p, ok := s.loadActive(w, r, hh)
 	if !ok {
 		return
@@ -225,7 +225,7 @@ func (s *Server) plantDetail(w http.ResponseWriter, r *http.Request, hh domain.H
 	})
 }
 
-func (s *Server) editPlantGET(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) editPlantGET(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	p, ok := s.loadActive(w, r, hh)
 	if !ok {
 		return
@@ -233,7 +233,7 @@ func (s *Server) editPlantGET(w http.ResponseWriter, r *http.Request, hh domain.
 	s.renderForm(w, r, hh, http.StatusOK, "Edit "+p.Name, "/plants/"+p.ID.String()+"/edit", "Save", formFromPlant(p), p.ID.String())
 }
 
-func (s *Server) editPlantPOST(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) editPlantPOST(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	p, ok := s.loadActive(w, r, hh)
 	if !ok {
 		return
@@ -250,7 +250,7 @@ func (s *Server) editPlantPOST(w http.ResponseWriter, r *http.Request, hh domain
 		return
 	}
 	p.SpeciesSlug = f.SpeciesSlug
-	if err := s.Plants.Update(r.Context(), hh, p); err != nil {
+	if err := s.Plants.Update(r.Context(), hh.ID, p); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.notFound(w)
 			return
@@ -261,12 +261,12 @@ func (s *Server) editPlantPOST(w http.ResponseWriter, r *http.Request, hh domain
 	s.redirect(w, r, "/plants/"+p.ID.String())
 }
 
-func (s *Server) deletePlant(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) deletePlant(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	id, ok := parsePlantID(w, r)
 	if !ok {
 		return
 	}
-	if err := s.Plants.Delete(r.Context(), hh, id); err != nil {
+	if err := s.Plants.Delete(r.Context(), hh.ID, id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.notFound(w)
 			return
@@ -277,7 +277,7 @@ func (s *Server) deletePlant(w http.ResponseWriter, r *http.Request, hh domain.H
 	s.redirect(w, r, "/plants")
 }
 
-func (s *Server) logCare(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) logCare(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	p, ok := s.loadActive(w, r, hh)
 	if !ok {
 		return
@@ -298,7 +298,7 @@ func (s *Server) logCare(w http.ResponseWriter, r *http.Request, hh domain.House
 		http.Error(w, "unknown care task", http.StatusBadRequest)
 		return
 	}
-	if _, err := s.Events.Add(ctx, hh, domain.CareEvent{
+	if _, err := s.Events.Add(ctx, hh.ID, domain.CareEvent{
 		PlantID:  p.ID,
 		Kind:     kind,
 		TaskSlug: &slug,
@@ -319,13 +319,13 @@ func (s *Server) logCare(w http.ResponseWriter, r *http.Request, hh domain.House
 	http.Redirect(w, r, "/plants/"+p.ID.String(), http.StatusSeeOther)
 }
 
-func (s *Server) voidEvent(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) voidEvent(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id < 1 {
 		s.notFound(w)
 		return
 	}
-	if err := s.Events.Void(r.Context(), hh, id); err != nil {
+	if err := s.Events.Void(r.Context(), hh.ID, id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.notFound(w)
 			return
@@ -344,11 +344,11 @@ func (s *Server) voidEvent(w http.ResponseWriter, r *http.Request, hh domain.Hou
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-func (s *Server) renderForm(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID, status int, heading, action, submit string, f plantForm, plantID string) {
+func (s *Server) renderForm(w http.ResponseWriter, r *http.Request, hh domain.Household, status int, heading, action, submit string, f plantForm, plantID string) {
 	s.renderFormWith(w, r, hh, status, heading, action, submit, f, plantID, nil)
 }
 
-func (s *Server) renderFormWith(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID, status int, heading, action, submit string, f plantForm, plantID string, drafted *domain.Species) {
+func (s *Server) renderFormWith(w http.ResponseWriter, r *http.Request, hh domain.Household, status int, heading, action, submit string, f plantForm, plantID string, drafted *domain.Species) {
 	keep := f.SpeciesSlug
 	species, err := s.pickerSpecies(r.Context(), keep)
 	if err != nil {
@@ -363,7 +363,7 @@ func (s *Server) renderFormWith(w http.ResponseWriter, r *http.Request, hh domai
 	if plantID != "" {
 		nav = "plants"
 	}
-	today := s.today()
+	today := s.today(hh)
 	s.render(w, status, "form.html", formData{
 		page:              s.page(r, hh, nav),
 		Heading:           heading,
@@ -399,12 +399,12 @@ func parsePlantID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 	return id, true
 }
 
-func (s *Server) loadActive(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) (domain.Plant, bool) {
+func (s *Server) loadActive(w http.ResponseWriter, r *http.Request, hh domain.Household) (domain.Plant, bool) {
 	id, ok := parsePlantID(w, r)
 	if !ok {
 		return domain.Plant{}, false
 	}
-	p, err := s.Plants.Get(r.Context(), hh, id)
+	p, err := s.Plants.Get(r.Context(), hh.ID, id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.notFound(w)
@@ -434,7 +434,7 @@ func (s *Server) loadSpecies(ctx context.Context, slug string) (domain.Species, 
 // updateTask writes the per-plant control row the digest and the dashboard
 // both read. An empty interval_days or snooze_until clears that override
 // rather than leaving a stale one in place.
-func (s *Server) updateTask(w http.ResponseWriter, r *http.Request, hh domain.HouseholdID) {
+func (s *Server) updateTask(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	p, ok := s.loadActive(w, r, hh)
 	if !ok {
 		return
@@ -489,7 +489,7 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request, hh domain.Ho
 		}
 		t.SnoozedUntil = &d
 	}
-	if _, err := s.Tasks.Upsert(ctx, hh, t); err != nil {
+	if _, err := s.Tasks.Upsert(ctx, hh.ID, t); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.notFound(w)
 			return

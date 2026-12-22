@@ -2,13 +2,16 @@ package care
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/BartolottiLuca/plantation/internal/domain"
 )
 
-func ScheduleWater(p Params, events []domain.CareEvent, env EnvSeries, today domain.Date) (Due, Explanation) {
+// ScheduleWater applies §7's reservoir model. zone is the household's: it decides
+// which day an event happened on (SPEC §6).
+func ScheduleWater(p Params, events []domain.CareEvent, env EnvSeries, zone *time.Location, today domain.Date) (Due, Explanation) {
 	minI, maxI := normalizeBounds(p.MinIntervalDays, p.MaxIntervalDays)
-	start := startDate(p.AcquiredAt, events, domain.Water, today)
+	start := startDate(p.AcquiredAt, events, domain.Water, zone, today)
 	expl := Explanation{
 		OutdoorStale:    env.OutdoorStale,
 		IndoorDataStale: env.IndoorDataStale,

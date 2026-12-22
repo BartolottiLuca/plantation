@@ -3,7 +3,6 @@ package notify
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -79,14 +78,14 @@ func TestDiscordClientSend(t *testing.T) {
 
 			var sleptFor time.Duration
 			var sleptCalls int
-			client := newDiscordClient(srv.URL)
+			client := newDiscordClient()
 			client.httpClient = srv.Client()
 			client.sleep = func(d time.Duration) {
 				sleptFor = d
 				sleptCalls++
 			}
 
-			err := client.send(context.Background(), Message{Title: "t", Description: "d"})
+			err := client.send(context.Background(), srv.URL, Message{Title: "t", Description: "d"})
 
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("send() error = %v, wantErr %v", err, tc.wantErr)
@@ -122,10 +121,10 @@ func TestDiscordClientSendNeverLeaksWebhookURL(t *testing.T) {
 	webhookURL := srv.URL + "/webhooks/1/" + marker
 	srv.Close() // closed: every request now fails at the transport level
 
-	client := newDiscordClient(webhookURL)
+	client := newDiscordClient()
 	client.sleep = func(time.Duration) {}
 
-	err := client.send(context.Background(), Message{Title: "t", Description: "d"})
+	err := client.send(context.Background(), webhookURL, Message{Title: "t", Description: "d"})
 	if err == nil {
 		t.Fatal("send() error = nil, want a transport error")
 	}
@@ -160,11 +159,11 @@ func TestParseRetryAfter(t *testing.T) {
 
 func TestSanitizeTransportErrorNeverLeaksURL(t *testing.T) {
 	const marker = "leaked-token-xyz"
-	client := newDiscordClient(fmt.Sprintf("http://127.0.0.1:1/%s", marker))
+	client := newDiscordClient()
 	client.httpClient = &http.Client{Timeout: 100 * time.Millisecond}
 	client.sleep = func(time.Duration) {}
 
-	err := client.send(context.Background(), Message{Title: "t"})
+	err := client.send(context.Background(), "http://127.0.0.1:1/"+marker, Message{Title: "t"})
 	if err == nil {
 		t.Fatal("send() error = nil, want a connection error")
 	}

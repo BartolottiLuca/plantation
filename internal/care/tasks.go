@@ -1,6 +1,10 @@
 package care
 
-import "github.com/BartolottiLuca/plantation/internal/domain"
+import (
+	"time"
+
+	"github.com/BartolottiLuca/plantation/internal/domain"
+)
 
 // TaskControl is a per-plant override of a species task: whether it runs at
 // all, how often, and whether it is snoozed. It is keyed by task slug, not
@@ -35,10 +39,10 @@ const waterLabel = "Water"
 // ScheduleAll is the single answer to "what does this plant owe today".
 // The dashboard and the Discord digest both call it; that shared call is what
 // makes the two incapable of disagreeing (README, SPEC §6).
-func ScheduleAll(p Params, s domain.Species, events []domain.CareEvent, env EnvSeries, controls []TaskControl, today domain.Date) []ScheduledTask {
+func ScheduleAll(p Params, s domain.Species, events []domain.CareEvent, env EnvSeries, controls []TaskControl, zone *time.Location, today domain.Date) []ScheduledTask {
 	var out []ScheduledTask
 	if TaskActive(controls, domain.WaterSlug, today) {
-		due, expl := ScheduleWater(p, events, env, today)
+		due, expl := ScheduleWater(p, events, env, zone, today)
 		out = append(out, ScheduledTask{Slug: domain.WaterSlug, Kind: domain.Water, Label: waterLabel, Due: due, Expl: expl})
 	}
 
@@ -52,7 +56,7 @@ func ScheduleAll(p Params, s domain.Species, events []domain.CareEvent, env EnvS
 		if c, ok := controlFor(controls, task.Slug); ok && c.IntervalDaysOverride != nil && *c.IntervalDaysOverride > 0 {
 			task.IntervalDays = *c.IntervalDaysOverride
 		}
-		due, expl := ScheduleFixed(task, p.AcquiredAt, events, today)
+		due, expl := ScheduleFixed(task, p.AcquiredAt, events, zone, today)
 		out = append(out, ScheduledTask{Slug: task.Slug, Kind: task.Kind, Label: task.Label, Due: due, Expl: expl})
 	}
 	return out

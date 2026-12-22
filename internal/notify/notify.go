@@ -15,7 +15,8 @@ type Message struct {
 
 type Notifier interface {
 	// SendOnce is idempotent on (hh, dedupeKey): a key that household already
-	// claimed is a no-op.
+	// claimed is a no-op. So is a household with no notification target, and that
+	// records nothing (SPEC §8).
 	SendOnce(ctx context.Context, hh domain.HouseholdID, dedupeKey, kind string, msg Message) error
 }
 

@@ -74,7 +74,7 @@ func ModelledIntervalDays(kc, mad float64, substrate domain.SubstrateKind) int {
 		FRain:           0,
 		PotDiameterMM:   physicsPotDiameterMM,
 	}
-	due, _ := care.ScheduleWater(params, nil, care.EnvSeries{Days: days}, today)
+	due, _ := care.ScheduleWater(params, nil, care.EnvSeries{Days: days}, time.UTC, today)
 	return due.On.Sub(today)
 }
 

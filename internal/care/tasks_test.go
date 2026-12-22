@@ -103,13 +103,13 @@ func TestScheduleAllGatesOnControls(t *testing.T) {
 	sp := speciesWithTasks()
 	env := EnvSeries{IndoorDataStale: true}
 
-	all := kinds(ScheduleAll(p, sp, nil, env, nil, today))
+	all := kinds(ScheduleAll(p, sp, nil, env, nil, time.UTC, today))
 	if len(all) != 4 {
 		t.Fatalf("kinds = %v, want water+prune+fertilize+repot", all)
 	}
 
 	off := []TaskControl{{Slug: "fertilize", Enabled: false}}
-	got := kinds(ScheduleAll(p, sp, nil, env, off, today))
+	got := kinds(ScheduleAll(p, sp, nil, env, off, time.UTC, today))
 	for _, k := range got {
 		if k == domain.Fertilize {
 			t.Errorf("disabled fertilize still scheduled: %v", got)
@@ -119,7 +119,7 @@ func TestScheduleAllGatesOnControls(t *testing.T) {
 	inGround := p
 	inGround.InGround = true
 	inGround.Location = domain.Outdoor
-	for _, k := range kinds(ScheduleAll(inGround, sp, nil, EnvSeries{}, nil, today)) {
+	for _, k := range kinds(ScheduleAll(inGround, sp, nil, EnvSeries{}, nil, time.UTC, today)) {
 		if k == domain.Repot {
 			t.Error("in-ground plant scheduled for repotting (SPEC §7.1)")
 		}
@@ -136,7 +136,7 @@ func TestScheduleAllAppliesIntervalOverride(t *testing.T) {
 	sp := speciesWithTasks()
 	seven := 7
 	controls := []TaskControl{{Slug: "fertilize", Enabled: true, IntervalDaysOverride: &seven}}
-	for _, task := range ScheduleAll(p, sp, nil, EnvSeries{IndoorDataStale: true}, controls, today) {
+	for _, task := range ScheduleAll(p, sp, nil, EnvSeries{IndoorDataStale: true}, controls, time.UTC, today) {
 		if task.Slug != "fertilize" {
 			continue
 		}
@@ -164,7 +164,7 @@ func TestScheduleAllSchedulesTwoTasksOfOneKindIndependently(t *testing.T) {
 		{Kind: domain.Prune, TaskSlug: &trimSlug, DoneAt: august},
 	}
 
-	tasks := ScheduleAll(p, sp, events, EnvSeries{}, nil, today)
+	tasks := ScheduleAll(p, sp, events, EnvSeries{}, nil, time.UTC, today)
 	byLabel := map[string]ScheduledTask{}
 	pruneCount := 0
 	for _, task := range tasks {
@@ -198,7 +198,7 @@ func TestScheduleAllControlsApplyPerSlugNotPerKind(t *testing.T) {
 
 	off := []TaskControl{{Slug: "prune-hard", Enabled: false}}
 	var pruneSlugs []string
-	for _, task := range ScheduleAll(p, sp, nil, EnvSeries{}, off, today) {
+	for _, task := range ScheduleAll(p, sp, nil, EnvSeries{}, off, time.UTC, today) {
 		if task.Kind == domain.Prune {
 			pruneSlugs = append(pruneSlugs, task.Slug)
 		}
@@ -216,7 +216,7 @@ func TestScheduleAllPlantWithNoEventsComesDueFromTheDayItWasAdded(t *testing.T) 
 		BaseIntervalDays: 7, MinIntervalDays: 1, MaxIntervalDays: 90,
 		FExposure: 1, PotDiameterMM: 180, AcquiredAt: &added,
 	}
-	tasks := ScheduleAll(p, speciesWithTasks(), nil, EnvSeries{IndoorDataStale: true}, nil, today)
+	tasks := ScheduleAll(p, speciesWithTasks(), nil, EnvSeries{IndoorDataStale: true}, nil, time.UTC, today)
 	want := map[string]Status{
 		domain.WaterSlug: StatusOverdue,
 		"prune":          StatusOverdue,
@@ -241,7 +241,7 @@ func TestScheduleAllWaterCarriesSlugAndLabel(t *testing.T) {
 		BaseIntervalDays: 7, MinIntervalDays: 1, MaxIntervalDays: 90,
 		FExposure: 1, PotDiameterMM: 180,
 	}
-	tasks := ScheduleAll(p, domain.Species{}, nil, EnvSeries{IndoorDataStale: true}, nil, today)
+	tasks := ScheduleAll(p, domain.Species{}, nil, EnvSeries{IndoorDataStale: true}, nil, time.UTC, today)
 	if len(tasks) != 1 || tasks[0].Slug != domain.WaterSlug || tasks[0].Kind != domain.Water {
 		t.Fatalf("water task = %+v, want slug=%s kind=water", tasks, domain.WaterSlug)
 	}
@@ -289,7 +289,7 @@ func TestScheduleAllSkipsTasksForTheOtherPlacement(t *testing.T) {
 		p := Params{Location: loc, Kc: 0.7, Substrate: domain.Peat, MAD: 0.5, BaseIntervalDays: 7,
 			MinIntervalDays: 1, MaxIntervalDays: 90, FExposure: 1, PotDiameterMM: 180}
 		var out []string
-		for _, st := range ScheduleAll(p, sp, nil, EnvSeries{IndoorDataStale: true}, nil, today) {
+		for _, st := range ScheduleAll(p, sp, nil, EnvSeries{IndoorDataStale: true}, nil, time.UTC, today) {
 			out = append(out, st.Slug)
 		}
 		return out

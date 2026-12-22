@@ -72,8 +72,8 @@ type eventView struct {
 	Note   string
 }
 
-func (s *Server) activeRows(ctx context.Context, hh domain.HouseholdID) ([]store.PlantWithSpecies, error) {
-	rows, err := s.Plants.List(ctx, hh)
+func (s *Server) activeRows(ctx context.Context, hh domain.Household) ([]store.PlantWithSpecies, error) {
+	rows, err := s.Plants.List(ctx, hh.ID)
 	if err != nil {
 		return nil, fmt.Errorf("listing plants: %w", err)
 	}
@@ -96,15 +96,15 @@ func toScheduled(p domain.Plant, sp domain.Species, tasks []care.ScheduledTask) 
 	return out
 }
 
-func (s *Server) schedulePlant(ctx context.Context, hh domain.HouseholdID, p domain.Plant, sp domain.Species) ([]scheduled, error) {
+func (s *Server) schedulePlant(ctx context.Context, hh domain.Household, p domain.Plant, sp domain.Species) ([]scheduled, error) {
 	if sp.Slug == "" {
 		return nil, nil
 	}
-	events, err := s.Events.LatestByKind(ctx, hh, p.ID)
+	events, err := s.Events.LatestByKind(ctx, hh.ID, p.ID)
 	if err != nil {
 		return nil, fmt.Errorf("latest care events: %w", err)
 	}
-	today := s.today()
+	today := s.today(hh)
 	env := s.envFor(ctx, hh, p, sp)
 	params := care.Effective(p, sp)
 
@@ -113,17 +113,17 @@ func (s *Server) schedulePlant(ctx context.Context, hh domain.HouseholdID, p dom
 		return nil, err
 	}
 
-	return toScheduled(p, sp, care.ScheduleAll(params, sp, events, env, controls, today)), nil
+	return toScheduled(p, sp, care.ScheduleAll(params, sp, events, env, controls, hh.Settings.Zone, today)), nil
 }
 
 // taskControls reads the per-plant overrides the digest also applies. Both
 // sides go through care.ScheduleAll so the dashboard and the digest cannot
 // disagree about what is due (SPEC §6).
-func (s *Server) taskControls(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID) ([]care.TaskControl, error) {
+func (s *Server) taskControls(ctx context.Context, hh domain.Household, plantID uuid.UUID) ([]care.TaskControl, error) {
 	if s.Tasks == nil {
 		return nil, nil
 	}
-	rows, err := s.Tasks.List(ctx, hh, plantID)
+	rows, err := s.Tasks.List(ctx, hh.ID, plantID)
 	if err != nil {
 		return nil, fmt.Errorf("listing care tasks: %w", err)
 	}
@@ -146,12 +146,12 @@ func toControls(rows []store.CareTask) []care.TaskControl {
 // scheduleRows schedules a whole list with two queries rather than two per
 // plant: the dashboard renders every plant at once, so per-plant reads here are
 // one round trip each.
-func (s *Server) scheduleRows(ctx context.Context, hh domain.HouseholdID, rows []store.PlantWithSpecies) ([]scheduled, error) {
+func (s *Server) scheduleRows(ctx context.Context, hh domain.Household, rows []store.PlantWithSpecies) ([]scheduled, error) {
 	ids := make([]uuid.UUID, 0, len(rows))
 	for _, row := range rows {
 		ids = append(ids, row.Plant.ID)
 	}
-	events, err := s.Events.LatestByKindForPlants(ctx, hh, ids)
+	events, err := s.Events.LatestByKindForPlants(ctx, hh.ID, ids)
 	if err != nil {
 		return nil, fmt.Errorf("latest care events: %w", err)
 	}
@@ -160,7 +160,7 @@ func (s *Server) scheduleRows(ctx context.Context, hh domain.HouseholdID, rows [
 		return nil, err
 	}
 
-	today := s.today()
+	today := s.today(hh)
 	var out []scheduled
 	for _, row := range rows {
 		if row.Species.Slug == "" {
@@ -168,18 +168,18 @@ func (s *Server) scheduleRows(ctx context.Context, hh domain.HouseholdID, rows [
 		}
 		params := care.Effective(row.Plant, row.Species)
 		env := s.envFor(ctx, hh, row.Plant, row.Species)
-		tasks := care.ScheduleAll(params, row.Species, events[row.Plant.ID], env, controls[row.Plant.ID], today)
+		tasks := care.ScheduleAll(params, row.Species, events[row.Plant.ID], env, controls[row.Plant.ID], hh.Settings.Zone, today)
 		out = append(out, toScheduled(row.Plant, row.Species, tasks)...)
 	}
 	return out, nil
 }
 
-func (s *Server) taskControlsForPlants(ctx context.Context, hh domain.HouseholdID, ids []uuid.UUID) (map[uuid.UUID][]care.TaskControl, error) {
+func (s *Server) taskControlsForPlants(ctx context.Context, hh domain.Household, ids []uuid.UUID) (map[uuid.UUID][]care.TaskControl, error) {
 	out := map[uuid.UUID][]care.TaskControl{}
 	if s.Tasks == nil || len(ids) == 0 {
 		return out, nil
 	}
-	rows, err := s.Tasks.ListForPlants(ctx, hh, ids)
+	rows, err := s.Tasks.ListForPlants(ctx, hh.ID, ids)
 	if err != nil {
 		return nil, fmt.Errorf("listing care tasks: %w", err)
 	}
@@ -189,8 +189,7 @@ func (s *Server) taskControlsForPlants(ctx context.Context, hh domain.HouseholdI
 	return out, nil
 }
 
-func (s *Server) groupDashboard(tasks []scheduled) (overdue, dueToday, upcoming []taskView) {
-	today := s.today()
+func groupDashboard(today domain.Date, tasks []scheduled) (overdue, dueToday, upcoming []taskView) {
 	horizon := today.AddDays(upcomingHorizonDays)
 	for _, t := range tasks {
 		v := taskOf(t)
@@ -335,10 +334,10 @@ func taskLabel(sp domain.Species, e domain.CareEvent) string {
 	return kindLabel(e.Kind)
 }
 
-func (s *Server) history(ctx context.Context, hh domain.HouseholdID, p domain.Plant, sp domain.Species) ([]eventView, error) {
+func (s *Server) history(ctx context.Context, hh domain.Household, p domain.Plant, sp domain.Species) ([]eventView, error) {
 	var all []domain.CareEvent
 	for _, k := range domain.TaskKinds() {
-		ev, err := s.Events.SinceDate(ctx, hh, p.ID, k, historyFrom)
+		ev, err := s.Events.SinceDate(ctx, hh.ID, p.ID, k, historyFrom)
 		if err != nil {
 			return nil, fmt.Errorf("listing %s events: %w", k, err)
 		}
@@ -358,7 +357,7 @@ func (s *Server) history(ctx context.Context, hh domain.HouseholdID, p domain.Pl
 		out = append(out, eventView{
 			ID:     e.ID,
 			Kind:   taskLabel(sp, e),
-			DoneOn: domain.TodayIn(e.DoneAt, s.loc()).String(),
+			DoneOn: domain.TodayIn(e.DoneAt, hh.Settings.Zone).String(),
 			Source: e.Source,
 			Note:   e.Note,
 		})
@@ -407,7 +406,7 @@ type controlView struct {
 // care.ScheduleAll walks — so the form can never offer a task the engine
 // would not schedule, and two tasks sharing a kind render as two distinct
 // rows rather than one.
-func (s *Server) taskControlViews(ctx context.Context, hh domain.HouseholdID, p domain.Plant, sp domain.Species) ([]controlView, error) {
+func (s *Server) taskControlViews(ctx context.Context, hh domain.Household, p domain.Plant, sp domain.Species) ([]controlView, error) {
 	if sp.Slug == "" {
 		return nil, nil
 	}
@@ -433,7 +432,7 @@ func (s *Server) taskControlViews(ctx context.Context, hh domain.HouseholdID, p 
 		entries = append(entries, entry{slug: t.Slug, label: t.Label, catalogDays: t.IntervalDays})
 	}
 
-	today := s.today()
+	today := s.today(hh)
 	out := make([]controlView, 0, len(entries))
 	for _, en := range entries {
 		v := controlView{

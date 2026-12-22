@@ -77,7 +77,7 @@ SPEC §8 says a digest that fails three times surfaces a banner in the web UI, a
 diagnostics page reports the last digest. `web.Server` has the seams for both —
 `LastDigestFailed` and `LastNotifications` — and `digestFailed` in
 [internal/web/server.go](internal/web/server.go) returns false when the first is nil.
-`startRuntime` in [cmd/plantation/main.go](cmd/plantation/main.go) sets neither:
+`newRuntime` in [cmd/plantation/main.go](cmd/plantation/main.go) sets neither:
 `grep -rn 'LastDigestFailed\|LastNotifications' cmd` prints nothing. So the banner
 cannot appear, and the diagnostics page reports the history as unknown.
 
@@ -106,9 +106,6 @@ deployment serves one household (SPEC §17); all of it needs settling before sig
   household that has ever made a request, each household's device-flow entry stays after
   the flow ends, and the lost-token map only grows. All three last the life of the
   process.
-- **Deployment-wide alerts are sent once per household.** Stale weather is one fact
-  about the deployment, and every household gets its own `ops:weather_stale:<day>`.
-  With one shared webhook that is one copy per household in the same channel.
 - **A tick is serial.** Each household's three runs get a 20 s timeout apiece and no
   test makes one hang, so the worst case for a tick grows with the number of households.
 
