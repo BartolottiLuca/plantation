@@ -1295,7 +1295,7 @@ overlay). Coordinates may live in the cluster Helm overlay.
 | household settings | the seeds are imported once: a second boot with different values changes nothing, and a removed webhook stays removed; migration 0008 changes no existing row; a timezone that Go or Postgres does not know is refused; no page contains a webhook URL; **phase 2's proof**, against Postgres: two households in Auckland and Los Angeles, each with its own location, hour and webhook, each receive their own correct digest once per local day |
 | row-level security | the store and `cmd` tests connect as an ordinary role that owns its tables, never as a superuser, which no policy binds; as that role a query with no `WHERE` returns only the household's rows, and none when no household was named; every table with a `household_id` or a `plant_id` has a forced policy; a dump made as the backup job makes it holds every row |
 | species scope | migration 0010 over a seeded database keeps every species, task, plant and care event, and every plant's species; two households and the shared catalog can each hold one slug; a plant cannot be given another household's species, by create or by update; only the operator changes a shared species |
-| sign-in | a link works once, not after 15 minutes, and not by being fetched; an address that may not sign in gets the same answer as one that may, and no email; a Google token is refused for a wrong audience, issuer, nonce or expiry and for an address Google does not vouch for; a callback without the browser's own state is refused; a session ends at sign-out, after 30 idle days, and when its member is removed; no log line holds an address or a token |
+| sign-in | a link works once, not after 15 minutes, and not by being fetched; an address that may not sign in gets the same answer as one that may, and no email; a Google token is refused for a wrong audience, issuer, nonce or expiry and for an address Google does not vouch for; a callback without the browser's own state is refused; a session ends at sign-out and after 30 idle days; somebody removed from a household sees none of it from their next request, though they stay signed in; no log line holds an address or a token |
 | phase 3 | **the proof**, against Postgres as an ordinary role: with sign-up open, a stranger signs up by email, sees none of the default household's data by any route, and adds a plant whose species the shared catalog lacks, which the default household does not see; an invited partner joins by signing in; with nothing configured, the app serves the default household with no cookie |
 | CI | a push to `main` publishes the next `X.Y.Z` (from the tagging strategy) and `sha-<short>`, writes `image.tag` once, pushes git tag `vX.Y.Z`, and that write-back does not retrigger the workflow |
 
@@ -1553,8 +1553,12 @@ address that may not sign in is sent nothing.
 
 **Links.** 32 random bytes, stored as their SHA-256, good for 15 minutes and for one
 sign-in. Opening one shows whose account it signs in to and a button: mail scanners fetch
-links, and a fetch must not spend it. At most 5 an hour go to one address and 100 an hour in
-all.
+links, and a fetch must not spend it.
+
+**Limits on email.** At most 5 emails an hour go to one address and 100 an hour in all,
+invitations included. Only emails that would really be sent count, so asking for links to
+strangers' addresses uses up nobody's share. Being over the limit does not show: the answer
+is the usual sentence.
 
 **Google.** The authorization code flow with PKCE. The state, the nonce, the verifier and
 the page to return to are held in a cookie for 10 minutes, and a callback whose state does

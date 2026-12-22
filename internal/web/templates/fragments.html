@@ -57,8 +57,10 @@
 {{range .Invitations}}
 <article class="event">
   <p><strong>{{.Household}}</strong><br><span class="meta">Invited by {{.InvitedBy}}, until {{.Until}}. You would see and change everything in it, together.</span></p>
-  <form method="post" action="/invitations/{{.ID}}/accept"><button type="submit" class="accept">Join</button></form>
-  <form method="post" action="/invitations/{{.ID}}/decline"><button type="submit">Decline</button></form>
+  <div class="answers">
+    <form method="post" action="/invitations/{{.ID}}/accept"><button type="submit" class="accept">Join</button></form>
+    <form method="post" action="/invitations/{{.ID}}/decline"><button type="submit">Decline</button></form>
+  </div>
 </article>
 {{end}}
 {{end}}

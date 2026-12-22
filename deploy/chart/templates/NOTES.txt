@@ -8,8 +8,14 @@ Before it is usable:
 
 2. Confirm the two cluster prerequisites are in place (see deploy/README.md):
      - the CloudNativePG operator is installed, if postgresql.enabled is true;
-     - Cloudflare Access sits in front of the tunnel/ingress reaching this
-       Service — the app has no authentication of its own (SPEC.md §14).
+{{- if include "plantation.signIn" . }}
+     - Sign-in is on. Before you rely on it, or remove whatever guarded the app
+       until now, sign in once in a private window. The way back in is
+         kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "plantation.fullname" . }} -- /plantation sign-in-link
+{{- else }}
+     - Sign-in is off (signIn.enabled), so whoever reaches this Service acts as its
+       owner. Cloudflare Access must sit in front of the tunnel/ingress (SPEC.md §14).
+{{- end }}
 
 Check rollout status:
   kubectl -n {{ .Release.Namespace }} get pods -l {{ include "plantation.selectorLabels" . }}

@@ -16,12 +16,13 @@ Prove who somebody is and remember it, with no page or cookie in sight. The cont
 
 2. **`Service`**, built by `cmd` from the two repositories, a `Clock`, and whichever of a `Mailer`
    and a `Google` are configured. A nil one means that way of signing in is off.
-   - `SendLink(ctx, email, next)` checks the shape of the address and the limits, and does the rest
-     after returning. `LinkEmail` says whose a link is and spends nothing. `RedeemLink` spends it.
+   - `SendLink(address, next)` checks the shape of the address, and does the rest after returning:
+     whether the address may sign in, then the limits, then the email. `Wait` returns once that is
+     done, for shutdown and for tests. `MailInvitation` sends the other kind of email. `LinkEmail` says whose a link is and spends nothing. `RedeemLink` spends it.
    - `StartGoogle(next)` returns where to send the browser, and the state it must bring back.
      `FinishGoogle` takes that state and the callback's query.
    - `Authenticate(ctx, token)`, `SignOut`, `SignOutEverywhere`.
-   - `MintLink(ctx, email)` makes a link without sending it, for the command in C40.
+   - `MintLink(ctx, address)` makes a link without sending it, for the command in C40.
    - `ParseEmail`: one bare address, trimmed and lower-cased, and the only way in for an address
      anyone types.
    - `SafeNext`: a path on this site, or `/`.
