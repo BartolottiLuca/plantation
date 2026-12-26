@@ -9,9 +9,10 @@ from evapotranspiration minus rainfall, and defers watering when enough rain is 
 in the next two days. Indoor plants are scheduled from the actual temperature and
 humidity of the room they sit in, read from a Tado X thermostat.
 
-Single Go binary, Postgres, one pod, one household per deployment today; where it is
-going — a hosted service for many households, with an Android app — is in
-[ROADMAP.md](ROADMAP.md). Code identifiers keep the old name, `plantation`, which is why
+Single Go binary, Postgres, one pod. Out of the box it is one household with nobody to sign
+in; switch accounts on and people sign in with Google or an emailed link, share a household
+and see nothing of anyone else's. Where it is going — a hosted service for many households,
+with an Android app — is in [ROADMAP.md](ROADMAP.md). Code identifiers keep the old name, `plantation`, which is why
 the commands, variables and paths below still say it; [SPEC.md](SPEC.md) §1 lists which.
 
 ## Status
@@ -63,6 +64,16 @@ schedules on its species' base interval, which is a working app rather than a st
 webhook of a throwaway channel in Settings → Household and run
 `go run ./cmd/plantation send-test-digest` to see a digest without waiting for morning.
 
+To try signing in, switch it on for an address of yours and give it a mail server. On
+localhost any stand-in that prints what it receives will do:
+
+```sh
+export PLANTATION_SIGN_IN_ENABLED=true PLANTATION_OPERATOR_EMAIL=you@example.com
+export PLANTATION_SMTP_HOST=localhost PLANTATION_SMTP_PORT=2525 PLANTATION_SMTP_FROM=sillgrove@example.com
+go run ./cmd/plantation serve
+go run ./cmd/plantation sign-in-link   # in another terminal: a link that signs you in, no email needed
+```
+
 Full config table: [SPEC.md](SPEC.md) §12.
 
 ### Tests
@@ -89,12 +100,12 @@ Postgres is a CloudNativePG `Cluster` in the same namespace.
 Cluster prerequisites:
 
 - The CloudNativePG operator.
-- **Cloudflare Access in front of the tunnel.** The app has no authentication of its own
-  — that is a deliberate choice for a single-user homelab service, and it only holds if
-  something in front of it is doing the authenticating. Without Access, every mutation is
-  one misconfiguration away from being world-writable.
+- PostgreSQL 15 or newer.
+- **Cloudflare Access in front of the tunnel, unless sign-in is on.** Sign-in is off by
+  default, and the app then takes whoever reaches it for its owner. [deploy/README.md](deploy/README.md),
+  "Turning sign-in on", is the order to do it in without locking yourself out.
 
-Hostname, the OpenAI API key, and the coordinates and Discord webhook URL that seed the first
+Hostname, the OpenAI API key, the sign-in credentials, and the coordinates and Discord webhook URL that seed the first
 boot are supplied on the cluster and are never committed. The API key is normally a SealedSecret in the cluster
 overlay, referenced by `openai.existingSecretName`; see [deploy/README.md](deploy/README.md).
 

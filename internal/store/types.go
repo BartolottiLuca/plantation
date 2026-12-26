@@ -16,6 +16,10 @@ var (
 	// ErrInvalidTimezone means Go or Postgres does not know the name. Both
 	// compute dates with it (SPEC §18).
 	ErrInvalidTimezone = errors.New("store: unknown timezone")
+	// ErrLastMember means a household would be left with nobody in it.
+	ErrLastMember = errors.New("store: the last member cannot leave")
+	// ErrTooMany means a household already has as many open invitations as it may.
+	ErrTooMany = errors.New("store: too many")
 )
 
 const (
@@ -42,18 +46,6 @@ type CareTask struct {
 	Enabled              bool
 	IntervalDaysOverride *int
 	SnoozedUntil         *domain.Date
-}
-
-// SpeciesTask is the species_tasks row form of domain.SpeciesTask, plus the
-// display ordering that isn't part of the domain type.
-type SpeciesTask struct {
-	SpeciesSlug  string
-	Slug         string
-	Kind         domain.TaskKind
-	Label        string
-	IntervalDays int
-	ActiveMonths []time.Month
-	SortOrder    int
 }
 
 // PlantWithSpecies is a plant list row with its catalog species joined.
@@ -120,4 +112,36 @@ type Notification struct {
 	Attempts    int
 	Body        string
 	LastError   string
+}
+
+// Session is a signed-in browser. Its token is never stored, only its hash.
+type Session struct {
+	User domain.User
+	// HouseholdID is the household the user is working in; nil when they belong
+	// to none.
+	HouseholdID *domain.HouseholdID
+	LastSeenAt  time.Time
+}
+
+// Membership is one of a user's households.
+type Membership struct {
+	HouseholdID domain.HouseholdID
+	Name        string
+	InUse       bool
+}
+
+// Member is one of a household's people.
+type Member struct {
+	User     domain.User
+	JoinedAt time.Time
+}
+
+// Invitation asks whoever can prove Email to join a household. It holds no
+// secret (SPEC §19).
+type Invitation struct {
+	ID            uuid.UUID
+	Email         string
+	HouseholdName string
+	InvitedBy     string // the member's address
+	ExpiresAt     time.Time
 }

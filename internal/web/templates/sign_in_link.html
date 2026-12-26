@@ -1,0 +1,11 @@
+{{define "title"}}Sign in · Sillgrove{{end}}
+{{define "content"}}
+<h1>Sign in</h1>
+<p>This link signs you in as <strong>{{.Email}}</strong>.</p>
+<form class="plant-form" method="post" action="/sign-in/link">
+  <input type="hidden" name="token" value="{{.Token}}">
+  <input type="hidden" name="next" value="{{.Next}}">
+  <button type="submit">Sign in</button>
+</form>
+<p class="meta">Not your address? Close this page.</p>
+{{end}}

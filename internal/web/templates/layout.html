@@ -15,6 +15,7 @@
   {{end}}
   <header>
     <p class="brand">Sillgrove</p>
+    {{if not .Bare}}
     <nav aria-label="Main">
       <a href="/"{{if eq .Nav "dashboard"}} aria-current="page"{{end}}>Dashboard</a>
       <a href="/plants"{{if eq .Nav "plants"}} aria-current="page"{{end}}>Plants</a>
@@ -22,6 +23,7 @@
       <a href="/species"{{if eq .Nav "species"}} aria-current="page"{{end}}>Species</a>
       <a href="/settings/household"{{if eq .Nav "settings"}} aria-current="page"{{end}}>Settings</a>
     </nav>
+    {{end}}
   </header>
   <main>
     {{template "content" .}}

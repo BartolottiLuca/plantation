@@ -1,0 +1,26 @@
+{{define "title"}}Welcome · Sillgrove{{end}}
+{{define "content"}}
+<h1>Welcome</h1>
+<p>You are signed in as <strong>{{.Email}}</strong>, and you do not belong to a household yet.</p>
+{{if .Invitations}}
+<h2>You are invited</h2>
+{{template "received-invitations" .}}
+{{else if not .CanStart}}
+<p class="empty">Ask someone in the household you want to join to invite <strong>{{.Email}}</strong>, then open this page again.</p>
+{{end}}
+{{if .CanStart}}
+<h2>Start a household</h2>
+<form class="plant-form" method="post" action="/welcome/household">
+  <label for="name">Name
+    <input id="name" name="name" type="text" required maxlength="100" value="{{.Name}}" placeholder="Our flat" autocomplete="off">
+    {{with fieldErr .Errors "name"}}<span class="error">{{.}}</span>{{else}}<span class="meta">The people you invite will see it.</span>{{end}}
+  </label>
+  <label for="timezone">Timezone
+    <input id="timezone" name="timezone" type="text" required maxlength="100" value="{{.Timezone}}" placeholder="Europe/Rome" autocomplete="off" autocapitalize="off" spellcheck="false">
+    {{with fieldErr .Errors "timezone"}}<span class="error">{{.}}</span>{{else}}<span class="meta">A name such as Europe/Rome or America/New_York. It decides which day it is for your plants.</span>{{end}}
+  </label>
+  <button type="submit">Start</button>
+</form>
+{{end}}
+<form class="plain" method="post" action="/sign-out"><button type="submit">Sign out</button></form>
+{{end}}

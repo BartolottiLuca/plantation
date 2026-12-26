@@ -57,8 +57,8 @@ func scopedRoutes(plantID uuid.UUID, eventID int64) []route {
 		{"POST", "/species/new", manualSpeciesForm()},
 		{"POST", "/species/draft", askForm()},
 		{"GET", "/drafts/0123456789abcdef0123456789abcdef", nil},
-		{"GET", "/species/monstera-deliciosa/edit", nil},
-		{"POST", "/species/monstera-deliciosa/edit", url.Values{}},
+		{"GET", speciesEdit("monstera-deliciosa"), nil},
+		{"POST", speciesEdit("monstera-deliciosa"), url.Values{}},
 		{"GET", "/settings/household", nil},
 		{"POST", "/settings/household", householdSettingsForm()},
 		{"POST", "/settings/household/webhook", url.Values{"webhook": {secretWebhook}}},
@@ -76,9 +76,9 @@ func TestEveryRouteButHealthAndStaticResolvesTheHouseholdOnce(t *testing.T) {
 	_, db, mux := testUI(t, func(db *memDB, s *Server) {
 		s.Tasks = newMemTasks(db)
 		s.Settings = memHouseholds{}
-		s.Household = func(r *http.Request) (domain.Household, error) {
+		s.Actor = func(r *http.Request) (Actor, error) {
 			calls.Add(1)
-			return headerHousehold(r)
+			return headerActor(r)
 		}
 	})
 	RegisterHealth(mux, nil)
@@ -112,8 +112,8 @@ func TestAResolverErrorIsA500BeforeAnythingHappens(t *testing.T) {
 	_, db, mux := testUI(t, func(db *memDB, s *Server) {
 		s.Tasks = newMemTasks(db)
 		s.Drafter = drafter
-		s.Household = func(*http.Request) (domain.Household, error) {
-			return domain.Household{}, errors.New("no session")
+		s.Actor = func(*http.Request) (Actor, error) {
+			return Actor{}, errors.New("no database")
 		}
 	})
 	p := thirstyPlant(t, db)
@@ -136,10 +136,10 @@ func TestAResolverErrorIsA500BeforeAnythingHappens(t *testing.T) {
 	}
 }
 
-func TestNewServerRequiresAHouseholdResolver(t *testing.T) {
+func TestNewServerRequiresAnActorResolver(t *testing.T) {
 	defer func() {
 		if recover() == nil {
-			t.Error("NewServer without Household did not panic")
+			t.Error("NewServer without Actor did not panic")
 		}
 	}()
 	NewServer(Server{Clock: &care.NoopClock{Instant: testNow}})
@@ -176,11 +176,11 @@ func TestAnotherHouseholdsIDIsNotFound(t *testing.T) {
 	ctx := context.Background()
 
 	mustCreateIn(t, db, hhA, domain.Plant{
-		Name: "Alpha Fern", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+		Name: "Alpha Fern", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true,
 	})
 	bPlant := mustCreateIn(t, db, hhB, domain.Plant{
-		Name: "Beta Fig", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+		Name: "Beta Fig", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true,
 	})
 	bEvent, err := db.Add(ctx, hhB, domain.CareEvent{PlantID: bPlant.ID, Kind: domain.Water, DoneAt: testNow, Source: "web"})
@@ -254,11 +254,11 @@ func TestDashboardAndPlantListShowOnlyTheirHousehold(t *testing.T) {
 	_, db, mux := testUI(t, nil)
 	acquired := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	a := mustCreateIn(t, db, hhA, domain.Plant{
-		Name: "Alpha Fern", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+		Name: "Alpha Fern", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true, AcquiredAt: &acquired,
 	})
 	b := mustCreateIn(t, db, hhB, domain.Plant{
-		Name: "Beta Fig", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+		Name: "Beta Fig", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true, AcquiredAt: &acquired,
 	})
 
@@ -313,19 +313,6 @@ func TestDraftJobsAndTheirLimitArePerHousehold(t *testing.T) {
 	assertStatus(t, doGETAs(t, mux, hhB, bJob), http.StatusOK)
 	assertStatus(t, doGETAs(t, mux, hhB, aJob), http.StatusNotFound)
 	assertStatus(t, doGETAs(t, mux, hhA, bJob), http.StatusNotFound)
-}
-
-func TestDraftLimitsForgetFullBuckets(t *testing.T) {
-	l := newDraftLimits(2)
-	l.allow(hhA, testNow)
-	l.allow(hhB, testNow.Add(2*time.Hour))
-	if _, kept := l.buckets[hhA]; kept {
-		t.Error("a bucket that has refilled is still held")
-	}
-	l.allow(hhA, testNow.Add(2*time.Hour))
-	if _, kept := l.buckets[hhB]; !kept {
-		t.Error("a bucket that has not refilled was dropped")
-	}
 }
 
 func TestTadoDeviceFlowIsPerHousehold(t *testing.T) {
@@ -410,7 +397,7 @@ func TestSeamsAreAskedForTheRequestsHousehold(t *testing.T) {
 		}
 	})
 	b := mustCreateIn(t, db, hhB, domain.Plant{
-		Name: "Beta Fig", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+		Name: "Beta Fig", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true,
 	})
 

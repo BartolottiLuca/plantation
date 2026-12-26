@@ -128,9 +128,9 @@ func (s *Server) newPlantGET(w http.ResponseWriter, r *http.Request, hh domain.H
 	var drafted *domain.Species
 	// Arriving from "add a species": select it. Where this plant lives is asked
 	// here, on the plant, because the species does not decide it.
-	if slug := r.URL.Query().Get("species"); slug != "" {
-		if sp, err := s.Species.Get(r.Context(), slug); err == nil && !sp.Retired {
-			f.SpeciesSlug = sp.Slug
+	if id, err := uuid.Parse(r.URL.Query().Get("species")); err == nil {
+		if sp, err := s.Species.Get(r.Context(), hh.ID, id); err == nil && !sp.Retired {
+			f.SpeciesID = sp.ID.String()
 			if r.URL.Query().Get("drafted") == "1" && sp.Origin == domain.OriginAI {
 				drafted = &sp
 			}
@@ -146,7 +146,7 @@ func (s *Server) newPlantPOST(w http.ResponseWriter, r *http.Request, hh domain.
 	f.apply(&p)
 	watered := f.lastWatered(domain.TodayIn(now, hh.Settings.Zone), hh.Settings.Zone)
 	s.bindSoleTadoRoom(r.Context(), hh, &p)
-	if err := s.checkSpecies(r.Context(), &f, true, ""); err != nil {
+	if err := s.chooseSpecies(r.Context(), hh, &f, &p); err != nil {
 		s.internal(w, hh, "loading species", err)
 		return
 	}
@@ -154,7 +154,6 @@ func (s *Server) newPlantPOST(w http.ResponseWriter, r *http.Request, hh domain.
 		s.renderForm(w, r, hh, http.StatusBadRequest, "Add a plant", "/plants/new", "Add plant", f, "")
 		return
 	}
-	p.SpeciesSlug = f.SpeciesSlug
 	created, err := s.Plants.Create(r.Context(), hh.ID, p)
 	if err != nil {
 		s.internal(w, hh, "creating plant", err)
@@ -182,7 +181,7 @@ func (s *Server) plantDetail(w http.ResponseWriter, r *http.Request, hh domain.H
 		return
 	}
 	ctx := r.Context()
-	sp, missing, err := s.loadSpecies(ctx, p.SpeciesSlug)
+	sp, missing, err := s.loadSpecies(ctx, hh, p.SpeciesID)
 	if err != nil {
 		s.internal(w, hh, "loading species", err)
 		return
@@ -241,7 +240,7 @@ func (s *Server) editPlantPOST(w http.ResponseWriter, r *http.Request, hh domain
 	f := parsePlantForm(r)
 	f.apply(&p)
 	s.bindSoleTadoRoom(r.Context(), hh, &p)
-	if err := s.checkSpecies(r.Context(), &f, false, p.SpeciesSlug); err != nil {
+	if err := s.chooseSpecies(r.Context(), hh, &f, &p); err != nil {
 		s.internal(w, hh, "loading species", err)
 		return
 	}
@@ -249,7 +248,6 @@ func (s *Server) editPlantPOST(w http.ResponseWriter, r *http.Request, hh domain
 		s.renderForm(w, r, hh, http.StatusBadRequest, "Edit "+p.Name, "/plants/"+p.ID.String()+"/edit", "Save", f, p.ID.String())
 		return
 	}
-	p.SpeciesSlug = f.SpeciesSlug
 	if err := s.Plants.Update(r.Context(), hh.ID, p); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.notFound(w)
@@ -262,7 +260,7 @@ func (s *Server) editPlantPOST(w http.ResponseWriter, r *http.Request, hh domain
 }
 
 func (s *Server) deletePlant(w http.ResponseWriter, r *http.Request, hh domain.Household) {
-	id, ok := parsePlantID(w, r)
+	id, ok := parseID(w, r)
 	if !ok {
 		return
 	}
@@ -283,7 +281,7 @@ func (s *Server) logCare(w http.ResponseWriter, r *http.Request, hh domain.House
 		return
 	}
 	ctx := r.Context()
-	sp, missing, err := s.loadSpecies(ctx, p.SpeciesSlug)
+	sp, missing, err := s.loadSpecies(ctx, hh, p.SpeciesID)
 	if err != nil {
 		s.internal(w, hh, "loading species", err)
 		return
@@ -349,8 +347,7 @@ func (s *Server) renderForm(w http.ResponseWriter, r *http.Request, hh domain.Ho
 }
 
 func (s *Server) renderFormWith(w http.ResponseWriter, r *http.Request, hh domain.Household, status int, heading, action, submit string, f plantForm, plantID string, drafted *domain.Species) {
-	keep := f.SpeciesSlug
-	species, err := s.pickerSpecies(r.Context(), keep)
+	species, err := s.pickerSpecies(r.Context(), hh, f.SpeciesID)
 	if err != nil {
 		s.internal(w, hh, "listing species", err)
 		return
@@ -390,7 +387,7 @@ func (s *Server) redirect(w http.ResponseWriter, r *http.Request, dest string) {
 	http.Redirect(w, r, dest, http.StatusSeeOther)
 }
 
-func parsePlantID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
+func parseID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 	id, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -400,7 +397,7 @@ func parsePlantID(w http.ResponseWriter, r *http.Request) (uuid.UUID, bool) {
 }
 
 func (s *Server) loadActive(w http.ResponseWriter, r *http.Request, hh domain.Household) (domain.Plant, bool) {
-	id, ok := parsePlantID(w, r)
+	id, ok := parseID(w, r)
 	if !ok {
 		return domain.Plant{}, false
 	}
@@ -420,8 +417,8 @@ func (s *Server) loadActive(w http.ResponseWriter, r *http.Request, hh domain.Ho
 	return p, true
 }
 
-func (s *Server) loadSpecies(ctx context.Context, slug string) (domain.Species, bool, error) {
-	sp, err := s.Species.Get(ctx, slug)
+func (s *Server) loadSpecies(ctx context.Context, hh domain.Household, id uuid.UUID) (domain.Species, bool, error) {
+	sp, err := s.Species.Get(ctx, hh.ID, id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return domain.Species{}, true, nil
@@ -440,7 +437,7 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request, hh domain.Ho
 		return
 	}
 	ctx := r.Context()
-	sp, missing, err := s.loadSpecies(ctx, p.SpeciesSlug)
+	sp, missing, err := s.loadSpecies(ctx, hh, p.SpeciesID)
 	if err != nil {
 		s.internal(w, hh, "loading species", err)
 		return

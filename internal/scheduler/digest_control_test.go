@@ -143,7 +143,7 @@ func TestDigestUsesTaskLabelsNotKindNames(t *testing.T) {
 	}
 	row := store.PlantWithSpecies{
 		Plant: domain.Plant{
-			ID: id, Name: "Bed Lavender", SpeciesSlug: sp.Slug, Location: domain.Outdoor,
+			ID: id, Name: "Bed Lavender", SpeciesID: sp.ID, Location: domain.Outdoor,
 			InGround: true, FExposure: 1, FRain: 0.9, Active: true,
 		},
 		Species: sp,

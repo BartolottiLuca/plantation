@@ -15,6 +15,15 @@ func setRequired(t *testing.T) {
 		t.Setenv(seed, "")
 	}
 	t.Setenv("PLANTATION_BASE_URL", "http://localhost:8080")
+	for _, signIn := range signInVars {
+		t.Setenv(signIn, "")
+	}
+}
+
+var signInVars = []string{
+	"PLANTATION_WRITE_TOKEN", "PLANTATION_SIGN_IN_ENABLED", "PLANTATION_SIGN_UP_OPEN", "PLANTATION_OPERATOR_EMAIL",
+	"PLANTATION_GOOGLE_CLIENT_ID", "PLANTATION_GOOGLE_CLIENT_SECRET", "PLANTATION_SMTP_HOST", "PLANTATION_SMTP_PORT",
+	"PLANTATION_SMTP_USERNAME", "PLANTATION_SMTP_PASSWORD", "PLANTATION_SMTP_FROM",
 }
 
 func TestLoadMinimalBoot(t *testing.T) {
@@ -226,5 +235,131 @@ func TestLoadRejectsAMangledModelWithoutEchoingTheKey(t *testing.T) {
 		if strings.Contains(err.Error(), "sk-must-not-leak") {
 			t.Errorf("error leaks the API key: %q", err)
 		}
+	}
+}
+
+// setSignIn is a complete configuration with both ways to sign in.
+func setSignIn(t *testing.T) {
+	t.Helper()
+	setRequired(t)
+	for k, v := range map[string]string{
+		"PLANTATION_BASE_URL":             "https://plantation.example",
+		"PLANTATION_SIGN_IN_ENABLED":      "true",
+		"PLANTATION_OPERATOR_EMAIL":       " Operator@Example.com\n",
+		"PLANTATION_GOOGLE_CLIENT_ID":     "client-id",
+		"PLANTATION_GOOGLE_CLIENT_SECRET": "must-not-leak\n",
+		"PLANTATION_SMTP_HOST":            "smtp.example.com",
+		"PLANTATION_SMTP_USERNAME":        "mailer",
+		"PLANTATION_SMTP_PASSWORD":        "must-not-leak",
+		"PLANTATION_SMTP_FROM":            "sillgrove@example.com",
+	} {
+		t.Setenv(k, v)
+	}
+}
+
+func TestLoadSignIn(t *testing.T) {
+	setSignIn(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := SignIn{
+		Enabled: true, Operator: "operator@example.com",
+		GoogleClientID: "client-id", GoogleClientSecret: "must-not-leak",
+		SMTP: SMTP{Host: "smtp.example.com", Port: 587, Username: "mailer", Password: "must-not-leak", From: "sillgrove@example.com"},
+	}
+	if cfg.SignIn != want {
+		t.Errorf("SignIn = %+v, want %+v", cfg.SignIn, want)
+	}
+}
+
+func TestLoadAcceptsEitherWayToSignIn(t *testing.T) {
+	const smtp, google = "PLANTATION_SMTP_", "PLANTATION_GOOGLE_"
+	for name, tc := range map[string]struct {
+		unset string
+		env   map[string]string
+	}{
+		"google alone":                 {unset: smtp},
+		"email alone":                  {unset: google},
+		"a mail server that trusts us": {env: map[string]string{"PLANTATION_SMTP_USERNAME": "", "PLANTATION_SMTP_PASSWORD": ""}},
+		"localhost without tls":        {env: map[string]string{"PLANTATION_BASE_URL": "http://localhost:8080"}},
+		"a mail server by address":     {env: map[string]string{"PLANTATION_SMTP_HOST": "::1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setSignIn(t)
+			for _, k := range signInVars {
+				if tc.unset != "" && strings.HasPrefix(k, tc.unset) {
+					t.Setenv(k, "")
+				}
+			}
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			if _, err := Load(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// Each of these is refused by the chart too, in deploy/chart/templates/_sign-in.tpl.
+func TestLoadRefusesHalfASignIn(t *testing.T) {
+	for name, tc := range map[string]struct {
+		env     map[string]string
+		wantSub string
+	}{
+		"no operator":           {map[string]string{"PLANTATION_OPERATOR_EMAIL": ""}, "PLANTATION_OPERATOR_EMAIL"},
+		"google id alone":       {map[string]string{"PLANTATION_GOOGLE_CLIENT_SECRET": ""}, "PLANTATION_GOOGLE_CLIENT_SECRET"},
+		"google secret alone":   {map[string]string{"PLANTATION_GOOGLE_CLIENT_ID": ""}, "PLANTATION_GOOGLE_CLIENT_ID"},
+		"mail without a host":   {map[string]string{"PLANTATION_SMTP_HOST": ""}, "PLANTATION_SMTP_HOST"},
+		"mail without a sender": {map[string]string{"PLANTATION_SMTP_FROM": ""}, "PLANTATION_SMTP_FROM"},
+		"mail password alone":   {map[string]string{"PLANTATION_SMTP_USERNAME": ""}, "PLANTATION_SMTP_USERNAME"},
+		"mail username alone":   {map[string]string{"PLANTATION_SMTP_PASSWORD": ""}, "PLANTATION_SMTP_PASSWORD"},
+		"plain http":            {map[string]string{"PLANTATION_BASE_URL": "http://must-not-leak.example"}, "PLANTATION_BASE_URL"},
+		"a write token as well": {map[string]string{"PLANTATION_WRITE_TOKEN": "must-not-leak"}, "PLANTATION_WRITE_TOKEN"},
+		"no way in": {map[string]string{
+			"PLANTATION_GOOGLE_CLIENT_ID": "", "PLANTATION_GOOGLE_CLIENT_SECRET": "", "PLANTATION_SMTP_HOST": "",
+			"PLANTATION_SMTP_USERNAME": "", "PLANTATION_SMTP_PASSWORD": "", "PLANTATION_SMTP_FROM": "",
+		}, "no way to sign in"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setSignIn(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("err = %v, want one that says %q", err, tc.wantSub)
+			}
+			if strings.Contains(err.Error(), "must-not-leak") {
+				t.Errorf("the error quotes a value: %v", err)
+			}
+
+			// The same half is no reason to stop an app whose sign-in is off.
+			t.Setenv("PLANTATION_SIGN_IN_ENABLED", "")
+			if _, err := Load(); err != nil {
+				t.Errorf("with sign-in off: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadRefusesSignInValuesThatCouldNeverBeRight(t *testing.T) {
+	for key, bad := range map[string]string{
+		"PLANTATION_SIGN_IN_ENABLED": "maybe",
+		"PLANTATION_SIGN_UP_OPEN":    "maybe",
+		"PLANTATION_OPERATOR_EMAIL":  "must-not-leak",
+		"PLANTATION_SMTP_FROM":       "Sillgrove <must-not-leak@example.com>",
+		"PLANTATION_SMTP_HOST":       "must-not-leak.example.com:587",
+		"PLANTATION_SMTP_PORT":       "0",
+	} {
+		t.Run(key, func(t *testing.T) {
+			setRequired(t)
+			t.Setenv(key, bad)
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), key) || strings.Contains(err.Error(), "must-not-leak") {
+				t.Errorf("err = %v, want one that names the variable and not its value", err)
+			}
+		})
 	}
 }

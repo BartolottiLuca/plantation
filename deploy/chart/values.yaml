@@ -19,9 +19,10 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 config:
-  # CHANGEME — public base URL used for Discord deep links (PLANTATION_BASE_URL).
-  # Required. Cloudflare Access must sit in front of whatever this resolves to —
-  # the app has no authentication of its own (SPEC.md §14).
+  # CHANGEME — public base URL, for the links in Discord messages and emails and for
+  # Google's way back (PLANTATION_BASE_URL). Required. While signIn.enabled is false,
+  # Cloudflare Access must sit in front of whatever this resolves to: the app then has
+  # no authentication of its own (SPEC.md §14).
   baseURL: "https://CHANGEME.example.invalid"
   # Seeds (SPEC.md §18): tz, digestHour, latitude, longitude and discord below give
   # the household its settings the first time the app boots against a database that
@@ -55,6 +56,7 @@ discord:
   existingSecretKey: "webhookUrl"
 # Optional bearer token required on POST routes (PLANTATION_WRITE_TOKEN). Same
 # existingSecret pattern as discord above; empty existingSecretName disables it.
+# Cannot be combined with signIn.enabled: a browser cannot send it.
 writeToken:
   existingSecretName: ""
   existingSecretKey: "writeToken"
@@ -68,6 +70,32 @@ openai:
   existingSecretKey: "apiKey"
   # Optional model override (PLANTATION_OPENAI_MODEL). Empty uses the app's default.
   model: ""
+# Accounts (SPEC.md §19). Read "Turning sign-in on" in deploy/README.md first. While
+# enabled is false nothing else here reaches the app, so it can be filled in ahead.
+# Turned on, it needs operatorEmail and at least one of google and smtp.
+signIn:
+  enabled: false
+  # Who runs this deployment: a member of the first household from the start, and the
+  # only one who may change the shared species.
+  operatorEmail: ""
+  # true lets anybody with an email address start a household of their own. false
+  # leaves it to the operator, members, and the people they invite.
+  signUpOpen: false
+  google:
+    clientID: ""
+    # The Secret that holds the client secret. Must exist before enabled is true.
+    existingSecretName: ""
+    existingSecretKey: "clientSecret"
+  # Sign-in links and invitations by email. 465 speaks TLS from the start; any other
+  # port must offer STARTTLS.
+  smtp:
+    host: ""
+    port: 587
+    username: ""
+    # The Secret that holds the password. Must exist before enabled is true.
+    existingSecretName: ""
+    existingSecretKey: "password"
+    from: ""
 ingress:
   enabled: false
   className: ""

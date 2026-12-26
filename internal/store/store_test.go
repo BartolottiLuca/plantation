@@ -19,18 +19,18 @@ func TestSpeciesPlantAndCareRoundTrip(t *testing.T) {
 	events := NewCareEventRepo(pool)
 	climate := NewClimateRepo(pool)
 
-	mustSpecies(t, species, "monstera-deliciosa")
-	got, err := species.Get(ctx, "monstera-deliciosa")
+	monstera := mustSpecies(t, species, "monstera-deliciosa")
+	got, err := species.Get(ctx, home, monstera.ID)
 	if err != nil {
 		t.Fatalf("Get species: %v", err)
 	}
-	if got.CommonName == "" || got.Retired {
+	if got.Slug != "monstera-deliciosa" || got.HouseholdID != nil || got.CommonName == "" || got.Retired {
 		t.Fatalf("species = %+v", got)
 	}
 
 	p, err := plants.Create(ctx, home, domain.Plant{
 		Name:          "Hallway Monstera",
-		SpeciesSlug:   "monstera-deliciosa",
+		SpeciesID:     monstera.ID,
 		Location:      domain.Indoor,
 		Place:         "hall",
 		PotDiameterCM: 18,
@@ -112,9 +112,11 @@ func TestSpeciesPlantAndCareRoundTrip(t *testing.T) {
 		t.Fatalf("DailyMeans = %+v err=%v", means, err)
 	}
 
-	_, err = species.Get(ctx, "missing-slug")
-	if !errors.Is(err, ErrNotFound) {
+	if _, err = species.Get(ctx, home, uuid.New()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing species err = %v, want ErrNotFound", err)
+	}
+	if _, err = species.FindBySlug(ctx, home, "missing-slug"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing slug err = %v, want ErrNotFound", err)
 	}
 }
 
@@ -123,16 +125,16 @@ func TestInGroundPlantStoresNullPotDiameter(t *testing.T) {
 	ctx := context.Background()
 	species := NewSpeciesRepo(pool)
 	plants := NewPlantRepo(pool)
-	mustSpecies(t, species, "monstera-deliciosa")
+	monstera := mustSpecies(t, species, "monstera-deliciosa")
 
 	p, err := plants.Create(ctx, home, domain.Plant{
-		Name:        "Bed lavender",
-		SpeciesSlug: "monstera-deliciosa",
-		Location:    domain.Outdoor,
-		InGround:    true,
-		FExposure:   1.3,
-		FRain:       0.9,
-		Active:      true,
+		Name:      "Bed lavender",
+		SpeciesID: monstera.ID,
+		Location:  domain.Outdoor,
+		InGround:  true,
+		FExposure: 1.3,
+		FRain:     0.9,
+		Active:    true,
 	})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
@@ -155,15 +157,15 @@ func TestInGroundIndoorRejectedByCheck(t *testing.T) {
 	ctx := context.Background()
 	species := NewSpeciesRepo(pool)
 	plants := NewPlantRepo(pool)
-	mustSpecies(t, species, "monstera-deliciosa")
+	monstera := mustSpecies(t, species, "monstera-deliciosa")
 
 	_, err := plants.Create(ctx, home, domain.Plant{
-		Name:        "Indoor bed",
-		SpeciesSlug: "monstera-deliciosa",
-		Location:    domain.Indoor,
-		InGround:    true,
-		FExposure:   1.0,
-		Active:      true,
+		Name:      "Indoor bed",
+		SpeciesID: monstera.ID,
+		Location:  domain.Indoor,
+		InGround:  true,
+		FExposure: 1.0,
+		Active:    true,
 	})
 	if err == nil {
 		t.Fatal("Create indoor in-ground succeeded")
@@ -181,12 +183,12 @@ func TestBatchReadsMatchPerPlantReads(t *testing.T) {
 	tasks := NewCareTaskRepo(pool)
 	events := NewCareEventRepo(pool)
 
-	mustSpecies(t, species, "monstera-deliciosa")
+	monstera := mustSpecies(t, species, "monstera-deliciosa")
 
 	var ids []uuid.UUID
 	for _, name := range []string{"Batch A", "Batch B", "Batch C"} {
 		p, err := plants.Create(ctx, home, domain.Plant{
-			Name: name, SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+			Name: name, SpeciesID: monstera.ID, Location: domain.Indoor,
 			PotDiameterCM: 18, FExposure: 1.0, Active: true,
 		})
 		if err != nil {
@@ -293,13 +295,9 @@ func TestSpeciesTasksRoundTripAndOrdering(t *testing.T) {
 				IntervalDays: 1095},
 		},
 	}
-	if err := species.Create(ctx, lavender); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-
-	got, err := species.Get(ctx, "lavandula-angustifolia")
+	got, err := species.CreateShared(ctx, lavender)
 	if err != nil {
-		t.Fatalf("Get: %v", err)
+		t.Fatalf("CreateShared: %v", err)
 	}
 	if got.Description != lavender.Description {
 		t.Errorf("Description = %q, want %q", got.Description, lavender.Description)
@@ -317,7 +315,7 @@ func TestSpeciesTasksRoundTripAndOrdering(t *testing.T) {
 		t.Errorf("both tasks should be kind=prune: %+v", got.Tasks)
 	}
 
-	list, err := species.List(ctx)
+	list, err := species.List(ctx, home)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -333,11 +331,11 @@ func TestSpeciesTasksRoundTripAndOrdering(t *testing.T) {
 
 	// Updating with a shrunk task list must remove the dropped task, not leave
 	// it behind — the task list is replaced wholesale on every update.
-	lavender.Tasks = lavender.Tasks[:1]
-	if err := species.Update(ctx, lavender); err != nil {
+	got.Tasks = got.Tasks[:1]
+	if err := species.UpdateShared(ctx, got); err != nil {
 		t.Fatalf("Update (shrink): %v", err)
 	}
-	got, err = species.Get(ctx, "lavandula-angustifolia")
+	got, err = species.Get(ctx, home, got.ID)
 	if err != nil {
 		t.Fatalf("Get after shrink: %v", err)
 	}
@@ -357,9 +355,9 @@ func TestTwoTasksOfOneKindTrackIndependentLastDone(t *testing.T) {
 	plants := NewPlantRepo(pool)
 	events := NewCareEventRepo(pool)
 
-	mustSpecies(t, speciesRepo, "lavandula-angustifolia")
+	lavender := mustSpecies(t, speciesRepo, "lavandula-angustifolia")
 	p, err := plants.Create(ctx, home, domain.Plant{
-		Name: "Bed lavender", SpeciesSlug: "lavandula-angustifolia",
+		Name: "Bed lavender", SpeciesID: lavender.ID,
 		Location: domain.Outdoor, InGround: true, FExposure: 1.0, FRain: 0.9, Active: true,
 	})
 	if err != nil {
@@ -423,11 +421,13 @@ func TestSpeciesCreateRejectsDuplicateSlug(t *testing.T) {
 		Substrate: domain.Peat, MAD: 0.5, BaseIntervalDays: 6, MinIntervalDays: 3, MaxIntervalDays: 21,
 		DormancyFactor: 1, MinTempC: 10,
 	}
-	err := repo.Create(ctx, dup)
-	if !errors.Is(err, ErrConflict) {
-		t.Fatalf("Create over an existing slug = %v, want ErrConflict", err)
+	if _, err := repo.CreateShared(ctx, dup); !errors.Is(err, ErrConflict) {
+		t.Fatalf("CreateShared over an existing slug = %v, want ErrConflict", err)
 	}
-	got, err := repo.Get(ctx, "ficus-lyrata")
+	if _, err := repo.Create(ctx, home, dup); !errors.Is(err, ErrConflict) {
+		t.Fatalf("Create over a slug the household can see = %v, want ErrConflict", err)
+	}
+	got, err := repo.FindBySlug(ctx, home, "ficus-lyrata")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -436,13 +436,15 @@ func TestSpeciesCreateRejectsDuplicateSlug(t *testing.T) {
 	}
 }
 
-func TestSpeciesUpdateMissingSlugIsNotFound(t *testing.T) {
+func TestUpdateOfAMissingSpeciesIsNotFound(t *testing.T) {
 	pool := migratedPool(t)
-	err := NewSpeciesRepo(pool).Update(context.Background(), domain.Species{
-		Slug: "nope", CommonName: "x", Substrate: domain.Peat,
-	})
-	if !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Update of a missing species = %v, want ErrNotFound", err)
+	repo := NewSpeciesRepo(pool)
+	missing := domain.Species{ID: uuid.New(), Slug: "nope", CommonName: "x", Substrate: domain.Peat}
+	if err := repo.UpdateShared(context.Background(), missing); !errors.Is(err, ErrNotFound) {
+		t.Errorf("UpdateShared of a missing species = %v, want ErrNotFound", err)
+	}
+	if err := repo.Update(context.Background(), home, missing); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Update of a missing species = %v, want ErrNotFound", err)
 	}
 }
 
@@ -458,12 +460,9 @@ func TestSpeciesProvenanceRoundTripAndSurvivesEdit(t *testing.T) {
 		BaseIntervalDays: 10, MinIntervalDays: 3, MaxIntervalDays: 35, DormancyFactor: 0.5, MinTempC: 10,
 		Origin: domain.OriginAI, AIModel: "claude-opus-5", AIDraftedAt: &drafted,
 	}
-	if err := repo.Create(ctx, s); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	got, err := repo.Get(ctx, s.Slug)
+	got, err := repo.CreateShared(ctx, s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("CreateShared: %v", err)
 	}
 	if got.Origin != domain.OriginAI || got.AIModel != "claude-opus-5" || got.AIDraftedAt == nil || !got.AIDraftedAt.Equal(drafted) {
 		t.Fatalf("provenance did not round trip: %q %q %v", got.Origin, got.AIModel, got.AIDraftedAt)
@@ -474,10 +473,10 @@ func TestSpeciesProvenanceRoundTripAndSurvivesEdit(t *testing.T) {
 	edit := got
 	edit.Origin, edit.AIModel, edit.AIDraftedAt = domain.OriginManual, "", nil
 	edit.CommonName = "Zanzibar gem"
-	if err := repo.Update(ctx, edit); err != nil {
+	if err := repo.UpdateShared(ctx, edit); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	after, err := repo.Get(ctx, s.Slug)
+	after, err := repo.Get(ctx, home, got.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -492,12 +491,7 @@ func TestSpeciesProvenanceRoundTripAndSurvivesEdit(t *testing.T) {
 func TestSpeciesWithoutOriginIsStoredAsManual(t *testing.T) {
 	pool := migratedPool(t)
 	repo := NewSpeciesRepo(pool)
-	mustSpecies(t, repo, "hoya-carnosa")
-	got, err := repo.Get(context.Background(), "hoya-carnosa")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Origin != domain.OriginManual {
+	if got := mustSpecies(t, repo, "hoya-carnosa"); got.Origin != domain.OriginManual {
 		t.Errorf("origin = %q, want %q", got.Origin, domain.OriginManual)
 	}
 }
@@ -515,14 +509,56 @@ func TestSpeciesTaskOnlyInRoundTrip(t *testing.T) {
 			{Slug: "mulch-bed", Kind: domain.Mulch, Label: "Mulch the bed", IntervalDays: 365, OnlyIn: domain.Outdoor},
 		},
 	}
-	if err := repo.Create(ctx, s); err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	got, err := repo.Get(ctx, s.Slug)
+	got, err := repo.CreateShared(ctx, s)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("CreateShared: %v", err)
 	}
 	if got.Tasks[0].OnlyIn != "" || got.Tasks[1].OnlyIn != domain.Outdoor {
 		t.Errorf("only_in = %q/%q, want \"\"/outdoor", got.Tasks[0].OnlyIn, got.Tasks[1].OnlyIn)
+	}
+}
+
+// Two households and the shared catalog can each hold one plant under the same
+// slug, and each household's plants use the numbers of the one they reference.
+func TestOneSlugInThreeScopes(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	repo, plants := NewSpeciesRepo(pool), NewPlantRepo(pool)
+	other := mustHousehold(t, NewHouseholdRepo(pool), "Other")
+	third := mustHousehold(t, NewHouseholdRepo(pool), "Third")
+
+	base := map[domain.HouseholdID]int{home: 5, other: 11}
+	for hh, days := range base {
+		s := testSpecies("monstera-deliciosa")
+		s.BaseIntervalDays = days
+		own, err := repo.Create(ctx, hh, s)
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if _, err := plants.Create(ctx, hh, domain.Plant{
+			Name: "Monstera", SpeciesID: own.ID, Location: domain.Indoor, PotDiameterCM: 18, FExposure: 1, Active: true,
+		}); err != nil {
+			t.Fatalf("Create plant: %v", err)
+		}
+	}
+	shared := mustSpecies(t, repo, "monstera-deliciosa")
+
+	for hh, days := range base {
+		list, err := plants.List(ctx, hh)
+		if err != nil || len(list) != 1 || list[0].Species.BaseIntervalDays != days {
+			t.Errorf("plants = %+v, %v; want one on a base interval of %d", list, err, days)
+		}
+		if got, err := repo.FindBySlug(ctx, hh, "monstera-deliciosa"); err != nil || got.BaseIntervalDays != days {
+			t.Errorf("FindBySlug = %+v, %v; want the household's own", got, err)
+		}
+		if visible, err := repo.List(ctx, hh); err != nil || len(visible) != 2 || visible[1].ID != shared.ID {
+			t.Errorf("List = %+v, %v; want its own, then the shared one", visible, err)
+		}
+	}
+	if got, err := repo.FindBySlug(ctx, third, "monstera-deliciosa"); err != nil || got.ID != shared.ID {
+		t.Errorf("FindBySlug with no species of its own = %+v, %v; want the shared one", got, err)
+	}
+	if _, err := repo.Create(ctx, home, testSpecies("monstera-deliciosa")); !errors.Is(err, ErrConflict) {
+		t.Errorf("Create of a slug it holds = %v, want ErrConflict", err)
 	}
 }

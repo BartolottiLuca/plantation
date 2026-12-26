@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -158,8 +159,26 @@ func schemaDump(t *testing.T, pool *pgxpool.Pool) string {
 	}
 	households.Close()
 
+	policies, err := pool.Query(ctx, `
+		SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity, p.policyname, p.cmd, p.qual
+		FROM pg_policies p JOIN pg_class c ON c.oid = (quote_ident(p.schemaname) || '.' || quote_ident(p.tablename))::regclass
+		ORDER BY 1, 4`)
+	if err != nil {
+		t.Fatalf("policies: %v", err)
+	}
+	for policies.Next() {
+		var table, name, cmd, qual string
+		var enabled, forced bool
+		if err := policies.Scan(&table, &enabled, &forced, &name, &cmd, &qual); err != nil {
+			policies.Close()
+			t.Fatalf("scan policies: %v", err)
+		}
+		fmt.Fprintf(&b, "policy\t%s\t%v\t%v\t%s\t%s\t%s\n", table, enabled, forced, name, cmd, qual)
+	}
+	policies.Close()
+
 	var state string
-	if err := pool.QueryRow(ctx, `SELECT state FROM tado_token WHERE household_id = $1`, uuid.UUID(home)).Scan(&state); err != nil {
+	if err := raw(t, pool).QueryRow(ctx, `SELECT state FROM tado_token WHERE household_id = $1`, uuid.UUID(home)).Scan(&state); err != nil {
 		t.Fatalf("tado_token seed: %v", err)
 	}
 	b.WriteString("tado_token\t" + state + "\n")
@@ -226,9 +245,7 @@ func TestSpeciesTasksMigrationPreservesPreMigrationData(t *testing.T) {
 		t.Fatalf("seeding care_event: %v", err)
 	}
 
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatalf("Migrate: %v", err)
-	}
+	applyMigrationsThrough(t, pool, "0004_species_tasks.sql")
 
 	// The event: kind intact, task_slug NULL — not guessed, not dropped.
 	var kind string
@@ -310,10 +327,11 @@ func TestSpeciesTasksMigrationPreservesPreMigrationData(t *testing.T) {
 	}
 }
 
-// applyMigrationsThrough applies embedded migrations up to and including
-// lastFile, marking each applied in schema_migrations exactly as Migrate
-// would — so a later real call to Migrate sees the same "already applied"
-// state a database mid-rollout would have, and only runs what comes after.
+// applyMigrationsThrough applies the pending embedded migrations up to and
+// including lastFile, marking each applied in schema_migrations exactly as
+// Migrate would — so a later real call to Migrate sees the same "already
+// applied" state a database mid-rollout would have, and only runs what comes
+// after.
 func applyMigrationsThrough(t *testing.T, pool *pgxpool.Pool, lastFile string) {
 	t.Helper()
 	ctx := context.Background()
@@ -331,11 +349,18 @@ func applyMigrationsThrough(t *testing.T, pool *pgxpool.Pool, lastFile string) {
 		t.Fatalf("creating schema_migrations: %v", err)
 	}
 
+	applied, err := appliedVersions(ctx, conn)
+	if err != nil {
+		t.Fatal(err)
+	}
 	names, err := listMigrationFiles()
 	if err != nil {
 		t.Fatalf("listing migrations: %v", err)
 	}
 	for _, name := range names {
+		if applied[name] {
+			continue
+		}
 		body, err := migrationFS.ReadFile("migrations/" + name)
 		if err != nil {
 			t.Fatalf("reading %s: %v", name, err)
@@ -357,7 +382,7 @@ func TestFreshDatabaseStartsWithAnEmptyCatalog(t *testing.T) {
 	if err := Migrate(ctx, pool); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	list, err := NewSpeciesRepo(pool).List(ctx)
+	list, err := NewSpeciesRepo(pool).List(ctx, home)
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -402,7 +427,7 @@ func TestSpeciesMigrationOverALiveCatalogKeepsEverything(t *testing.T) {
 		t.Fatalf("Migrate over a live-shaped database: %v", err)
 	}
 
-	lav, err := NewSpeciesRepo(pool).Get(ctx, "lavandula-angustifolia")
+	lav, err := NewSpeciesRepo(pool).FindBySlug(ctx, home, "lavandula-angustifolia")
 	if err != nil {
 		t.Fatalf("existing species lost: %v", err)
 	}
@@ -425,13 +450,13 @@ func TestSpeciesMigrationOverALiveCatalogKeepsEverything(t *testing.T) {
 	if cols != 0 {
 		t.Error("species.placement still exists")
 	}
-	if err := pool.QueryRow(ctx, `SELECT location FROM plants WHERE id = $1`, plantID).Scan(&loc); err != nil {
+	if err := raw(t, pool).QueryRow(ctx, `SELECT location FROM plants WHERE id = $1`, plantID).Scan(&loc); err != nil {
 		t.Fatalf("plant lost: %v", err)
 	}
 	if loc != "indoor" {
 		t.Errorf("plant location = %q, want indoor", loc)
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM care_events WHERE plant_id = $1`, plantID).Scan(&events); err != nil {
+	if err := raw(t, pool).QueryRow(ctx, `SELECT count(*) FROM care_events WHERE plant_id = $1`, plantID).Scan(&events); err != nil {
 		t.Fatal(err)
 	}
 	if events != 1 {
@@ -556,9 +581,7 @@ func TestHouseholdsMigrationOverASeededDatabaseKeepsEverything(t *testing.T) {
 		before[i] = dump(tb.before)
 	}
 
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatalf("Migrate over a database seeded at 0005: %v", err)
-	}
+	applyMigrationsThrough(t, pool, "0006_households.sql")
 
 	for i, tb := range tables {
 		if after := dump(tb.after); after != before[i] {
@@ -576,6 +599,9 @@ func TestHouseholdsMigrationOverASeededDatabaseKeepsEverything(t *testing.T) {
 		}
 	}
 
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate over a database seeded at 0005: %v", err)
+	}
 	if _, err := NewHouseholdRepo(pool).ImportSettings(ctx, home, settingsIn(t, "UTC"), ""); err != nil {
 		t.Fatalf("ImportSettings: %v", err)
 	}
@@ -626,9 +652,7 @@ func TestAcquiredAtBackfillDatesPlantsFromWhenTheyWereAdded(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatalf("Migrate over a database seeded at 0006: %v", err)
-	}
+	applyMigrationsThrough(t, pool, "0007_acquired_at_backfill.sql")
 
 	want := map[string]time.Time{
 		"11111111-1111-1111-1111-111111111111": time.Date(2026, time.March, 2, 21, 15, 0, 0, time.UTC),
@@ -689,10 +713,144 @@ func TestSettingsMigrationChangesNoExistingRow(t *testing.T) {
 		return out
 	}
 	before := dump()
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatalf("Migrate over a database seeded at 0007: %v", err)
-	}
+	applyMigrationsThrough(t, pool, "0008_household_settings.sql")
 	if after := dump(); after != before {
 		t.Errorf("0008 changed existing rows\nbefore: %s\nafter:  %s", before, after)
+	}
+}
+
+// seedAt0008 fills every table a live database holds before accounts exist.
+func seedAt0008(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	applyMigrationsThrough(t, pool, "0008_household_settings.sql")
+	if _, err := pool.Exec(context.Background(), `
+		INSERT INTO species (slug, common_name, scientific_name, kc, substrate, mad,
+			base_interval_days, min_interval_days, max_interval_days, min_temp_c)
+		VALUES ('monstera-deliciosa', 'Monstera', 'Monstera deliciosa', 0.7, 'peat', 0.5, 9, 4, 21, 12),
+			('lavandula-angustifolia', 'Lavender', 'Lavandula angustifolia', 0.4, 'cactus', 0.7, 8, 4, 21, -15);
+		INSERT INTO species_tasks (species_slug, slug, kind, label, interval_days, sort_order, only_in)
+		VALUES ('monstera-deliciosa', 'feed', 'fertilize', 'Feed', 30, 0, NULL),
+			('lavandula-angustifolia', 'prune-hard', 'prune', 'Hard prune', 365, 0, 'outdoor'),
+			('lavandula-angustifolia', 'trim', 'prune', 'Trim', 365, 1, NULL);
+		INSERT INTO plants (id, household_id, name, species_slug, location, pot_diameter_cm, acquired_at)
+		SELECT v.id::uuid, h.id, v.name, v.slug, 'indoor', 18, now() FROM households h, (VALUES
+			('11111111-1111-1111-1111-111111111111', 'Hall', 'monstera-deliciosa'),
+			('22222222-2222-2222-2222-222222222222', 'Bed', 'lavandula-angustifolia'),
+			('33333333-3333-3333-3333-333333333333', 'Study', 'monstera-deliciosa')) AS v (id, name, slug);
+		INSERT INTO care_events (plant_id, kind, task_slug, done_at) VALUES
+			('11111111-1111-1111-1111-111111111111', 'water', 'water', now()),
+			('22222222-2222-2222-2222-222222222222', 'prune', 'trim', now());
+		INSERT INTO care_tasks (plant_id, task_slug) VALUES ('22222222-2222-2222-2222-222222222222', 'trim');
+		INSERT INTO weather_daily (location_key, date, kind, et0_mm) VALUES ('1.000,2.000', '2026-09-01', 'observed', 3);
+		INSERT INTO room_climate_samples (household_id, tado_room_id, observed_at, temp_c, humidity_pct)
+		SELECT id, '1', now(), 20, 50 FROM households;
+		INSERT INTO notifications (household_id, dedupe_key, kind, status) SELECT id, 'digest:2026-09-01', 'digest', 'sent' FROM households;
+		INSERT INTO household_settings (household_id, timezone, digest_hour) SELECT id, 'UTC', 9 FROM households;
+		INSERT INTO notification_targets (household_id, discord_webhook_url) SELECT id, 'https://hooks.example/1' FROM households;
+		UPDATE tado_token SET refresh_token = 'r', state = 'linked'`); err != nil {
+		t.Fatalf("seeding at 0008: %v", err)
+	}
+}
+
+// dumpRows is every row of each table, as JSON.
+func dumpRows(t *testing.T, pool *pgxpool.Pool, tables ...string) string {
+	t.Helper()
+	var out strings.Builder
+	for _, table := range tables {
+		var rows *string
+		if err := pool.QueryRow(context.Background(), `SELECT jsonb_agg(to_jsonb(r) ORDER BY to_jsonb(r))::text FROM `+table+` r`).Scan(&rows); err != nil {
+			t.Fatalf("dumping %s: %v", table, err)
+		}
+		if rows == nil {
+			t.Fatalf("%s was not seeded", table)
+		}
+		fmt.Fprintf(&out, "%s%s\n", table, *rows)
+	}
+	return out.String()
+}
+
+func TestAccountsMigrationChangesNoExistingRow(t *testing.T) {
+	pool := openFreshDB(t)
+	seedAt0008(t, pool)
+	tables := []string{"households", "household_settings", "notification_targets", "species", "species_tasks", "plants",
+		"care_events", "care_tasks", "weather_daily", "room_climate_samples", "notifications", "tado_token"}
+	before := dumpRows(t, pool, tables...)
+	applyMigrationsThrough(t, pool, "0009_accounts.sql")
+	if after := dumpRows(t, pool, tables...); after != before {
+		t.Errorf("0009 changed existing rows\nbefore: %s\nafter:  %s", before, after)
+	}
+	for _, table := range []string{"users", "memberships", "invitations", "sessions", "sign_in_links"} {
+		var n int
+		if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM `+table).Scan(&n); err != nil || n != 0 {
+			t.Errorf("%s holds %d rows, %v; want none", table, n, err)
+		}
+	}
+}
+
+func TestSpeciesScopeMigrationKeepsEveryPlantOnItsSpecies(t *testing.T) {
+	pool := openFreshDB(t)
+	ctx := context.Background()
+	seedAt0008(t, pool)
+	applyMigrationsThrough(t, pool, "0009_accounts.sql")
+
+	untouched := []string{"care_events", "care_tasks", "households", "household_settings", "notification_targets",
+		"weather_daily", "room_climate_samples", "notifications", "tado_token"}
+	// Read through the slug before and the id after, the rest of each row must be the same.
+	joined := func(tasks, plants string) string {
+		t.Helper()
+		var out strings.Builder
+		for _, q := range []string{
+			`SELECT jsonb_agg((to_jsonb(s) - 'id' - 'household_id') ORDER BY s.slug)::text FROM species s`,
+			`SELECT jsonb_agg((to_jsonb(t) - 'species_id' - 'species_slug') || jsonb_build_object('of', s.slug) ORDER BY s.slug, t.slug)::text
+				FROM species_tasks t JOIN species s ON ` + tasks,
+			`SELECT jsonb_agg((to_jsonb(p) - 'species_id' - 'species_slug') || jsonb_build_object('of', s.slug) ORDER BY p.id)::text
+				FROM plants p JOIN species s ON ` + plants,
+		} {
+			var rows string
+			if err := pool.QueryRow(ctx, q).Scan(&rows); err != nil {
+				t.Fatalf("%s: %v", q, err)
+			}
+			out.WriteString(rows + "\n")
+		}
+		return out.String()
+	}
+	beforeRest, before := dumpRows(t, pool, untouched...), joined("s.slug = t.species_slug", "s.slug = p.species_slug")
+	applyMigrationsThrough(t, pool, "0010_species_scope.sql")
+	if after := joined("s.id = t.species_id", "s.id = p.species_id"); after != before {
+		t.Errorf("0010 lost or moved something\nbefore: %s\nafter:  %s", before, after)
+	}
+	if after := dumpRows(t, pool, untouched...); after != beforeRest {
+		t.Errorf("0010 changed other tables\nbefore: %s\nafter:  %s", beforeRest, after)
+	}
+	var private int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM species WHERE household_id IS NOT NULL`).Scan(&private); err != nil || private != 0 {
+		t.Errorf("%d species became private, %v; want all shared", private, err)
+	}
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	listed, err := NewPlantRepo(pool).List(ctx, home)
+	if err != nil || len(listed) != 3 {
+		t.Fatalf("List = %+v, %v; want the three plants", listed, err)
+	}
+	for _, p := range listed {
+		if want := map[string]string{"Hall": "monstera-deliciosa", "Study": "monstera-deliciosa", "Bed": "lavandula-angustifolia"}[p.Plant.Name]; p.Species.Slug != want {
+			t.Errorf("%s is now a %s, want %s", p.Plant.Name, p.Species.Slug, want)
+		}
+	}
+}
+
+// care_events is the table that cannot be rebuilt: this migration has no
+// business in it.
+func TestSpeciesScopeMigrationNamesNoCareTable(t *testing.T) {
+	body, err := migrationFS.ReadFile("migrations/0010_species_scope.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"care_events", "care_tasks"} {
+		if strings.Contains(string(body), table) {
+			t.Errorf("0010_species_scope.sql names %s", table)
+		}
 	}
 }

@@ -3,12 +3,12 @@ package web
 import (
 	"context"
 	"html/template"
-	"log/slog"
 	"net/http"
 
 	"github.com/BartolottiLuca/plantation/internal/care"
 	"github.com/BartolottiLuca/plantation/internal/climate"
 	"github.com/BartolottiLuca/plantation/internal/domain"
+	"github.com/BartolottiLuca/plantation/internal/limit"
 	"github.com/BartolottiLuca/plantation/internal/notify"
 	"github.com/BartolottiLuca/plantation/internal/species"
 	"github.com/BartolottiLuca/plantation/internal/store"
@@ -26,10 +26,14 @@ type PlantRepo interface {
 
 // SpeciesRepo is the catalog the UI reads and edits. *store.SpeciesRepo satisfies it.
 type SpeciesRepo interface {
-	List(ctx context.Context) ([]domain.Species, error)
-	Get(ctx context.Context, slug string) (domain.Species, error)
-	Create(ctx context.Context, s domain.Species) error
-	Update(ctx context.Context, s domain.Species) error
+	List(ctx context.Context, hh domain.HouseholdID) ([]domain.Species, error)
+	Get(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) (domain.Species, error)
+	FindBySlug(ctx context.Context, hh domain.HouseholdID, slug string) (domain.Species, error)
+	Create(ctx context.Context, hh domain.HouseholdID, s domain.Species) (domain.Species, error)
+	Update(ctx context.Context, hh domain.HouseholdID, s domain.Species) error
+	// The shared catalog is the operator's: only for an Actor who is.
+	CreateShared(ctx context.Context, s domain.Species) (domain.Species, error)
+	UpdateShared(ctx context.Context, s domain.Species) error
 }
 
 // CareEventRepo is the append-only care log. *store.CareEventRepo satisfies it.
@@ -58,7 +62,7 @@ type RoomLister interface {
 // EnvFunc builds the environment series for a plant. Nil means empty EnvSeries.
 type EnvFunc func(ctx context.Context, hh domain.Household, plant domain.Plant, species domain.Species) care.EnvSeries
 
-// SettingsRepo saves a household's settings; Server.Household reads them.
+// SettingsRepo saves a household's settings; Server.Actor reads them.
 // *store.HouseholdRepo satisfies it.
 type SettingsRepo interface {
 	UpdateSettings(ctx context.Context, hh domain.HouseholdID, settings domain.HouseholdSettings) error
@@ -85,9 +89,15 @@ var (
 
 // Server is the plant tracker UI. Health routes stay on RegisterHealth.
 type Server struct {
-	// Household resolves the household a request acts for, settings included
-	// (SPEC §17, §18). Every page shows dates in its timezone.
-	Household func(*http.Request) (domain.Household, error)
+	// Actor resolves who a request acts as, household settings included (SPEC
+	// §17, §18). Every page shows dates in the household's timezone.
+	Actor func(*http.Request) (Actor, error)
+
+	// Identity is nil while sign-in is off; Users and Members are used only while
+	// it is on.
+	Identity Identity
+	Users    Users
+	Members  Members
 
 	Plants  PlantRepo
 	Species SpeciesRepo
@@ -120,28 +130,38 @@ type Server struct {
 	pages      map[string]*template.Template
 	tadoFlows  *tadoFlows
 	drafts     *draftStore
-	draftLimit *draftLimits
+	draftLimit *limit.Limiter[domain.HouseholdID]
+
+	cookies     cookieJar
+	crossOrigin *http.CrossOriginProtection
 }
 
 // NewServer copies opts and parses embedded templates.
-// Clock and Household must be non-nil; cmd passes a wall clock and its resolver.
+// Clock and Actor must be non-nil; cmd passes a wall clock and its resolver.
 func NewServer(opts Server) *Server {
 	if opts.Clock == nil {
 		panic("web.NewServer: Clock is required")
 	}
-	if opts.Household == nil {
-		panic("web.NewServer: Household is required")
+	if opts.Actor == nil {
+		panic("web.NewServer: Actor is required")
 	}
 	s := opts
 	s.pages = parsePages()
 	s.tadoFlows = newTadoFlows()
 	s.drafts = newDraftStore()
-	s.draftLimit = newDraftLimits(draftsPerHour)
+	s.draftLimit = limit.PerHour[domain.HouseholdID](draftsPerHour)
+	s.cookies = newCookieJar(s.BaseURL)
+	s.crossOrigin = newCrossOrigin(s.BaseURL)
 	return &s
 }
 
+// Mux is the part of *http.ServeMux that Register uses.
+type Mux interface {
+	HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request))
+}
+
 // Register mounts UI routes only. cmd already calls RegisterHealth.
-func (s *Server) Register(mux *http.ServeMux) {
+func (s *Server) Register(mux Mux) {
 	mux.HandleFunc("GET /{$}", s.read(s.dashboard))
 	mux.HandleFunc("GET /plants", s.read(s.listPlants))
 	mux.HandleFunc("GET /plants/new", s.read(s.newPlantGET))
@@ -154,45 +174,19 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /plants/{id}/tasks/{slug}", s.write(s.updateTask))
 	mux.HandleFunc("POST /events/{id}/void", s.write(s.voidEvent))
 
-	mux.HandleFunc("GET /species", s.read(s.speciesList))
-	mux.HandleFunc("GET /species/new", s.read(s.newSpeciesGET))
-	mux.HandleFunc("POST /species/new", s.write(s.createSpeciesPOST))
-	mux.HandleFunc("POST /species/draft", s.write(s.draftPOST))
-	mux.HandleFunc("GET /drafts/{id}", s.read(s.draftGET))
-	mux.HandleFunc("GET /species/{slug}/edit", s.read(s.editSpeciesGET))
-	mux.HandleFunc("POST /species/{slug}/edit", s.write(s.editSpeciesPOST))
+	mux.HandleFunc("GET /species", s.readAs(s.speciesList))
+	mux.HandleFunc("GET /species/new", s.readAs(s.newSpeciesGET))
+	mux.HandleFunc("POST /species/new", s.writeAs(s.createSpeciesPOST))
+	mux.HandleFunc("POST /species/draft", s.writeAs(s.draftPOST))
+	mux.HandleFunc("GET /drafts/{id}", s.readAs(s.draftGET))
+	mux.HandleFunc("GET /species/{id}/edit", s.readAs(s.editSpeciesGET))
+	mux.HandleFunc("POST /species/{id}/edit", s.writeAs(s.editSpeciesPOST))
 	s.registerSettings(mux)
-	mux.Handle("GET /static/", noIndex(func(w http.ResponseWriter, r *http.Request) {
+	s.registerAccounts(mux)
+	mux.HandleFunc("GET /static/", s.guard(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		http.FileServer(http.FS(staticFS)).ServeHTTP(w, r)
 	}))
-}
-
-// scopedHandler is a route that acts for one household.
-type scopedHandler func(http.ResponseWriter, *http.Request, domain.Household)
-
-func (s *Server) read(next scopedHandler) http.HandlerFunc {
-	return s.scoped(false, next)
-}
-
-func (s *Server) write(next scopedHandler) http.HandlerFunc {
-	return s.scoped(true, next)
-}
-
-func (s *Server) scoped(requireWrite bool, next scopedHandler) http.HandlerFunc {
-	return noIndex(func(w http.ResponseWriter, r *http.Request) {
-		hh, err := s.Household(r)
-		if err != nil {
-			slog.Error("resolving household", "err", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		if requireWrite && s.WriteToken != "" && r.Header.Get("Authorization") != "Bearer "+s.WriteToken {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		next(w, r, hh)
-	})
 }
 
 func (s *Server) today(hh domain.Household) domain.Date {

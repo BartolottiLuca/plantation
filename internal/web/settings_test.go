@@ -454,7 +454,7 @@ func TestSettingsWriteTokenOnPOST(t *testing.T) {
 	db := newMem(clock)
 	db.addSpecies(fixtureSpecies())
 	s := NewServer(Server{
-		Household:  headerHousehold,
+		Actor:      headerActor,
 		Plants:     db,
 		Species:    memSpecies{db},
 		Events:     db,

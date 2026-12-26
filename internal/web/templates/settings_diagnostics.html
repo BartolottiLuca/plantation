@@ -1,7 +1,7 @@
 {{define "title"}}Diagnostics · Settings · Sillgrove{{end}}
 {{define "content"}}
 <h1>Diagnostics</h1>
-{{template "settings-links" "diagnostics"}}
+{{template "settings-links" .}}
 
 <section class="diag" aria-labelledby="diag-weather">
   <h2 id="diag-weather">Weather</h2>
@@ -67,6 +67,7 @@
   {{end}}
   <form class="plant-form" method="post" action="/settings/test-notification"
         hx-post="/settings/test-notification" hx-target="#test-notify-result" hx-swap="innerHTML">
+    {{template "household-field" .}}
     <button type="submit">Send test notification</button>
   </form>
   <div id="test-notify-result">{{template "test-notification-result" .Test}}</div>

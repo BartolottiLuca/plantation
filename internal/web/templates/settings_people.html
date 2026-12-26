@@ -1,0 +1,52 @@
+{{define "title"}}People · Settings · Sillgrove{{end}}
+{{define "content"}}
+<h1>People</h1>
+{{template "settings-links" .}}
+{{with .Notice}}<p class="warn" role="alert">{{.}}</p>{{end}}
+{{if .Invited}}<p class="ok" role="status">Invited. {{if .CanEmail}}We have emailed them, and they{{else}}Tell them: they{{end}} join by signing in with that address.</p>{{end}}
+
+<section aria-labelledby="members-heading">
+  <h2 id="members-heading">In {{.Household}}</h2>
+  <p class="meta">Everyone here can change everything in the household, and invite or remove others.</p>
+  {{range .Members}}
+  <article class="event">
+    <p><strong>{{.Email}}</strong><br><span class="meta">{{if .You}}You · {{end}}since {{.Since}}</span></p>
+    {{if gt (len $.Members) 1}}
+    <form method="post" action="/settings/people/{{.ID}}/remove"
+          hx-post="/settings/people/{{.ID}}/remove"
+          hx-confirm="{{if .You}}Leave {{$.Household}}?{{else}}Remove {{.Email}} from {{$.Household}}?{{end}}">
+      {{template "household-field" $}}
+      <button type="submit">{{if .You}}Leave{{else}}Remove{{end}}</button>
+    </form>
+    {{end}}
+  </article>
+  {{end}}
+</section>
+
+{{if .Invitations}}
+<section aria-labelledby="invited-heading">
+  <h2 id="invited-heading">Invited</h2>
+  {{range .Invitations}}
+  <article class="event">
+    <p><strong>{{.Email}}</strong><br><span class="meta">Until {{.Until}}</span></p>
+    <form method="post" action="/settings/people/invitations/{{.ID}}/delete">
+      {{template "household-field" $}}
+      <button type="submit">Withdraw</button>
+    </form>
+  </article>
+  {{end}}
+</section>
+{{end}}
+
+<section aria-labelledby="invite-heading">
+  <h2 id="invite-heading">Invite someone</h2>
+  <form class="plant-form" method="post" action="/settings/people/invite">
+    {{template "household-field" .}}
+    <label for="email">Their email
+      <input id="email" name="email" type="email" required maxlength="254" value="{{.Email}}" autocomplete="off">
+      {{with .Error}}<span class="error">{{.}}</span>{{else}}<span class="meta">They have 14 days to sign in with this address and accept. Inviting it again renews that.</span>{{end}}
+    </label>
+    <button type="submit">Invite</button>
+  </form>
+</section>
+{{end}}

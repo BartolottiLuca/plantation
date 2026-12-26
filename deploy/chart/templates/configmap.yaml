@@ -1,6 +1,7 @@
 {{/*
-Non-secret configuration only. The Discord webhook, write-token and OpenAI API
-key secrets are wired via secretKeyRef in the Deployment, never routed through here.
+Non-secret configuration only. The Discord webhook, the write token, the OpenAI API
+key, the Google client secret and the SMTP password are wired via secretKeyRef in the
+Deployment, never routed through here.
 */}}
 apiVersion: v1
 kind: ConfigMap
@@ -27,6 +28,24 @@ data:
   {{- end }}
   {{- if not (kindIs "invalid" .Values.config.longitude) }}
   PLANTATION_LONGITUDE: {{ .Values.config.longitude | quote }}
+  {{- end }}
+  PLANTATION_SIGN_IN_ENABLED: {{ .Values.signIn.enabled | quote }}
+  {{- if include "plantation.signIn" . }}
+  PLANTATION_OPERATOR_EMAIL: {{ .Values.signIn.operatorEmail | quote }}
+  PLANTATION_SIGN_UP_OPEN: {{ .Values.signIn.signUpOpen | quote }}
+  {{- with .Values.signIn.google.clientID }}
+  PLANTATION_GOOGLE_CLIENT_ID: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.signIn.smtp }}
+  {{- if .host }}
+  PLANTATION_SMTP_HOST: {{ .host | quote }}
+  PLANTATION_SMTP_PORT: {{ .port | quote }}
+  PLANTATION_SMTP_FROM: {{ .from | quote }}
+  {{- with .username }}
+  PLANTATION_SMTP_USERNAME: {{ . | quote }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
   {{- end }}
   {{- with .Values.openai.model }}
   PLANTATION_OPENAI_MODEL: {{ . | quote }}

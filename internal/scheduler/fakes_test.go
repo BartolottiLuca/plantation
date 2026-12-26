@@ -425,7 +425,6 @@ func testPlant(id uuid.UUID, watered time.Time) store.PlantWithSpecies {
 		Plant: domain.Plant{
 			ID:            id,
 			Name:          "Alice",
-			SpeciesSlug:   "test-shrub",
 			Location:      domain.Outdoor,
 			PotDiameterCM: 20,
 			FExposure:     1.0,

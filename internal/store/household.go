@@ -25,15 +25,12 @@ func NewHouseholdRepo(pool *pgxpool.Pool) *HouseholdRepo {
 // Create writes a household and its settings together, so none exists without them.
 func (r *HouseholdRepo) Create(ctx context.Context, name string, settings domain.HouseholdSettings) (domain.Household, error) {
 	var out domain.Household
-	err := r.inTx(ctx, func(tx pgx.Tx) error {
-		var id uuid.UUID
-		if err := tx.QueryRow(ctx, `INSERT INTO households (name) VALUES ($1) RETURNING id`, name).Scan(&id); err != nil {
+	err := asEveryone(ctx, r.pool, func(tx pgx.Tx) error {
+		id, err := insertHousehold(ctx, tx, name, settings)
+		if err != nil {
 			return err
 		}
-		if _, err := insertSettings(ctx, tx, domain.HouseholdID(id), settings); err != nil {
-			return err
-		}
-		got, err := scanHousehold(tx.QueryRow(ctx, householdSelect+` WHERE h.id = $1`, id))
+		got, err := scanHousehold(tx.QueryRow(ctx, householdSelect+` WHERE h.id = $1`, uuid.UUID(id)))
 		out = got
 		return err
 	})
@@ -45,8 +42,8 @@ func (r *HouseholdRepo) Create(ctx context.Context, name string, settings domain
 
 func (r *HouseholdRepo) Get(ctx context.Context, id domain.HouseholdID) (domain.Household, error) {
 	var out domain.Household
-	err := Retry(ctx, func(ctx context.Context) error {
-		got, err := scanHousehold(r.pool.QueryRow(ctx, householdSelect+` WHERE h.id = $1`, uuid.UUID(id)))
+	err := asHousehold(ctx, r.pool, id, func(tx pgx.Tx) error {
+		got, err := scanHousehold(tx.QueryRow(ctx, householdSelect+` WHERE h.id = $1`, uuid.UUID(id)))
 		if err != nil {
 			return fmt.Errorf("getting household %s: %w", id, mapNoRows(err))
 		}
@@ -64,8 +61,8 @@ func (r *HouseholdRepo) List(ctx context.Context) ([]domain.Household, error) {
 		out      []domain.Household
 		unusable []error
 	)
-	err := Retry(ctx, func(ctx context.Context) error {
-		rows, err := r.pool.Query(ctx, householdSelect+` ORDER BY h.created_at, h.id`)
+	err := asEveryone(ctx, r.pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, householdSelect+` ORDER BY h.created_at, h.id`)
 		if err != nil {
 			return fmt.Errorf("listing households: %w", err)
 		}
@@ -96,7 +93,7 @@ func (r *HouseholdRepo) List(ctx context.Context) ([]domain.Household, error) {
 
 // UpdateSettings replaces every setting of a household.
 func (r *HouseholdRepo) UpdateSettings(ctx context.Context, hh domain.HouseholdID, settings domain.HouseholdSettings) error {
-	err := r.inTx(ctx, func(tx pgx.Tx) error {
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
 		if err := checkZone(ctx, tx, settings.Zone); err != nil {
 			return err
 		}
@@ -124,8 +121,8 @@ func (r *HouseholdRepo) UpdateSettings(ctx context.Context, hh domain.HouseholdI
 // the seeds are still needed.
 func (r *HouseholdRepo) HasSettings(ctx context.Context, hh domain.HouseholdID) (bool, error) {
 	var ok bool
-	err := Retry(ctx, func(ctx context.Context) error {
-		return r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM household_settings WHERE household_id = $1)`,
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM household_settings WHERE household_id = $1)`,
 			uuid.UUID(hh)).Scan(&ok)
 	})
 	if err != nil {
@@ -139,7 +136,7 @@ func (r *HouseholdRepo) HasSettings(ctx context.Context, hh domain.HouseholdID) 
 // included: one removed on the settings page must not return at the next boot.
 func (r *HouseholdRepo) ImportSettings(ctx context.Context, hh domain.HouseholdID, settings domain.HouseholdSettings, webhook string) (bool, error) {
 	var imported bool
-	err := r.inTx(ctx, func(tx pgx.Tx) error {
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
 		var err error
 		imported, err = insertSettings(ctx, tx, hh, settings)
 		if err != nil || !imported || webhook == "" {
@@ -153,10 +150,13 @@ func (r *HouseholdRepo) ImportSettings(ctx context.Context, hh domain.HouseholdI
 	return imported, nil
 }
 
-func (r *HouseholdRepo) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
-	return Retry(ctx, func(ctx context.Context) error {
-		return pgx.BeginFunc(ctx, r.pool, fn)
-	})
+func insertHousehold(ctx context.Context, tx pgx.Tx, name string, settings domain.HouseholdSettings) (domain.HouseholdID, error) {
+	var id uuid.UUID
+	if err := tx.QueryRow(ctx, `INSERT INTO households (name) VALUES ($1) RETURNING id`, name).Scan(&id); err != nil {
+		return domain.HouseholdID{}, err
+	}
+	_, err := insertSettings(ctx, tx, domain.HouseholdID(id), settings)
+	return domain.HouseholdID(id), err
 }
 
 func insertSettings(ctx context.Context, tx pgx.Tx, hh domain.HouseholdID, s domain.HouseholdSettings) (bool, error) {

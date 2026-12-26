@@ -35,7 +35,8 @@ logging library, no assertion library.
 - Wrap errors with context: `fmt.Errorf("fetching rooms: %w", err)`. Expected degraded
   states (stale weather, unlinked Tado) are typed data on the result, not errors.
 - `log/slog` with the JSON handler, `snake_case` keys. **Never log** the Discord webhook
-  URL, Tado tokens, the OpenAI API key, or coordinates.
+  URL, Tado tokens, the OpenAI API key, the Google client secret, the SMTP password, a
+  session token or sign-in link, an email address, or coordinates.
 - Anything that reads the clock takes a `Clock`. No `time.Now()` outside `cmd`.
 
 ## Comments
@@ -63,15 +64,18 @@ fDry = clamp(fDry, 0.5, 2.0)
 - HTTP clients are tested against `httptest` with recorded fixtures in `testdata/`. Record
   a real response once, strip anything identifying, commit it.
 - Integration tests needing Postgres read `PLANTATION_TEST_DSN` and `t.Skip` when unset.
-  Point it at a database whose name ends in `_test`: the store tests truncate every
-  table and fail on any other name.
+  Point it at a database whose name ends in `_test`, as a role that may create databases
+  and roles: the tests make their own database beside it, owned by an ordinary role,
+  because row-level security (SPEC §17) does not bind a superuser.
 - Do not test getters. Do test every branch of the care engine — that is where wrong
   answers are plausible enough to survive review.
 
 ## Adding a species
 
 Species are rows in the `species` table; there is no file to edit, nothing is loaded at
-boot and nothing is seeded — a fresh database starts with an empty catalog.
+boot and nothing is seeded — a fresh database starts with an empty catalog. What the
+operator adds is shared with every household; what anyone else adds is private to theirs
+(SPEC §17).
 
 1. In the app: add a plant, choose "not in the list?", and describe it. Where an OpenAI
    API key is configured, the app first offers any species the name already matches, then
@@ -87,15 +91,16 @@ boot and nothing is seeded — a fresh database starts with an empty catalog.
    physics produces — that last check is a genuine sanity test on the entry, not a
    formality. A drafted species gets its base interval computed from the model.
 
-The slug is the scientific name in kebab-case (`monstera-deliciosa`) and is a permanent
-identity — renaming it orphans every plant referencing it.
+The slug is the scientific name in kebab-case (`monstera-deliciosa`) and cannot be changed
+after saving. Plants reference the species' id, not its slug.
 
 Never delete a species that plants reference. Set `retired: true`.
 
 ## Never commit
 
-The Discord webhook URL, Tado tokens, the OpenAI API key, or Docker Hub credentials
-(the key reaches the cluster as a SealedSecret in the overlay, never in this repo). Cluster Helm
+The Discord webhook URL, Tado tokens, the OpenAI API key, the Google client secret, the SMTP
+password, anyone's email address, or Docker Hub credentials
+(the keys reach the cluster as SealedSecrets in the overlay, never in this repo). Cluster Helm
 overlays may include timezone, hostname, and coordinates; the plantation chart
 itself only holds placeholders.
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -19,13 +20,7 @@ func NewClimateRepo(pool *pgxpool.Pool) *ClimateRepo {
 }
 
 func (r *ClimateRepo) AddSamples(ctx context.Context, hh domain.HouseholdID, samples []ClimateSample) error {
-	return Retry(ctx, func(ctx context.Context) error {
-		tx, err := r.pool.Begin(ctx)
-		if err != nil {
-			return fmt.Errorf("adding climate samples: %w", err)
-		}
-		defer func() { _ = tx.Rollback(ctx) }()
-
+	return asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
 		const q = `
 			INSERT INTO room_climate_samples (household_id, tado_room_id, observed_at, temp_c, humidity_pct)
 			VALUES ($1, $2, $3, $4, $5)
@@ -36,9 +31,6 @@ func (r *ClimateRepo) AddSamples(ctx context.Context, hh domain.HouseholdID, sam
 				return fmt.Errorf("adding climate samples: %w", err)
 			}
 		}
-		if err := tx.Commit(ctx); err != nil {
-			return fmt.Errorf("adding climate samples: %w", err)
-		}
 		return nil
 	})
 }
@@ -46,8 +38,8 @@ func (r *ClimateRepo) AddSamples(ctx context.Context, hh domain.HouseholdID, sam
 // DailyMeans groups samples by civil day in zone, the household's timezone.
 func (r *ClimateRepo) DailyMeans(ctx context.Context, hh domain.HouseholdID, roomID string, zone *time.Location, from, to domain.Date) ([]ClimateDailyMean, error) {
 	var out []ClimateDailyMean
-	err := Retry(ctx, func(ctx context.Context) error {
-		rows, err := r.pool.Query(ctx, `
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
 			SELECT (observed_at AT TIME ZONE $5)::date AS day,
 				avg(temp_c), avg(humidity_pct)
 			FROM room_climate_samples
@@ -90,8 +82,8 @@ func (r *ClimateRepo) DailyMeans(ctx context.Context, hh domain.HouseholdID, roo
 
 func (r *ClimateRepo) LatestSample(ctx context.Context, hh domain.HouseholdID, roomID string) (ClimateSample, error) {
 	var s ClimateSample
-	err := Retry(ctx, func(ctx context.Context) error {
-		err := r.pool.QueryRow(ctx, `
+	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		err := tx.QueryRow(ctx, `
 			SELECT tado_room_id, observed_at, temp_c, humidity_pct
 			FROM room_climate_samples
 			WHERE household_id = $1 AND tado_room_id = $2

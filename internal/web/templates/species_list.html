@@ -7,10 +7,11 @@
 <ul class="plant-list">
   {{range .Species}}
   <li>
-    <a href="/species/{{.Slug}}/edit">
+    <a href="/species/{{.ID}}/edit">
       <strong>{{.CommonName}}</strong>
       <span class="meta">{{.Scientific}}</span>
       <span class="meta">{{.Origin}} · {{.Tasks}} care {{if eq .Tasks 1}}task{{else}}tasks{{end}}</span>
+      {{if .Own}}<span class="meta">Only in your household</span>{{end}}
       {{if .Retired}}<span class="warn">Retired</span>{{end}}
     </a>
   </li>

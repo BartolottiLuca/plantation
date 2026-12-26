@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"os/signal"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/BartolottiLuca/plantation/internal/climate/tado"
 	"github.com/BartolottiLuca/plantation/internal/config"
 	"github.com/BartolottiLuca/plantation/internal/domain"
+	"github.com/BartolottiLuca/plantation/internal/identity"
 	"github.com/BartolottiLuca/plantation/internal/notify"
 	"github.com/BartolottiLuca/plantation/internal/scheduler"
 	"github.com/BartolottiLuca/plantation/internal/species"
@@ -73,7 +76,7 @@ func main() {
 func run(args []string) int {
 	if len(args) < 1 {
 		fmt.Fprintln(os.Stderr, "usage: plantation <command>")
-		fmt.Fprintln(os.Stderr, "commands: serve, backfill-weather, send-test-digest")
+		fmt.Fprintln(os.Stderr, "commands: serve, backfill-weather, send-test-digest, sign-in-link")
 		return 2
 	}
 	switch args[0] {
@@ -83,6 +86,8 @@ func run(args []string) int {
 		return backfillWeather(args[1:])
 	case "send-test-digest":
 		return sendTestDigest(args[1:])
+	case "sign-in-link":
+		return signInLink(args[1:], os.Stdout)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n", args[0])
 		return 2
@@ -108,6 +113,7 @@ func serve() int {
 
 	mux := http.NewServeMux()
 	db := &dbGate{}
+	var accounts atomic.Pointer[identity.Service]
 	web.RegisterHealth(mux, db.ping)
 
 	srv := &http.Server{
@@ -141,10 +147,17 @@ func serve() int {
 			pool.Close()
 			return
 		}
+		if err := prepareAccounts(ctx, pool, cfg.SignIn, log); err != nil {
+			log.Error("preparing accounts", "err", err)
+			pool.Close()
+			return
+		}
+		people := newIdentity(pool, cfg, wallClock{})
+		accounts.Store(people)
 
 		// Mount UI and start the scheduler before flipping /readyz so a
 		// ready pod already has routes and the tick is running.
-		loop, ui := newRuntime(pool, cfg, wallClock{}, weather.NewClient(), log)
+		loop, ui := newRuntime(pool, cfg, people, wallClock{}, weather.NewClient(), log)
 		ui.Register(mux)
 		go loop.Run(ctx)
 		db.set(pool)
@@ -158,6 +171,10 @@ func serve() int {
 		"weather_enabled", cfg.WeatherEnabled,
 		"tado_enabled", cfg.TadoEnabled,
 		"discord_enabled", cfg.DiscordEnabled,
+		"sign_in_enabled", cfg.SignIn.Enabled,
+		"sign_in_by_email", cfg.SignIn.Enabled && cfg.SignIn.SMTP.Host != "",
+		"sign_in_by_google", cfg.SignIn.Enabled && cfg.SignIn.GoogleClientID != "",
+		"sign_up_open", cfg.SignIn.Enabled && cfg.SignIn.SignUpOpen,
 	)
 
 	select {
@@ -175,6 +192,9 @@ func serve() int {
 		log.Error("shutdown", "err", err)
 		return 1
 	}
+	if people := accounts.Load(); people != nil {
+		waitUntil(shutdownCtx, people.Wait)
+	}
 	if p := db.get(); p != nil {
 		p.Close()
 	}
@@ -182,9 +202,48 @@ func serve() int {
 	return 0
 }
 
+// waitUntil returns when wait does, or when ctx ends first.
+func waitUntil(ctx context.Context, wait func()) {
+	done := make(chan struct{})
+	go func() {
+		wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+// newIdentity returns nil while sign-in is off.
+func newIdentity(pool *pgxpool.Pool, cfg config.Config, clk care.Clock) *identity.Service {
+	in := cfg.SignIn
+	if !in.Enabled {
+		return nil
+	}
+	opts := identity.Options{
+		Users:      store.NewUserRepo(pool),
+		Sessions:   store.NewSessionRepo(pool),
+		Clock:      clk,
+		BaseURL:    cfg.BaseURL,
+		Operator:   in.Operator,
+		SignUpOpen: in.SignUpOpen,
+	}
+	if m := in.SMTP; m.Host != "" {
+		opts.Mailer = &identity.SMTPMailer{
+			Host: m.Host, Port: m.Port, Username: m.Username, Password: m.Password, From: m.From, Clock: clk,
+		}
+	}
+	if in.GoogleClientID != "" {
+		opts.Google = &identity.Google{ClientID: in.GoogleClientID, ClientSecret: in.GoogleClientSecret}
+	}
+	return identity.New(opts)
+}
+
 // newRuntime wires the scheduler and the UI and starts neither. The clock and
-// the weather provider are arguments so a test can run the real thing.
-func newRuntime(pool *pgxpool.Pool, cfg config.Config, clk care.Clock, forecast weather.WeatherProvider, log *slog.Logger) (*scheduler.Loop, *web.Server) {
+// the weather provider are arguments so a test can run the real thing. people is
+// nil while sign-in is off.
+func newRuntime(pool *pgxpool.Pool, cfg config.Config, people *identity.Service, clk care.Clock, forecast weather.WeatherProvider, log *slog.Logger) (*scheduler.Loop, *web.Server) {
 	householdRepo := store.NewHouseholdRepo(pool)
 	targetRepo := store.NewNotificationTargetRepo(pool)
 	plantRepo := store.NewPlantRepo(pool)
@@ -251,7 +310,7 @@ func newRuntime(pool *pgxpool.Pool, cfg config.Config, clk care.Clock, forecast 
 	}
 	log.Info("species drafting", "enabled", cfg.OpenAIAPIKey != "")
 
-	ui := web.NewServer(web.Server{
+	ui := web.Server{
 		Drafter:    drafter,
 		Plants:     plantRepo,
 		Species:    store.NewSpeciesRepo(pool),
@@ -269,9 +328,13 @@ func newRuntime(pool *pgxpool.Pool, cfg config.Config, clk care.Clock, forecast 
 		WeatherAge: webWeatherAge(weatherRepo),
 		Weather:    weatherSeries(weatherSvc),
 		Scheduler:  loop,
-		Household:  defaultHousehold(householdRepo),
-	})
-	return loop, ui
+		Actor:      web.EveryoneIsTheOperator(householdRepo, domain.DefaultHouseholdID),
+	}
+	if people != nil {
+		ui.Identity, ui.Users, ui.Members = people, store.NewUserRepo(pool), store.NewMemberRepo(pool)
+		ui.Actor = web.WhoeverIsSignedIn(people, householdRepo, cfg.BaseURL)
+	}
+	return loop, web.NewServer(ui)
 }
 
 // prepareDatabase migrates, then gives the default household its first settings
@@ -316,11 +379,23 @@ func prepareDatabase(ctx context.Context, pool *pgxpool.Pool, seeds config.Seeds
 	return nil
 }
 
-// Sign-in (ROADMAP phase 3) replaces this resolver and nothing else (SPEC §17).
-func defaultHousehold(households *store.HouseholdRepo) func(*http.Request) (domain.Household, error) {
-	return func(r *http.Request) (domain.Household, error) {
-		return households.Get(r.Context(), domain.DefaultHouseholdID)
+// prepareAccounts makes the operator a member of the default household at every
+// boot with sign-in on, so that correcting a mistyped address is enough to get
+// in (SPEC §19).
+func prepareAccounts(ctx context.Context, pool *pgxpool.Pool, in config.SignIn, log *slog.Logger) error {
+	bound, err := store.RowSecurityInForce(ctx, pool)
+	if err != nil {
+		return err
 	}
+	log.Info("row-level security", "in_force", bound)
+	if !in.Enabled {
+		return nil
+	}
+	if !bound {
+		log.Warn("the database role sees every household whatever the policies say: connect as one that is not a superuser")
+	}
+	_, err = store.NewUserRepo(pool).EnsureMember(ctx, in.Operator, domain.DefaultHouseholdID)
+	return err
 }
 
 func weatherSource(svc *weather.Service) scheduler.WeatherSource {
@@ -534,4 +609,57 @@ func parseHouseholdArg(args []string) (domain.HouseholdID, bool) {
 		fmt.Fprintln(os.Stderr, "usage: plantation send-test-digest [household-id]")
 		return domain.HouseholdID{}, false
 	}
+}
+
+// signInLink prints a link that signs somebody in, and nothing else, on stdout.
+// It is the way in when neither Google nor the mail server works (SPEC §19).
+func signInLink(args []string, stdout io.Writer) int {
+	if len(args) > 1 {
+		fmt.Fprintln(os.Stderr, "usage: plantation sign-in-link [email]")
+		return 2
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "config: %v\n", err)
+		return 1
+	}
+	if !cfg.SignIn.Enabled {
+		fmt.Fprintln(os.Stderr, "sign-in-link: sign-in is off (PLANTATION_SIGN_IN_ENABLED=false)")
+		return 1
+	}
+	address := cfg.SignIn.Operator
+	if len(args) == 1 {
+		address = args[0]
+	}
+
+	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	pool, err := store.Open(ctx, cfg.DatabaseURL, log)
+	if err != nil {
+		log.Error("database open", "err", err)
+		return 1
+	}
+	defer pool.Close()
+	if err := prepareDatabase(ctx, pool, cfg.Seeds, log); err != nil {
+		log.Error("preparing database", "err", err)
+		return 1
+	}
+
+	link, err := newIdentity(pool, cfg, wallClock{}).MintLink(ctx, address)
+	switch {
+	case errors.Is(err, identity.ErrBadEmail):
+		fmt.Fprintln(os.Stderr, "sign-in-link: that is not an email address")
+		return 2
+	case errors.Is(err, identity.ErrNotAllowed):
+		fmt.Fprintln(os.Stderr, "sign-in-link: that address has no account and no open invitation, so the link would not work")
+		return 1
+	case err != nil:
+		log.Error("making a sign-in link", "err", err)
+		return 1
+	}
+	_, _ = fmt.Fprintln(stdout, link)
+	return 0
 }

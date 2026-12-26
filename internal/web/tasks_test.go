@@ -70,7 +70,7 @@ func thirstyPlant(t *testing.T, db *memDB) domain.Plant {
 	t.Helper()
 	acquired := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	return mustCreate(t, db, domain.Plant{
-		Name: "Overdue Monstera", SpeciesSlug: "monstera-deliciosa", Location: domain.Indoor,
+		Name: "Overdue Monstera", SpeciesID: speciesID("monstera-deliciosa"), Location: domain.Indoor,
 		PotDiameterCM: 18, FExposure: 1, Active: true, AcquiredAt: &acquired,
 	})
 }
@@ -238,7 +238,7 @@ func TestDashboardQueryCountIsFlatInPlantCount(t *testing.T) {
 	acquired := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < 12; i++ {
 		mustCreate(t, db, domain.Plant{
-			Name: "Plant " + strconv.Itoa(i), SpeciesSlug: "monstera-deliciosa",
+			Name: "Plant " + strconv.Itoa(i), SpeciesID: speciesID("monstera-deliciosa"),
 			Location: domain.Indoor, PotDiameterCM: 18, FExposure: 1,
 			Active: true, AcquiredAt: &acquired,
 		})
@@ -281,7 +281,7 @@ func lavenderTwoPruneTasks() domain.Species {
 func TestTwoTasksOfOneKindRenderDistinctlyEverywhere(t *testing.T) {
 	_, db, mux := testUI(t, func(db *memDB, _ *Server) { db.addSpecies(lavenderTwoPruneTasks()) })
 	p := mustCreate(t, db, domain.Plant{
-		Name: "Bed Lavender", SpeciesSlug: "lavandula-angustifolia", Location: domain.Outdoor,
+		Name: "Bed Lavender", SpeciesID: speciesID("lavandula-angustifolia"), Location: domain.Outdoor,
 		InGround: true, FExposure: 1, FRain: 0.9, Active: true,
 	})
 

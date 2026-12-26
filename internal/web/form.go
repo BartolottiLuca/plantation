@@ -13,13 +13,14 @@ import (
 	"github.com/BartolottiLuca/plantation/internal/climate"
 	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/BartolottiLuca/plantation/internal/store"
+	"github.com/google/uuid"
 )
 
 const roomListTimeout = 3 * time.Second
 
 type plantForm struct {
 	Name          string
-	SpeciesSlug   string
+	SpeciesID     string
 	Location      string
 	Place         string
 	TadoRoomID    string
@@ -55,7 +56,7 @@ func blankForm(today domain.Date) plantForm {
 func formFromPlant(p domain.Plant) plantForm {
 	f := plantForm{
 		Name:          p.Name,
-		SpeciesSlug:   p.SpeciesSlug,
+		SpeciesID:     p.SpeciesID.String(),
 		Location:      string(p.Location),
 		Place:         p.Place,
 		Container:     "pot",
@@ -96,7 +97,7 @@ func formFromPlant(p domain.Plant) plantForm {
 func parsePlantForm(r *http.Request) plantForm {
 	return plantForm{
 		Name:          strings.TrimSpace(r.FormValue("name")),
-		SpeciesSlug:   strings.TrimSpace(r.FormValue("species_slug")),
+		SpeciesID:     strings.TrimSpace(r.FormValue("species_id")),
 		Location:      strings.TrimSpace(r.FormValue("location")),
 		Place:         strings.TrimSpace(r.FormValue("place")),
 		TadoRoomID:    strings.TrimSpace(r.FormValue("tado_room_id")),
@@ -253,22 +254,31 @@ func optionalInt(s string, lo, hi int, field string, errs map[string]string) *in
 	return &n
 }
 
-func (s *Server) checkSpecies(ctx context.Context, f *plantForm, create bool, previousSlug string) error {
-	if f.SpeciesSlug == "" {
-		f.Errors["species_slug"] = "Species is required"
+// chooseSpecies puts the form's species on p. A species the household cannot see
+// is unknown to it.
+func (s *Server) chooseSpecies(ctx context.Context, hh domain.Household, f *plantForm, p *domain.Plant) error {
+	if f.SpeciesID == "" {
+		f.Errors["species_id"] = "Species is required"
 		return nil
 	}
-	sp, err := s.Species.Get(ctx, f.SpeciesSlug)
+	id, err := uuid.Parse(f.SpeciesID)
+	if err != nil {
+		f.Errors["species_id"] = "Unknown species"
+		return nil
+	}
+	sp, err := s.Species.Get(ctx, hh.ID, id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			f.Errors["species_slug"] = "Unknown species"
+			f.Errors["species_id"] = "Unknown species"
 			return nil
 		}
 		return fmt.Errorf("getting species: %w", err)
 	}
-	if sp.Retired && (create || f.SpeciesSlug != previousSlug) {
-		f.Errors["species_slug"] = "That species is retired"
+	if sp.Retired && sp.ID != p.SpeciesID {
+		f.Errors["species_id"] = "That species is retired"
+		return nil
 	}
+	p.SpeciesID = sp.ID
 	return nil
 }
 
@@ -288,14 +298,14 @@ func (f plantForm) advancedOpen() bool {
 	return false
 }
 
-func (s *Server) pickerSpecies(ctx context.Context, keepSlug string) ([]domain.Species, error) {
-	all, err := s.Species.List(ctx)
+func (s *Server) pickerSpecies(ctx context.Context, hh domain.Household, keep string) ([]domain.Species, error) {
+	all, err := s.Species.List(ctx, hh.ID)
 	if err != nil {
 		return nil, fmt.Errorf("listing species: %w", err)
 	}
 	out := make([]domain.Species, 0, len(all))
 	for _, sp := range all {
-		if !sp.Retired || sp.Slug == keepSlug {
+		if !sp.Retired || sp.ID.String() == keep {
 			out = append(out, sp)
 		}
 	}

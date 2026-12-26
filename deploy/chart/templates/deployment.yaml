@@ -10,6 +10,7 @@
 {{- if and (not .Values.postgresql.enabled) (eq .Values.externalDatabase.existingSecretName "") }}
 {{- fail "postgresql.enabled is false but externalDatabase.existingSecretName is unset — set it to a Secret containing PLANTATION_DATABASE_URL." }}
 {{- end }}
+{{- include "plantation.checkSignIn" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -30,10 +31,13 @@ spec:
     metadata:
       labels:
         {{- include "plantation.labels" . | nindent 8 }}
-      {{- with .Values.podAnnotations }}
       annotations:
+        # The pod reads the ConfigMap only when it starts, so a changed value has to
+        # start a new one: otherwise sign-in would look switched on and be off.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -102,6 +106,26 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.openai.existingSecretName }}
                   key: {{ .Values.openai.existingSecretKey }}
+            {{- end }}
+            {{- if include "plantation.signIn" . }}
+            {{- with .Values.signIn.google }}
+            {{- if .existingSecretName }}
+            - name: PLANTATION_GOOGLE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .existingSecretName }}
+                  key: {{ .existingSecretKey }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.signIn.smtp }}
+            {{- if .existingSecretName }}
+            - name: PLANTATION_SMTP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .existingSecretName }}
+                  key: {{ .existingSecretKey }}
+            {{- end }}
+            {{- end }}
             {{- end }}
           livenessProbe:
             # /healthz must never touch the database — see internal/web/health.go.
