@@ -570,6 +570,7 @@ func parseOneRoom(log *slog.Logger, item any, observedAt time.Time) (climate.Roo
 	}
 
 	temp, hasTemp := lookupFloat(m,
+		[]string{"sensorDataPoints", "insideTemperature", "value"},
 		[]string{"sensor", "temperature", "celsius"},
 		[]string{"sensor", "temperature", "value"},
 		[]string{"temperature", "celsius"},
@@ -581,6 +582,7 @@ func parseOneRoom(log *slog.Logger, item any, observedAt time.Time) (climate.Roo
 		[]string{"temperature"},
 	)
 	hum, hasHum := lookupFloat(m,
+		[]string{"sensorDataPoints", "humidity", "percentage"},
 		[]string{"sensor", "humidity", "percentage"},
 		[]string{"sensor", "humidity", "value"},
 		[]string{"humidity", "percentage"},
