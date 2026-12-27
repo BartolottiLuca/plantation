@@ -210,7 +210,7 @@ func TestSettingsTadoLinkedShowsHomeAndRooms(t *testing.T) {
 			AccessExpiresAt:   testNow.Add(8 * time.Minute),
 			RefreshObtainedAt: testNow.Add(-2 * time.Hour),
 		}}
-		s.Rooms = roomsByHousehold{hhA: {
+		s.TadoRooms = roomsByHousehold{hhA: {
 			{RoomID: "r1", Name: "Kitchen"},
 			{RoomID: "r2", Name: "Studio"},
 		}}
@@ -307,7 +307,7 @@ func TestSettingsTadoPOSTThenLinked(t *testing.T) {
 				}
 			},
 		}
-		s.Rooms = roomsByHousehold{hhA: {{RoomID: "r1", Name: "Conservatory"}}}
+		s.TadoRooms = roomsByHousehold{hhA: {{RoomID: "r1", Name: "Conservatory"}}}
 	})
 	post := doPOST(t, mux, "/settings/tado", nil)
 	assertStatus(t, post, http.StatusOK)
@@ -456,6 +456,9 @@ func TestSettingsWriteTokenOnPOST(t *testing.T) {
 	s := NewServer(Server{
 		Actor:      headerActor,
 		Plants:     db,
+		Rooms:      newMemRooms(),
+		Climate:    newMemRooms(),
+		Tokens:     &memTokens{},
 		Species:    memSpecies{db},
 		Events:     db,
 		Clock:      clock,

@@ -45,9 +45,10 @@ func TestPurgeOlderThanRemovesTelemetryKeepsCareEvents(t *testing.T) {
 
 	oldSample := time.Date(2026, time.August, 18, 12, 0, 0, 0, time.UTC)
 	keepSample := time.Date(2026, time.August, 20, 12, 0, 0, 0, time.UTC)
-	if err := climate.AddSamples(ctx, home, []ClimateSample{
-		{RoomID: "living", ObservedAt: oldSample, TempC: 21, HumidityPct: 50},
-		{RoomID: "living", ObservedAt: keepSample, TempC: 22, HumidityPct: 51},
+	living := mustRoom(t, pool, home, "Living room")
+	if _, err := climate.AddSamples(ctx, home, []ClimateSample{
+		{RoomID: living, ObservedAt: oldSample, TempC: 21, HumidityPct: 50},
+		{RoomID: living, ObservedAt: keepSample, TempC: 22, HumidityPct: 51},
 	}); err != nil {
 		t.Fatalf("AddSamples: %v", err)
 	}

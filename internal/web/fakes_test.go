@@ -1,11 +1,15 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/BartolottiLuca/plantation/internal/care"
@@ -20,10 +24,10 @@ var (
 	hhB = domain.HouseholdID(uuid.MustParse("bbbbbbbb-0000-4000-8000-00000000000b"))
 )
 
-const householdHeader = "X-Test-Household"
+const actAsHeader = "X-Test-Household"
 
 func headerHouseholdID(r *http.Request) (domain.HouseholdID, error) {
-	v := r.Header.Get(householdHeader)
+	v := r.Header.Get(actAsHeader)
 	if v == "" {
 		return hhA, nil
 	}
@@ -79,7 +83,7 @@ func (m memTargets) ClearWebhook(_ context.Context, hh domain.HouseholdID) error
 }
 
 func as(hh domain.HouseholdID) http.Header {
-	return http.Header{householdHeader: {hh.String()}}
+	return http.Header{actAsHeader: {hh.String()}}
 }
 
 // memDB scopes like internal/store: another household's rows are ErrNotFound
@@ -310,6 +314,9 @@ func (m *memDB) Add(_ context.Context, hh domain.HouseholdID, e domain.CareEvent
 	}
 	m.nextEv++
 	e.ID = m.nextEv
+	if e.UID == uuid.Nil {
+		e.UID = uuid.New()
+	}
 	m.events = append(m.events, e)
 	return e, nil
 }
@@ -366,26 +373,57 @@ func (m *memDB) LatestByKind(_ context.Context, hh domain.HouseholdID, plantID u
 	return out, nil
 }
 
-func (m *memDB) SinceDate(_ context.Context, hh domain.HouseholdID, plantID uuid.UUID, kind domain.TaskKind, from domain.Date) ([]domain.CareEvent, error) {
+func (m *memDB) History(_ context.Context, hh domain.HouseholdID, plantID uuid.UUID) ([]domain.CareEvent, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.ownsLocked(hh, plantID) {
 		return nil, nil
 	}
-	start := time.Date(from.Year, from.Month, from.Day, 0, 0, 0, 0, time.UTC)
 	var out []domain.CareEvent
 	for _, e := range m.events {
-		if e.PlantID == plantID && e.Kind == kind && !e.DoneAt.Before(start) {
+		if e.PlantID == plantID && e.VoidedAt == nil {
 			out = append(out, e)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].DoneAt.Equal(out[j].DoneAt) {
-			return out[i].DoneAt.Before(out[j].DoneAt)
+			return out[i].DoneAt.After(out[j].DoneAt)
 		}
-		return out[i].ID < out[j].ID
+		return out[i].ID > out[j].ID
 	})
 	return out, nil
+}
+
+func (m *memDB) AddOnce(ctx context.Context, hh domain.HouseholdID, e domain.CareEvent) (domain.CareEvent, bool, error) {
+	if !m.owns(hh, e.PlantID) {
+		return domain.CareEvent{}, false, store.ErrNotFound
+	}
+	for _, old := range m.eventsOf(e.PlantID) {
+		if old.UID != e.UID {
+			continue
+		}
+		if old.Kind != e.Kind || *old.TaskSlug != *e.TaskSlug {
+			return domain.CareEvent{}, false, store.ErrConflict
+		}
+		return old, false, nil
+	}
+	e, err := m.Add(ctx, hh, e)
+	return e, true, err
+}
+
+func (m *memDB) VoidUID(_ context.Context, hh domain.HouseholdID, plantID, uid uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, e := range m.events {
+		if e.PlantID == plantID && e.UID == uid && m.ownsLocked(hh, plantID) {
+			if e.VoidedAt == nil {
+				now := m.clock.Now()
+				m.events[i].VoidedAt = &now
+			}
+			return nil
+		}
+	}
+	return store.ErrNotFound
 }
 
 func (m *memDB) LatestByKindForPlants(ctx context.Context, hh domain.HouseholdID, plantIDs []uuid.UUID) (map[uuid.UUID][]domain.CareEvent, error) {
@@ -418,4 +456,186 @@ type roomsByHousehold map[domain.HouseholdID][]climate.RoomClimate
 
 func (r roomsByHousehold) Rooms(_ context.Context, hh domain.HouseholdID) ([]climate.RoomClimate, error) {
 	return r[hh], nil
+}
+
+// memRooms is both the rooms and what they have measured.
+type memRooms struct {
+	mu      sync.Mutex
+	rooms   map[domain.HouseholdID][]domain.Room
+	samples map[uuid.UUID][]store.ClimateSample
+}
+
+func newMemRooms() *memRooms {
+	return &memRooms{rooms: map[domain.HouseholdID][]domain.Room{}, samples: map[uuid.UUID][]store.ClimateSample{}}
+}
+
+// add puts a posted room in hh, or a Tado one when it has a Tado id.
+func (m *memRooms) add(hh domain.HouseholdID, name, tadoID string) domain.Room {
+	r := domain.Room{Name: name, Source: domain.RoomPosted, TadoRoomID: tadoID}
+	if tadoID != "" {
+		r.Source = domain.RoomTado
+	}
+	r, _ = m.Create(context.Background(), hh, r)
+	return r
+}
+
+func (m *memRooms) List(_ context.Context, hh domain.HouseholdID) ([]domain.Room, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.rooms[hh]), nil
+}
+
+func (m *memRooms) at(hh domain.HouseholdID, id uuid.UUID) int {
+	return slices.IndexFunc(m.rooms[hh], func(r domain.Room) bool { return r.ID == id })
+}
+
+func (m *memRooms) Get(_ context.Context, hh domain.HouseholdID, id uuid.UUID) (domain.Room, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := m.at(hh, id)
+	if i < 0 {
+		return domain.Room{}, store.ErrNotFound
+	}
+	return m.rooms[hh][i], nil
+}
+
+func (m *memRooms) Create(_ context.Context, hh domain.HouseholdID, r domain.Room) (domain.Room, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, old := range m.rooms[hh] {
+		if old.Name == r.Name || (r.TadoRoomID != "" && old.TadoRoomID == r.TadoRoomID) {
+			return domain.Room{}, store.ErrConflict
+		}
+	}
+	if len(m.rooms[hh]) == 50 {
+		return domain.Room{}, store.ErrTooMany
+	}
+	r.ID = uuid.New()
+	m.rooms[hh] = append(m.rooms[hh], r)
+	return r, nil
+}
+
+func (m *memRooms) Rename(_ context.Context, hh domain.HouseholdID, id uuid.UUID, name string) (domain.Room, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := m.at(hh, id)
+	if i < 0 {
+		return domain.Room{}, store.ErrNotFound
+	}
+	for _, old := range m.rooms[hh] {
+		if old.Name == name && old.ID != id {
+			return domain.Room{}, store.ErrConflict
+		}
+	}
+	m.rooms[hh][i].Name = name
+	return m.rooms[hh][i], nil
+}
+
+func (m *memRooms) Delete(_ context.Context, hh domain.HouseholdID, id uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := m.at(hh, id)
+	if i < 0 {
+		return store.ErrNotFound
+	}
+	m.rooms[hh] = slices.Delete(m.rooms[hh], i, i+1)
+	delete(m.samples, id)
+	return nil
+}
+
+func (m *memRooms) AddSamples(_ context.Context, hh domain.HouseholdID, samples []store.ClimateSample) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	added := 0
+	for _, s := range samples {
+		have := slices.ContainsFunc(m.samples[s.RoomID], func(o store.ClimateSample) bool { return o.ObservedAt.Equal(s.ObservedAt) })
+		if m.at(hh, s.RoomID) < 0 || have {
+			continue
+		}
+		m.samples[s.RoomID] = append(m.samples[s.RoomID], s)
+		added++
+	}
+	return added, nil
+}
+
+func (m *memRooms) LatestSamples(_ context.Context, hh domain.HouseholdID) (map[uuid.UUID]store.ClimateSample, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := map[uuid.UUID]store.ClimateSample{}
+	for _, r := range m.rooms[hh] {
+		for _, s := range m.samples[r.ID] {
+			if s.ObservedAt.After(out[r.ID].ObservedAt) {
+				out[r.ID] = s
+			}
+		}
+	}
+	return out, nil
+}
+
+type memToken struct {
+	store.HouseholdToken
+	household domain.HouseholdID
+	hash      string
+}
+
+type memTokens struct {
+	mu   sync.Mutex
+	list []memToken
+}
+
+func (m *memTokens) List(_ context.Context, hh domain.HouseholdID) ([]store.HouseholdToken, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []store.HouseholdToken
+	for _, t := range m.list {
+		if t.household == hh {
+			out = append(out, t.HouseholdToken)
+		}
+	}
+	return out, nil
+}
+
+func (m *memTokens) Create(ctx context.Context, hh domain.HouseholdID, name string, hash []byte) (store.HouseholdToken, error) {
+	if have, _ := m.List(ctx, hh); len(have) == 10 {
+		return store.HouseholdToken{}, store.ErrTooMany
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	t := memToken{HouseholdToken: store.HouseholdToken{ID: uuid.New(), Name: name, CreatedAt: testNow}, household: hh, hash: string(hash)}
+	m.list = append(m.list, t)
+	return t.HouseholdToken, nil
+}
+
+func (m *memTokens) Delete(_ context.Context, hh domain.HouseholdID, id uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, t := range m.list {
+		if t.household == hh && t.ID == id {
+			m.list = slices.Delete(m.list, i, i+1)
+			return nil
+		}
+	}
+	return store.ErrNotFound
+}
+
+func (m *memTokens) Household(_ context.Context, hash []byte, now time.Time) (domain.HouseholdID, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, t := range m.list {
+		if t.hash == string(hash) {
+			m.list[i].LastUsedAt = &now
+			return t.household, nil
+		}
+	}
+	return domain.HouseholdID{}, store.ErrNotFound
+}
+
+// captureLogs is not for a parallel test: the default logger is the process's.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	before := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(before) })
+	return &buf
 }

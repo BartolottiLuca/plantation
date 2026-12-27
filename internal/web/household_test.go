@@ -391,7 +391,7 @@ func TestSeamsAreAskedForTheRequestsHousehold(t *testing.T) {
 		s.LastNotifications = func(_ context.Context, hh domain.HouseholdID) (NotificationSnapshot, error) {
 			return NotificationSnapshot{SkippedThisWeek: map[domain.HouseholdID]int{hhA: 4, hhB: 7}[hh]}, nil
 		}
-		s.Rooms = roomsByHousehold{
+		s.TadoRooms = roomsByHousehold{
 			hhA: {{RoomID: "alpha-lounge", Name: "Lounge"}},
 			hhB: {{RoomID: "beta-attic", Name: "Attic"}},
 		}
@@ -415,12 +415,12 @@ func TestSeamsAreAskedForTheRequestsHousehold(t *testing.T) {
 	assertContains(t, doGETAs(t, mux, hhA, "/settings/diagnostics"), "Skipped days this week: 4")
 	assertContains(t, doGETAs(t, mux, hhB, "/settings/diagnostics"), "Skipped days this week: 7")
 
-	formA := doGETAs(t, mux, hhA, "/plants/new")
-	assertContains(t, formA, `value="alpha-lounge"`)
-	assertNotContains(t, formA, "beta-attic")
-	formB := doGETAs(t, mux, hhB, "/plants/new")
-	assertContains(t, formB, `value="beta-attic"`)
-	assertNotContains(t, formB, "alpha-lounge")
+	roomsA := doGETAs(t, mux, hhA, "/settings/rooms")
+	assertContains(t, roomsA, `value="alpha-lounge"`)
+	assertNotContains(t, roomsA, "beta-attic")
+	roomsB := doGETAs(t, mux, hhB, "/settings/rooms")
+	assertContains(t, roomsB, `value="beta-attic"`)
+	assertNotContains(t, roomsB, "alpha-lounge")
 }
 
 type goneEvents struct{ CareEventRepo }

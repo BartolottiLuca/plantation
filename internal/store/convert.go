@@ -6,6 +6,7 @@ import (
 
 	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func civilDate(d domain.Date) time.Time {
@@ -66,6 +67,15 @@ func mapNoRows(err error) error {
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
+	}
+	return err
+}
+
+func mapUnique(err error) error {
+	const uniqueViolation = "23505"
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation {
+		return ErrConflict
 	}
 	return err
 }

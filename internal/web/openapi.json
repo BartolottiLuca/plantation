@@ -1,0 +1,4303 @@
+{
+  "components": {
+    "responses": {
+      "Failure": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "description": "Refused, or failed. The status goes with error.code."
+      }
+    },
+    "schemas": {
+      "Account": {
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "households": {
+            "items": {
+              "$ref": "#/components/schemas/Membership"
+            },
+            "type": "array"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "invitations": {
+            "items": {
+              "$ref": "#/components/schemas/ReceivedInvitation"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "email",
+          "households",
+          "invitations"
+        ],
+        "type": "object"
+      },
+      "CareEvent": {
+        "properties": {
+          "done_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TaskKind"
+          },
+          "label": {
+            "type": "string"
+          },
+          "note": {
+            "type": "string"
+          },
+          "source": {
+            "description": "Where it was logged: web or api.",
+            "type": "string"
+          },
+          "task": {
+            "description": "The slug of the task it was. Null for one logged before tasks had slugs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "undone_at": {
+            "description": "When it was undone. Undone events are not listed.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "task",
+          "kind",
+          "label",
+          "done_at",
+          "note",
+          "source",
+          "undone_at"
+        ],
+        "type": "object"
+      },
+      "Confidence": {
+        "enum": [
+          "high",
+          "medium",
+          "low"
+        ],
+        "type": "string"
+      },
+      "Control": {
+        "properties": {
+          "active": {
+            "description": "False while it is off or snoozed.",
+            "type": "boolean"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "interval_days": {
+            "description": "The household's own. Null when it has set none.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "snooze_until": {
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "species_interval_days": {
+            "description": "Null for water, which the water balance times.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "slug",
+          "label",
+          "enabled",
+          "interval_days",
+          "species_interval_days",
+          "snooze_until",
+          "active"
+        ],
+        "type": "object"
+      },
+      "Diagnostics": {
+        "properties": {
+          "notifications": {
+            "$ref": "#/components/schemas/NotifyDiagnosis"
+          },
+          "scheduler": {
+            "$ref": "#/components/schemas/SchedulerDiagnosis"
+          },
+          "species_count": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "tado": {
+            "$ref": "#/components/schemas/TadoDiagnosis"
+          },
+          "weather": {
+            "$ref": "#/components/schemas/WeatherDiagnosis"
+          }
+        },
+        "required": [
+          "weather",
+          "tado",
+          "notifications",
+          "scheduler",
+          "species_count"
+        ],
+        "type": "object"
+      },
+      "Draft": {
+        "properties": {
+          "id": {
+            "description": "Null when state is matched. A draft is kept for half an hour.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "matches": {
+            "items": {
+              "$ref": "#/components/schemas/Species"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proposal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Proposal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "species": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Species"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/DraftState",
+            "description": "matched: the name could mean one of matches, and nothing was begun. pending: ask again shortly. saved: it is species. needs_review: proposal was not saved, and waits for a person to post it as a species with draft_id. exists: species already had its slug, and nothing was changed. failed: message says why."
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "matches",
+          "species",
+          "proposal",
+          "message"
+        ],
+        "type": "object"
+      },
+      "DraftState": {
+        "enum": [
+          "matched",
+          "pending",
+          "saved",
+          "needs_review",
+          "exists",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "Error": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorBody"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "ErrorBody": {
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/RefusalCode"
+          },
+          "fields": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "What is wrong with each value, by the name of its property. Empty unless code is invalid or conflict.",
+            "type": "object"
+          },
+          "message": {
+            "description": "For a person to read.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "fields"
+        ],
+        "type": "object"
+      },
+      "FailedNotification": {
+        "properties": {
+          "dedupe_key": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "dedupe_key",
+          "error"
+        ],
+        "type": "object"
+      },
+      "Features": {
+        "properties": {
+          "notifications": {
+            "type": "boolean"
+          },
+          "sign_in": {
+            "type": "boolean"
+          },
+          "species_drafts": {
+            "type": "boolean"
+          },
+          "tado": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sign_in",
+          "species_drafts",
+          "tado",
+          "notifications"
+        ],
+        "type": "object"
+      },
+      "Household": {
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "InviteInput": {
+        "additionalProperties": false,
+        "properties": {
+          "email": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "email"
+        ],
+        "type": "object"
+      },
+      "Location": {
+        "enum": [
+          "indoor",
+          "outdoor"
+        ],
+        "type": "string"
+      },
+      "Me": {
+        "properties": {
+          "features": {
+            "$ref": "#/components/schemas/Features"
+          },
+          "household": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Household"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The one that requests act for. Null for somebody who has none."
+          },
+          "may_start_household": {
+            "type": "boolean"
+          },
+          "operator": {
+            "description": "May change the shared catalog.",
+            "type": "boolean"
+          },
+          "user": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/User"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null while sign-in is off."
+          }
+        },
+        "required": [
+          "user",
+          "operator",
+          "household",
+          "may_start_household",
+          "features"
+        ],
+        "type": "object"
+      },
+      "Member": {
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "joined_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "you": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "email",
+          "joined_at",
+          "you"
+        ],
+        "type": "object"
+      },
+      "Membership": {
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "in_use": {
+            "description": "The one that requests act for.",
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "in_use"
+        ],
+        "type": "object"
+      },
+      "NameInput": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "Up to 100 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "NewCareEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "done_at": {
+            "description": "Now, when it is null. At most 365 days ago and 5 minutes ahead.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Chosen by the client before its first attempt. Sent again, the event is not logged again.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "task": {
+            "description": "The slug of one of the plant's tasks.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "task"
+        ],
+        "type": "object"
+      },
+      "NewDraft": {
+        "additionalProperties": false,
+        "properties": {
+          "anyway": {
+            "description": "Draft it even if the name could mean a species that is here already.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "label_text": {
+            "description": "Anything printed on its label.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "A common or scientific name.",
+            "type": "string"
+          },
+          "notes": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "NewHousehold": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "Up to 100 characters.",
+            "type": "string"
+          },
+          "timezone": {
+            "description": "An IANA name, such as Europe/Rome.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "timezone"
+        ],
+        "type": "object"
+      },
+      "NewPlant": {
+        "additionalProperties": false,
+        "properties": {
+          "base_interval_days_override": {
+            "description": "From 1 to 365.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "f_exposure": {
+            "description": "1.0 sheltered, 1.3 full sun or a windy balcony.",
+            "type": "number"
+          },
+          "f_rain": {
+            "description": "How much of the rain reaches it: 0 none, 0.6 partly sheltered, 0.9 fully open.",
+            "type": "number"
+          },
+          "in_ground": {
+            "description": "Only for an outdoor plant. One in a pot needs pot_diameter_cm.",
+            "type": "boolean"
+          },
+          "kc_override": {
+            "description": "From 0.05 to 2.5. Null, as for every override, means the species' own.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "last_watered": {
+            "description": "Within the last year. Watering is counted from it, or from today when it is null.",
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location"
+          },
+          "mad_override": {
+            "description": "From 0.05 to 1.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_interval_days_override": {
+            "description": "From 1 to 365.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_interval_days_override": {
+            "description": "From 1 to 365.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "At most 200 bytes.",
+            "type": "string"
+          },
+          "place": {
+            "description": "Where it stands, in words. At most 200 bytes.",
+            "type": "string"
+          },
+          "pot_diameter_cm": {
+            "description": "From 4 to 200. Null in the ground.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "room_id": {
+            "description": "The room whose climate it lives in. Null when that is not known.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "species_id": {
+            "description": "A species this household can see, and not a retired one unless the plant is already of it.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "substrate_override": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubstrateKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "species_id",
+          "location",
+          "place",
+          "in_ground",
+          "f_exposure",
+          "f_rain"
+        ],
+        "type": "object"
+      },
+      "NewSpecies": {
+        "additionalProperties": false,
+        "properties": {
+          "base_interval_days": {
+            "description": "Null, with the other two, to have all three worked out from kc, mad and substrate.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "care_advice": {
+            "type": "string"
+          },
+          "common_name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "dormancy_factor": {
+            "description": "What kc is multiplied by in those months.",
+            "type": "number"
+          },
+          "dormant_months": {
+            "description": "1 to 12. Indoors only.",
+            "items": {
+              "maximum": 12,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "draft_id": {
+            "description": "The draft this was reviewed from, so that the record says a model chose its numbers.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "frost_tender": {
+            "type": "boolean"
+          },
+          "kc": {
+            "description": "The crop coefficient, from 0.1 to 1.5.",
+            "type": "number"
+          },
+          "mad": {
+            "description": "How much of the soil's water may go before it needs more, from 0.2 to 0.9.",
+            "type": "number"
+          },
+          "max_interval_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_interval_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_temp_c": {
+            "type": "number"
+          },
+          "retired": {
+            "description": "Not offered for a new plant.",
+            "type": "boolean"
+          },
+          "scientific_name": {
+            "type": "string"
+          },
+          "slug": {
+            "description": "Null to make it from the scientific name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "substrate": {
+            "$ref": "#/components/schemas/SubstrateKind"
+          },
+          "tasks": {
+            "description": "Watering is not among them: every plant has it.",
+            "items": {
+              "$ref": "#/components/schemas/SpeciesTaskInput"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "common_name",
+          "scientific_name",
+          "description",
+          "care_advice",
+          "substrate",
+          "kc",
+          "mad",
+          "dormant_months",
+          "dormancy_factor",
+          "min_temp_c",
+          "frost_tender",
+          "tasks",
+          "retired"
+        ],
+        "type": "object"
+      },
+      "NewToken": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "last_used_at": {
+            "description": "To within an hour.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "token": {
+            "description": "What the script sends. It is never shown again.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "created_at",
+          "last_used_at",
+          "token"
+        ],
+        "type": "object"
+      },
+      "NotifyDiagnosis": {
+        "properties": {
+          "enabled": {
+            "description": "For the whole deployment.",
+            "type": "boolean"
+          },
+          "failed": {
+            "items": {
+              "$ref": "#/components/schemas/FailedNotification"
+            },
+            "type": "array"
+          },
+          "has_webhook": {
+            "type": "boolean"
+          },
+          "history_known": {
+            "description": "When it is false, what follows is empty.",
+            "type": "boolean"
+          },
+          "last_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_digest_failed": {
+            "type": "boolean"
+          },
+          "last_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "skipped_this_week": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "has_webhook",
+          "last_digest_failed",
+          "history_known",
+          "last_status",
+          "last_at",
+          "skipped_this_week",
+          "failed"
+        ],
+        "type": "object"
+      },
+      "People": {
+        "properties": {
+          "invitations": {
+            "description": "Those nobody has answered yet.",
+            "items": {
+              "$ref": "#/components/schemas/SentInvitation"
+            },
+            "type": "array"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/Member"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "members",
+          "invitations"
+        ],
+        "type": "object"
+      },
+      "PlantDetail": {
+        "properties": {
+          "base_interval_days_override": {
+            "description": "From 1 to 365.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "controls": {
+            "description": "Every task it can have, those that are off among them.",
+            "items": {
+              "$ref": "#/components/schemas/Control"
+            },
+            "type": "array"
+          },
+          "f_exposure": {
+            "description": "1.0 sheltered, 1.3 full sun or a windy balcony.",
+            "type": "number"
+          },
+          "f_rain": {
+            "description": "How much of the rain reaches it: 0 none, 0.6 partly sheltered, 0.9 fully open.",
+            "type": "number"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "in_ground": {
+            "description": "Only for an outdoor plant. One in a pot needs pot_diameter_cm.",
+            "type": "boolean"
+          },
+          "kc_override": {
+            "description": "From 0.05 to 2.5. Null, as for every override, means the species' own.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location"
+          },
+          "mad_override": {
+            "description": "From 0.05 to 1.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_interval_days_override": {
+            "description": "From 1 to 365.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_interval_days_override": {
+            "description": "From 1 to 365.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "At most 200 bytes.",
+            "type": "string"
+          },
+          "place": {
+            "description": "Where it stands, in words. At most 200 bytes.",
+            "type": "string"
+          },
+          "pot_diameter_cm": {
+            "description": "From 4 to 200. Null in the ground.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "room_id": {
+            "description": "The room whose climate it lives in. Null when that is not known.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "species_id": {
+            "description": "A species this household can see, and not a retired one unless the plant is already of it.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "species_name": {
+            "type": "string"
+          },
+          "substrate_override": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubstrateKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tasks": {
+            "description": "What it is due, however far off.",
+            "items": {
+              "$ref": "#/components/schemas/Task"
+            },
+            "type": "array"
+          },
+          "water_balance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WaterBalance"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null while watering is off or snoozed."
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "species_id",
+          "location",
+          "place",
+          "room_id",
+          "in_ground",
+          "pot_diameter_cm",
+          "f_exposure",
+          "f_rain",
+          "kc_override",
+          "mad_override",
+          "substrate_override",
+          "base_interval_days_override",
+          "min_interval_days_override",
+          "max_interval_days_override",
+          "species_name",
+          "tasks",
+          "controls",
+          "water_balance"
+        ],
+        "type": "object"
+      },
+      "PlantInput": {
+        "additionalProperties": false,
+        "properties": {
+          "base_interval_days_override": {
+            "description": "From 1 to 365.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "f_exposure": {
+            "description": "1.0 sheltered, 1.3 full sun or a windy balcony.",
+            "type": "number"
+          },
+          "f_rain": {
+            "description": "How much of the rain reaches it: 0 none, 0.6 partly sheltered, 0.9 fully open.",
+            "type": "number"
+          },
+          "in_ground": {
+            "description": "Only for an outdoor plant. One in a pot needs pot_diameter_cm.",
+            "type": "boolean"
+          },
+          "kc_override": {
+            "description": "From 0.05 to 2.5. Null, as for every override, means the species' own.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location"
+          },
+          "mad_override": {
+            "description": "From 0.05 to 1.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_interval_days_override": {
+            "description": "From 1 to 365.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_interval_days_override": {
+            "description": "From 1 to 365.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "At most 200 bytes.",
+            "type": "string"
+          },
+          "place": {
+            "description": "Where it stands, in words. At most 200 bytes.",
+            "type": "string"
+          },
+          "pot_diameter_cm": {
+            "description": "From 4 to 200. Null in the ground.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "room_id": {
+            "description": "The room whose climate it lives in. Null when that is not known.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "species_id": {
+            "description": "A species this household can see, and not a retired one unless the plant is already of it.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "substrate_override": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubstrateKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "species_id",
+          "location",
+          "place",
+          "in_ground",
+          "f_exposure",
+          "f_rain"
+        ],
+        "type": "object"
+      },
+      "PlantSummary": {
+        "properties": {
+          "base_interval_days_override": {
+            "description": "From 1 to 365.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "f_exposure": {
+            "description": "1.0 sheltered, 1.3 full sun or a windy balcony.",
+            "type": "number"
+          },
+          "f_rain": {
+            "description": "How much of the rain reaches it: 0 none, 0.6 partly sheltered, 0.9 fully open.",
+            "type": "number"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "in_ground": {
+            "description": "Only for an outdoor plant. One in a pot needs pot_diameter_cm.",
+            "type": "boolean"
+          },
+          "kc_override": {
+            "description": "From 0.05 to 2.5. Null, as for every override, means the species' own.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "location": {
+            "$ref": "#/components/schemas/Location"
+          },
+          "mad_override": {
+            "description": "From 0.05 to 1.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_interval_days_override": {
+            "description": "From 1 to 365.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_interval_days_override": {
+            "description": "From 1 to 365.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "At most 200 bytes.",
+            "type": "string"
+          },
+          "place": {
+            "description": "Where it stands, in words. At most 200 bytes.",
+            "type": "string"
+          },
+          "pot_diameter_cm": {
+            "description": "From 4 to 200. Null in the ground.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "room_id": {
+            "description": "The room whose climate it lives in. Null when that is not known.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "species_id": {
+            "description": "A species this household can see, and not a retired one unless the plant is already of it.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "species_name": {
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Status"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The most pressing of its tasks'. Null when it has none."
+          },
+          "substrate_override": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SubstrateKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summary": {
+            "description": "About that task.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "species_id",
+          "location",
+          "place",
+          "room_id",
+          "in_ground",
+          "pot_diameter_cm",
+          "f_exposure",
+          "f_rain",
+          "kc_override",
+          "mad_override",
+          "substrate_override",
+          "base_interval_days_override",
+          "min_interval_days_override",
+          "max_interval_days_override",
+          "species_name",
+          "status",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "Proposal": {
+        "properties": {
+          "alternatives": {
+            "description": "Other plants the description could mean.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "base_interval_days": {
+            "type": "integer"
+          },
+          "care_advice": {
+            "type": "string"
+          },
+          "common_name": {
+            "type": "string"
+          },
+          "confidence": {
+            "$ref": "#/components/schemas/Confidence",
+            "description": "The model's own, that it has the right plant."
+          },
+          "description": {
+            "type": "string"
+          },
+          "dormancy_factor": {
+            "description": "What kc is multiplied by in those months.",
+            "type": "number"
+          },
+          "dormant_months": {
+            "description": "1 to 12. Indoors only.",
+            "items": {
+              "maximum": 12,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "existing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Species"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A species that has its slug already."
+          },
+          "frost_tender": {
+            "type": "boolean"
+          },
+          "identified_as": {
+            "type": "string"
+          },
+          "kc": {
+            "description": "The crop coefficient, from 0.1 to 1.5.",
+            "type": "number"
+          },
+          "mad": {
+            "description": "How much of the soil's water may go before it needs more, from 0.2 to 0.9.",
+            "type": "number"
+          },
+          "max_interval_days": {
+            "type": "integer"
+          },
+          "min_interval_days": {
+            "type": "integer"
+          },
+          "min_temp_c": {
+            "type": "number"
+          },
+          "model": {
+            "type": "string"
+          },
+          "problems": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "What would be refused if it were posted as it is.",
+            "type": "object"
+          },
+          "reasoning": {
+            "type": "string"
+          },
+          "scientific_name": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "substrate": {
+            "$ref": "#/components/schemas/SubstrateKind"
+          },
+          "tasks": {
+            "description": "Watering is not among them: every plant has it.",
+            "items": {
+              "$ref": "#/components/schemas/SpeciesTask"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "slug",
+          "common_name",
+          "scientific_name",
+          "description",
+          "care_advice",
+          "substrate",
+          "kc",
+          "mad",
+          "dormant_months",
+          "dormancy_factor",
+          "min_temp_c",
+          "frost_tender",
+          "tasks",
+          "base_interval_days",
+          "min_interval_days",
+          "max_interval_days",
+          "identified_as",
+          "confidence",
+          "alternatives",
+          "reasoning",
+          "model",
+          "problems",
+          "existing"
+        ],
+        "type": "object"
+      },
+      "Reading": {
+        "properties": {
+          "humidity_pct": {
+            "type": "number"
+          },
+          "observed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "temp_c": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "observed_at",
+          "temp_c",
+          "humidity_pct"
+        ],
+        "type": "object"
+      },
+      "ReadingInput": {
+        "additionalProperties": false,
+        "properties": {
+          "humidity_pct": {
+            "description": "Relative, from 0 to 100.",
+            "type": "number"
+          },
+          "observed_at": {
+            "description": "Now, when it is null. At most 14 days ago and 5 minutes ahead. A room keeps the first reading of every 5 minutes.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "temp_c": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "temp_c",
+          "humidity_pct"
+        ],
+        "type": "object"
+      },
+      "ReadingsInput": {
+        "additionalProperties": false,
+        "properties": {
+          "readings": {
+            "description": "From 1 to 500.",
+            "items": {
+              "$ref": "#/components/schemas/ReadingInput"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "readings"
+        ],
+        "type": "object"
+      },
+      "ReadingsKept": {
+        "properties": {
+          "faults": {
+            "description": "Readings no room of a home gives, which were dropped.",
+            "type": "integer"
+          },
+          "kept": {
+            "description": "The rest were faults, or of 5 minutes that had a reading already.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kept",
+          "faults"
+        ],
+        "type": "object"
+      },
+      "ReceivedInvitation": {
+        "properties": {
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "household": {
+            "description": "Its name.",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "invited_by": {
+            "description": "A member's address.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "household",
+          "invited_by",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "RefusalCode": {
+        "enum": [
+          "malformed",
+          "signed_out",
+          "forbidden",
+          "cross_site",
+          "no_household",
+          "not_found",
+          "conflict",
+          "household_changed",
+          "not_json",
+          "invalid",
+          "rate_limited",
+          "internal",
+          "unavailable"
+        ],
+        "type": "string"
+      },
+      "Room": {
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "latest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Reading"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when it has had no reading."
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/RoomSource"
+          },
+          "tado_room_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "source",
+          "tado_room_id",
+          "latest"
+        ],
+        "type": "object"
+      },
+      "RoomInput": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "Up to 100 characters, and no other room of the household has it.",
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/RoomSource",
+            "description": "tado is read from the linked Tado home; posted takes readings from a script."
+          },
+          "tado_room_id": {
+            "description": "Which of the Tado home's rooms this is, when source is tado.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "source"
+        ],
+        "type": "object"
+      },
+      "RoomSource": {
+        "enum": [
+          "tado",
+          "posted"
+        ],
+        "type": "string"
+      },
+      "Schedule": {
+        "properties": {
+          "items": {
+            "description": "Soonest first, so what is overdue leads.",
+            "items": {
+              "$ref": "#/components/schemas/Task"
+            },
+            "type": "array"
+          },
+          "today": {
+            "description": "The day it is for the household.",
+            "format": "date",
+            "type": "string"
+          }
+        },
+        "required": [
+          "today",
+          "items"
+        ],
+        "type": "object"
+      },
+      "SchedulerDiagnosis": {
+        "properties": {
+          "holds_lock": {
+            "description": "This replica is the one that acts.",
+            "type": "boolean"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "ticked_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "running",
+          "holds_lock",
+          "ticked_at"
+        ],
+        "type": "object"
+      },
+      "SentInvitation": {
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "invited_by": {
+            "description": "A member's address.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "email",
+          "invited_by",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "Settings": {
+        "properties": {
+          "digest_hour": {
+            "description": "From 0 to 23, in that timezone.",
+            "type": "integer"
+          },
+          "has_webhook": {
+            "description": "Whether a Discord webhook is set. Which one is never shown.",
+            "type": "boolean"
+          },
+          "latitude": {
+            "description": "From -90 to 90. Null with longitude: no forecast is used.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "longitude": {
+            "description": "From -180 to 180.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "timezone": {
+            "description": "An IANA name, such as Europe/Rome.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "timezone",
+          "digest_hour",
+          "latitude",
+          "longitude",
+          "has_webhook"
+        ],
+        "type": "object"
+      },
+      "SettingsInput": {
+        "additionalProperties": false,
+        "properties": {
+          "digest_hour": {
+            "description": "From 0 to 23, in that timezone.",
+            "type": "integer"
+          },
+          "latitude": {
+            "description": "From -90 to 90. Null with longitude: no forecast is used.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "longitude": {
+            "description": "From -180 to 180.",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "timezone": {
+            "description": "An IANA name, such as Europe/Rome.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "timezone",
+          "digest_hour"
+        ],
+        "type": "object"
+      },
+      "Species": {
+        "properties": {
+          "ai_drafted_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ai_model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_interval_days": {
+            "type": "integer"
+          },
+          "care_advice": {
+            "type": "string"
+          },
+          "common_name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "dormancy_factor": {
+            "description": "What kc is multiplied by in those months.",
+            "type": "number"
+          },
+          "dormant_months": {
+            "description": "1 to 12. Indoors only.",
+            "items": {
+              "maximum": 12,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "frost_tender": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kc": {
+            "description": "The crop coefficient, from 0.1 to 1.5.",
+            "type": "number"
+          },
+          "mad": {
+            "description": "How much of the soil's water may go before it needs more, from 0.2 to 0.9.",
+            "type": "number"
+          },
+          "max_interval_days": {
+            "type": "integer"
+          },
+          "may_change": {
+            "description": "Whether whoever asks may change it.",
+            "type": "boolean"
+          },
+          "min_interval_days": {
+            "type": "integer"
+          },
+          "min_temp_c": {
+            "type": "number"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/SpeciesOrigin",
+            "description": "Who chose its numbers."
+          },
+          "retired": {
+            "type": "boolean"
+          },
+          "scientific_name": {
+            "type": "string"
+          },
+          "shared": {
+            "description": "In every household's catalog, not only yours.",
+            "type": "boolean"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "substrate": {
+            "$ref": "#/components/schemas/SubstrateKind"
+          },
+          "tasks": {
+            "description": "Watering is not among them: every plant has it.",
+            "items": {
+              "$ref": "#/components/schemas/SpeciesTask"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "slug",
+          "common_name",
+          "scientific_name",
+          "description",
+          "care_advice",
+          "substrate",
+          "kc",
+          "mad",
+          "dormant_months",
+          "dormancy_factor",
+          "min_temp_c",
+          "frost_tender",
+          "tasks",
+          "base_interval_days",
+          "min_interval_days",
+          "max_interval_days",
+          "retired",
+          "shared",
+          "may_change",
+          "origin",
+          "ai_model",
+          "ai_drafted_at"
+        ],
+        "type": "object"
+      },
+      "SpeciesInput": {
+        "additionalProperties": false,
+        "properties": {
+          "base_interval_days": {
+            "description": "Null, with the other two, to have all three worked out from kc, mad and substrate.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "care_advice": {
+            "type": "string"
+          },
+          "common_name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "dormancy_factor": {
+            "description": "What kc is multiplied by in those months.",
+            "type": "number"
+          },
+          "dormant_months": {
+            "description": "1 to 12. Indoors only.",
+            "items": {
+              "maximum": 12,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "frost_tender": {
+            "type": "boolean"
+          },
+          "kc": {
+            "description": "The crop coefficient, from 0.1 to 1.5.",
+            "type": "number"
+          },
+          "mad": {
+            "description": "How much of the soil's water may go before it needs more, from 0.2 to 0.9.",
+            "type": "number"
+          },
+          "max_interval_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_interval_days": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_temp_c": {
+            "type": "number"
+          },
+          "retired": {
+            "description": "Not offered for a new plant.",
+            "type": "boolean"
+          },
+          "scientific_name": {
+            "type": "string"
+          },
+          "substrate": {
+            "$ref": "#/components/schemas/SubstrateKind"
+          },
+          "tasks": {
+            "description": "Watering is not among them: every plant has it.",
+            "items": {
+              "$ref": "#/components/schemas/SpeciesTaskInput"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "common_name",
+          "scientific_name",
+          "description",
+          "care_advice",
+          "substrate",
+          "kc",
+          "mad",
+          "dormant_months",
+          "dormancy_factor",
+          "min_temp_c",
+          "frost_tender",
+          "tasks",
+          "retired"
+        ],
+        "type": "object"
+      },
+      "SpeciesOrigin": {
+        "enum": [
+          "ai",
+          "manual"
+        ],
+        "type": "string"
+      },
+      "SpeciesTask": {
+        "properties": {
+          "active_months": {
+            "description": "1 to 12. Empty means all year.",
+            "items": {
+              "maximum": 12,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "interval_days": {
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TaskKind",
+            "description": "Not water, and not inspect."
+          },
+          "label": {
+            "type": "string"
+          },
+          "only_in": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Location"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when it applies wherever the plant is."
+          },
+          "slug": {
+            "description": "Unique within the species, and its identity for good: renaming one orphans what was logged under it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug",
+          "kind",
+          "label",
+          "interval_days",
+          "active_months",
+          "only_in"
+        ],
+        "type": "object"
+      },
+      "SpeciesTaskInput": {
+        "additionalProperties": false,
+        "properties": {
+          "active_months": {
+            "description": "1 to 12. Empty means all year.",
+            "items": {
+              "maximum": 12,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "interval_days": {
+            "type": "integer"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TaskKind",
+            "description": "Not water, and not inspect."
+          },
+          "label": {
+            "type": "string"
+          },
+          "only_in": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Location"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when it applies wherever the plant is."
+          },
+          "slug": {
+            "description": "Unique within the species, and its identity for good: renaming one orphans what was logged under it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug",
+          "kind",
+          "label",
+          "interval_days",
+          "active_months"
+        ],
+        "type": "object"
+      },
+      "Status": {
+        "enum": [
+          "overdue",
+          "due_today",
+          "upcoming"
+        ],
+        "type": "string"
+      },
+      "SubstrateKind": {
+        "enum": [
+          "peat",
+          "cactus",
+          "coir"
+        ],
+        "type": "string"
+      },
+      "Tado": {
+        "properties": {
+          "home_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TadoLink"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The attempt at linking that was last begun, if this server remembers one."
+          },
+          "state": {
+            "description": "unlinked, linked or needs_reauth.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "home_id",
+          "link"
+        ],
+        "type": "object"
+      },
+      "TadoDiagnosis": {
+        "properties": {
+          "access_expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "description": "For the whole deployment.",
+            "type": "boolean"
+          },
+          "refresh_obtained_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "relink_soon": {
+            "description": "The refresh token is old enough that it may run out.",
+            "type": "boolean"
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "enabled",
+          "state",
+          "access_expires_at",
+          "refresh_obtained_at",
+          "relink_soon"
+        ],
+        "type": "object"
+      },
+      "TadoLink": {
+        "properties": {
+          "expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "phase": {
+            "description": "waiting, linked, expired, denied or failed.",
+            "type": "string"
+          },
+          "user_code": {
+            "type": "string"
+          },
+          "verification_uri": {
+            "description": "Where a person enters user_code.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "phase",
+          "user_code",
+          "verification_uri",
+          "expires_at",
+          "message"
+        ],
+        "type": "object"
+      },
+      "TadoRoom": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "room_id": {
+            "description": "The room it is here. Null when it has not been added.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tado_room_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tado_room_id",
+          "name",
+          "room_id"
+        ],
+        "type": "object"
+      },
+      "Task": {
+        "properties": {
+          "due_on": {
+            "format": "date",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TaskKind"
+          },
+          "label": {
+            "type": "string"
+          },
+          "plant_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "plant_name": {
+            "type": "string"
+          },
+          "slug": {
+            "description": "Which of the plant's tasks this is. water is the same for every plant.",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status"
+          },
+          "summary": {
+            "description": "Why it is due then, in a sentence.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "plant_id",
+          "plant_name",
+          "slug",
+          "kind",
+          "label",
+          "due_on",
+          "status",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "TaskInput": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "interval_days": {
+            "description": "From 1 to 3650, or null for the species' own. Watering has none, because the water balance decides, and ignores it.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "snooze_until": {
+            "description": "Not due before this day.",
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "type": "object"
+      },
+      "TaskKind": {
+        "enum": [
+          "water",
+          "prune",
+          "pinch",
+          "deadhead",
+          "fertilize",
+          "top_dress",
+          "repot",
+          "divide",
+          "harvest",
+          "mulch",
+          "stake",
+          "inspect"
+        ],
+        "type": "string"
+      },
+      "TestNotification": {
+        "properties": {
+          "error": {
+            "description": "Why it was not.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sent": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sent",
+          "error"
+        ],
+        "type": "object"
+      },
+      "Token": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "last_used_at": {
+            "description": "To within an hour.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "created_at",
+          "last_used_at"
+        ],
+        "type": "object"
+      },
+      "UseHouseholdInput": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "User": {
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "email"
+        ],
+        "type": "object"
+      },
+      "WaterBalance": {
+        "properties": {
+          "capacity_mm": {
+            "description": "What the soil holds.",
+            "type": "number"
+          },
+          "clamped_by": {
+            "description": "The limit that moved the date, if one did.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deferred": {
+            "description": "Put off, because rain is coming.",
+            "type": "boolean"
+          },
+          "deferred_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deficit_mm": {
+            "description": "What has gone from it.",
+            "type": "number"
+          },
+          "depletion": {
+            "description": "The deficit as a share of the capacity: 0 full, 1 empty.",
+            "type": "number"
+          },
+          "effective_rain_mm": {
+            "type": "number"
+          },
+          "indoor_stale": {
+            "description": "The room readings it used are old.",
+            "type": "boolean"
+          },
+          "mean_etc_mm_per_day": {
+            "description": "What the plant has been using.",
+            "type": "number"
+          },
+          "mode": {
+            "description": "Which data it was worked out from.",
+            "type": "string"
+          },
+          "outdoor_stale": {
+            "description": "The weather it used is old.",
+            "type": "boolean"
+          },
+          "threshold_mm": {
+            "description": "The deficit at which it needs water.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "mode",
+          "capacity_mm",
+          "deficit_mm",
+          "threshold_mm",
+          "depletion",
+          "mean_etc_mm_per_day",
+          "effective_rain_mm",
+          "deferred",
+          "deferred_reason",
+          "clamped_by",
+          "outdoor_stale",
+          "indoor_stale"
+        ],
+        "type": "object"
+      },
+      "WeatherDiagnosis": {
+        "properties": {
+          "available": {
+            "description": "False when it could not be read just now.",
+            "type": "boolean"
+          },
+          "enabled": {
+            "description": "For the whole deployment.",
+            "type": "boolean"
+          },
+          "estimated": {
+            "description": "Some days of it are guesses that fill a gap.",
+            "type": "boolean"
+          },
+          "has_location": {
+            "type": "boolean"
+          },
+          "last_fetched_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stale": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled",
+          "has_location",
+          "available",
+          "last_fetched_at",
+          "stale",
+          "estimated"
+        ],
+        "type": "object"
+      },
+      "WebhookInput": {
+        "additionalProperties": false,
+        "properties": {
+          "url": {
+            "description": "A Discord webhook.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "householdToken": {
+        "description": "One of the household's tokens. It can post readings and do nothing else.",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "session": {
+        "description": "What signing in on the pages sets. Not needed while sign-in is off. Over plain http its name has no __Host-.",
+        "in": "cookie",
+        "name": "__Host-session",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "description": "Everything a person can do on the pages of Sillgrove, but signing in, as JSON.\n\nSend every body as application/json, and nothing in it that is not described here. An instant is RFC 3339, a day is YYYY-MM-DD in the household's timezone. What is absent is null. PUT replaces the whole of what it names, so a property that is left out becomes null.",
+    "title": "Sillgrove",
+    "version": "1"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/account": {
+      "get": {
+        "operationId": "getAccount",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Whoever is asking: their households, and the invitations they have."
+      }
+    },
+    "/account/household": {
+      "put": {
+        "operationId": "useHousehold",
+        "parameters": [
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UseHouseholdInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Choose which household requests act for."
+      }
+    },
+    "/account/invitations/{id}": {
+      "delete": {
+        "operationId": "declineInvitation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Decline an invitation."
+      }
+    },
+    "/account/invitations/{id}/accept": {
+      "post": {
+        "operationId": "acceptInvitation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Join a household, and act for it from now on."
+      }
+    },
+    "/account/session": {
+      "delete": {
+        "operationId": "signOut",
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [],
+        "summary": "Sign this client out."
+      }
+    },
+    "/account/sessions": {
+      "delete": {
+        "operationId": "signOutEverywhere",
+        "parameters": [
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Sign out on every device."
+      }
+    },
+    "/diagnostics": {
+      "get": {
+        "operationId": "getDiagnostics",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Diagnostics"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "How what this depends on is doing."
+      }
+    },
+    "/households": {
+      "post": {
+        "operationId": "startHousehold",
+        "parameters": [
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewHousehold"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Household"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Start a household, for somebody who has none."
+      }
+    },
+    "/invitations": {
+      "post": {
+        "operationId": "invite",
+        "parameters": [
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Ask somebody to join the household."
+      }
+    },
+    "/invitations/{id}": {
+      "delete": {
+        "operationId": "revokeInvitation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Withdraw an invitation."
+      }
+    },
+    "/me": {
+      "get": {
+        "operationId": "getMe",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Me"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Who is asking, for which household, and what this deployment can do."
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "getDocument",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [],
+        "summary": "This document."
+      }
+    },
+    "/people": {
+      "get": {
+        "operationId": "listPeople",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/People"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Who is in the household, and who has been asked."
+      }
+    },
+    "/people/{id}": {
+      "delete": {
+        "operationId": "removePerson",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Take somebody out of the household, or leave it."
+      }
+    },
+    "/plants": {
+      "get": {
+        "operationId": "listPlants",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/components/schemas/PlantSummary"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Every plant, each with its most pressing task."
+      },
+      "post": {
+        "operationId": "addPlant",
+        "parameters": [
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewPlant"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlantDetail"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Add a plant."
+      }
+    },
+    "/plants/{id}": {
+      "delete": {
+        "operationId": "deletePlant",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Delete a plant and its history."
+      },
+      "get": {
+        "operationId": "getPlant",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlantDetail"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "One plant, all of its tasks and how its watering is worked out."
+      },
+      "put": {
+        "operationId": "changePlant",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlantInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlantDetail"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Replace what is known about a plant."
+      }
+    },
+    "/plants/{id}/events": {
+      "get": {
+        "operationId": "listCareEvents",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/components/schemas/CareEvent"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Everything done for a plant, newest first."
+      },
+      "post": {
+        "operationId": "logCareEvent",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewCareEvent"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CareEvent"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CareEvent"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Log care that was given. Safe to send again: 200 means it had been logged already."
+      }
+    },
+    "/plants/{id}/events/{event}": {
+      "delete": {
+        "operationId": "undoCareEvent",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "event",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Undo a care event. Safe to send again."
+      }
+    },
+    "/plants/{id}/tasks/{slug}": {
+      "put": {
+        "operationId": "changeTask",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TaskInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Control"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Turn one of a plant's tasks on or off, snooze it or change how often it comes."
+      }
+    },
+    "/rooms": {
+      "get": {
+        "operationId": "listRooms",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/components/schemas/Room"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "The household's rooms, each with its latest reading."
+      },
+      "post": {
+        "operationId": "addRoom",
+        "parameters": [
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoomInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Room"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Add a room."
+      }
+    },
+    "/rooms/{id}": {
+      "delete": {
+        "operationId": "deleteRoom",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Delete a room and its readings. Its plants stay, in no room."
+      },
+      "put": {
+        "operationId": "renameRoom",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NameInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Room"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Rename a room."
+      }
+    },
+    "/rooms/{id}/readings": {
+      "post": {
+        "operationId": "postReadings",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReadingsInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadingsKept"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "householdToken": []
+          }
+        ],
+        "summary": "Add readings to a room whose source is posted. Safe to send again."
+      }
+    },
+    "/schedule": {
+      "get": {
+        "operationId": "getSchedule",
+        "parameters": [
+          {
+            "description": "How many days ahead to look.",
+            "in": "query",
+            "name": "days",
+            "schema": {
+              "default": 7,
+              "maximum": 60,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Schedule"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "What every plant needs, from what is overdue to what is coming."
+      }
+    },
+    "/settings": {
+      "get": {
+        "operationId": "getSettings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Settings"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "The household's settings."
+      },
+      "put": {
+        "operationId": "changeSettings",
+        "parameters": [
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingsInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Settings"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Replace the household's settings. Its webhook stays."
+      }
+    },
+    "/settings/test-notification": {
+      "post": {
+        "operationId": "sendTestNotification",
+        "parameters": [
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestNotification"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Send a digest now, to see that it arrives."
+      }
+    },
+    "/settings/webhook": {
+      "delete": {
+        "operationId": "clearWebhook",
+        "parameters": [
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Stop sending the digest."
+      },
+      "put": {
+        "operationId": "setWebhook",
+        "parameters": [
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebhookInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Set where the digest goes."
+      }
+    },
+    "/species": {
+      "get": {
+        "operationId": "listSpecies",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/components/schemas/Species"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "The shared catalog and the household's own species, retired ones among them."
+      },
+      "post": {
+        "operationId": "addSpecies",
+        "parameters": [
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewSpecies"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Species"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Add a species. The operator adds it to the shared catalog, anybody else to their household."
+      }
+    },
+    "/species/drafts": {
+      "post": {
+        "operationId": "startDraft",
+        "parameters": [
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Have a model draft a species. 200 means the name could mean one that is here already, and nothing was begun."
+      }
+    },
+    "/species/drafts/{draft}": {
+      "get": {
+        "operationId": "getDraft",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "draft",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "How a draft is getting on."
+      }
+    },
+    "/species/{id}": {
+      "get": {
+        "operationId": "getSpecies",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Species"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "One species."
+      },
+      "put": {
+        "operationId": "changeSpecies",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpeciesInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Species"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Replace a species. Its slug stays."
+      }
+    },
+    "/tado": {
+      "get": {
+        "operationId": "getTado",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Tado"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "The household's Tado link."
+      }
+    },
+    "/tado/link": {
+      "post": {
+        "operationId": "linkTado",
+        "parameters": [
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Tado"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Begin linking a Tado home. A person finishes it at link.verification_uri."
+      }
+    },
+    "/tado/rooms": {
+      "get": {
+        "operationId": "listTadoRooms",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/components/schemas/TadoRoom"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "The rooms of the linked Tado home. Empty when Tado does not answer."
+      }
+    },
+    "/tokens": {
+      "get": {
+        "operationId": "listTokens",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/components/schemas/Token"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "The household's tokens, without what they are."
+      },
+      "post": {
+        "operationId": "addToken",
+        "parameters": [
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NameInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NewToken"
+                }
+              }
+            },
+            "description": "Created"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Make a token that can post readings and do nothing else."
+      }
+    },
+    "/tokens/{id}": {
+      "delete": {
+        "operationId": "deleteToken",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The household this change is meant for. When it is no longer the one requests act for, nothing changes and the answer is 409.",
+            "in": "header",
+            "name": "Sillgrove-Household",
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Delete a token. What uses it stops working."
+      }
+    }
+  },
+  "servers": [
+    {
+      "url": "/api/v1"
+    }
+  ]
+}

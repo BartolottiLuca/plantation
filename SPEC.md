@@ -13,14 +13,16 @@ from C20 on), [PLAN.md](PLAN.md) (how C01–C19 were assembled), [AGENTS.md](AGE
 Sillgrove tracks a household's plants, indoor and outdoor, and says what needs watering,
 pruning, fertilizing or repotting today. Reminders go to Discord. Outdoor watering is
 driven by real weather, so the app can say "wait, it rains Thursday". Indoor watering is
-driven by room temperature and humidity from a Tado X thermostat.
+driven by room temperature and humidity, from a Tado X thermostat or from readings a script
+posts.
 
 It is becoming a hosted service: many households on one deployment, each seeing only its
 own plants, with a web client and an Android app over a JSON API. ROADMAP.md orders that
 work into phases. **A phase is contract only once this document describes it.** Today
-that is phase 1, households (§17), phase 2, household settings (§18), and phase 3, accounts
-(§19): data is scoped to a household, each household has its own settings, and a person
-signs in to reach the households they belong to. Sign-in is a switch the operator turns on.
+that is phase 1, households (§17), phase 2, household settings (§18), phase 3, accounts
+(§19), and phase 4, rooms (§20) and the API (§21): data is scoped to a household, each
+household has its own settings and rooms, a person signs in to reach the households they
+belong to, and everything the pages do can be done over JSON. Sign-in is a switch the operator turns on.
 While it is off, every request acts as the default household, and something else has to
 stand in front of the app (§14).
 
@@ -50,8 +52,11 @@ builds one of these only when the card names it.
 - Sign-up open to anyone (phase 8). The switch exists (§12) and is off by default.
 - Deleting an account or a household, and exporting its data (phase 8).
 - Roles within a household: its members are equals (§19).
-- A JSON API (phase 4) and the clients built on it (phases 6 and 7). Until then the web
-  UI in §11 is the only client and must work at phone width.
+- The clients built on the API (phases 6 and 7). Until then the web UI in §11 is the only
+  client and must work at phone width.
+- Signing in without a browser (phase 7). The API takes the session cookie that §19's pages
+  set, and has no endpoint that starts a session.
+- A room with a fixed climate and no sensor, as the default (phase 5).
 
 ## 2. Module, layout, package ownership
 
@@ -61,7 +66,7 @@ Module path: `github.com/OWNER/plantation`. `OWNER` is substituted once, in C01,
 ```
 cmd/plantation/main.go        wiring, subcommands, graceful shutdown
 internal/config               env → typed Config, validated at boot
-internal/domain               Household, User, Plant, Species, CareEvent, TaskKind, Location, Date
+internal/domain               Household, User, Room, Plant, Species, CareEvent, TaskKind, Location, Date
 internal/care                 the scheduling engine — pure, stdlib only
 internal/catalog              what a valid species is: ranges, task vocabulary, physics check
 internal/store                pgxpool, embedded migrations, repositories
@@ -71,7 +76,7 @@ internal/notify               Notifier + discord client + outbox
 internal/species              Drafter + OpenAI client: drafts a species record (§16)
 internal/identity             sign-in: Google, emailed links, sessions, who may sign in (§19)
 internal/limit                an in-memory rate limit per key
-internal/web                  handlers, templates, embedded static assets
+internal/web                  pages and the JSON API (§21), templates, embedded static assets
 internal/scheduler            the single ticker loop
 deploy/chart                  Helm chart
 deploy/argocd                 ArgoCD Application
@@ -227,13 +232,25 @@ type SpeciesTask struct {
     OnlyIn       Location            // "" = wherever the plant is; else indoor or outdoor only
 }
 
+// RoomSource says where a room's readings come from (§20).
+type RoomSource string      // "tado" | "posted"
+
+// Room is a place in a household whose temperature and humidity are known.
+type Room struct {
+    ID         uuid.UUID
+    Name       string            // unique within the household
+    Source     RoomSource
+    TadoRoomID string            // Tado's own id for it; set only when Source is "tado"
+    CreatedAt  time.Time
+}
+
 type Plant struct {
     ID              uuid.UUID
     Name            string
     SpeciesID       uuid.UUID
     Location        Location
     Place           string           // "living room windowsill", "front bed"
-    TadoRoomID      *string
+    RoomID          *uuid.UUID       // one of the household's rooms (§20); nil: climate unknown
     InGround        bool             // outdoor only; pot_diameter_cm is NULL
     PotDiameterCM   int              // centimeters, as measured; 0 when InGround
     FExposure       float64          // 1.0 sheltered, 1.3 full sun / windy
@@ -246,12 +263,13 @@ type Plant struct {
 
 type CareEvent struct {
     ID       int64
+    UID      uuid.UUID               // what the API calls it; chosen by the client that logged it (§21)
     PlantID  uuid.UUID
     Kind     TaskKind
     TaskSlug *string                 // nil on rows logged before tasks had identity
     DoneAt   time.Time
     Note     string
-    Source   string                  // "web" | "cli"
+    Source   string                  // "web" | "cli" | "api"
     VoidedAt *time.Time              // append-only log; undo voids, never deletes
 }
 ```
@@ -326,7 +344,7 @@ type DailyWeather struct {
 
 // internal/climate
 type RoomClimate struct {
-    RoomID      string
+    RoomID      string    // the provider's id, not a domain.Room's
     Name        string
     TempC       float64
     HumidityPct float64
@@ -424,6 +442,19 @@ CREATE TABLE species_tasks (
   PRIMARY KEY (species_id, slug)
 );
 
+CREATE TABLE rooms (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  household_id uuid NOT NULL REFERENCES households(id),
+  name         text NOT NULL,
+  source       text NOT NULL CHECK (source IN ('tado','posted')),
+  tado_room_id text,                   -- unique within one Tado home, not across homes
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  CHECK ((source = 'tado') = (tado_room_id IS NOT NULL)),
+  UNIQUE (household_id, id),
+  UNIQUE (household_id, name),
+  UNIQUE (household_id, tado_room_id)
+);
+
 CREATE TABLE plants (
   id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   household_id     uuid NOT NULL REFERENCES households(id),
@@ -431,7 +462,7 @@ CREATE TABLE plants (
   species_id       uuid NOT NULL REFERENCES species(id),
   location         text NOT NULL CHECK (location IN ('indoor','outdoor')),
   place            text NOT NULL DEFAULT '',
-  tado_room_id     text,
+  room_id          uuid,
   pot_diameter_cm  int CHECK (
                      (pot_diameter_cm IS NULL AND location = 'outdoor')
                      OR (pot_diameter_cm IS NOT NULL AND pot_diameter_cm BETWEEN 4 AND 200)
@@ -448,7 +479,9 @@ CREATE TABLE plants (
   min_interval_days_override  int,
   max_interval_days_override  int,
   created_at       timestamptz NOT NULL DEFAULT now(),
-  updated_at       timestamptz NOT NULL DEFAULT now()
+  updated_at       timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (household_id, room_id) REFERENCES rooms (household_id, id)
+    ON DELETE SET NULL (room_id)
 );
 CREATE INDEX ON plants (household_id);
 
@@ -470,7 +503,9 @@ CREATE TABLE care_events (
   done_at   timestamptz NOT NULL,
   note      text NOT NULL DEFAULT '',
   source    text NOT NULL DEFAULT 'web',
-  voided_at timestamptz
+  voided_at timestamptz,
+  uid       uuid NOT NULL DEFAULT gen_random_uuid(),
+  UNIQUE (plant_id, uid)
 );
 CREATE INDEX ON care_events (plant_id, kind, task_slug, done_at DESC);
 
@@ -489,12 +524,23 @@ CREATE TABLE weather_daily (
 
 CREATE TABLE room_climate_samples (
   household_id uuid NOT NULL REFERENCES households(id),
-  tado_room_id text NOT NULL,          -- unique within one Tado home, not across homes
+  room_id      uuid NOT NULL,
   observed_at  timestamptz NOT NULL,
   temp_c       double precision NOT NULL,
   humidity_pct double precision NOT NULL,
-  PRIMARY KEY (household_id, tado_room_id, observed_at)
+  PRIMARY KEY (room_id, observed_at),
+  FOREIGN KEY (household_id, room_id) REFERENCES rooms (household_id, id) ON DELETE CASCADE
 );
+
+CREATE TABLE household_tokens (
+  id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  household_id uuid NOT NULL REFERENCES households(id),
+  name         text NOT NULL,
+  token_hash   bytea NOT NULL UNIQUE,  -- SHA-256; the token itself is shown once
+  created_at   timestamptz NOT NULL DEFAULT now(),
+  last_used_at timestamptz
+);
+CREATE INDEX ON household_tokens (household_id);
 
 CREATE TABLE tado_token (
   household_id           uuid PRIMARY KEY REFERENCES households(id),
@@ -611,6 +657,9 @@ Rules that the schema alone does not express:
 - A foreign key cannot say that a plant's species is one its household can see, so the
   statements that write `plants.species_id` do: they write nothing unless the species is
   shared or the household's own.
+- A plant's room is one of its own household's: the foreign key names both columns, so
+  Postgres refuses any other, and the statements that write `plants.room_id` answer
+  `ErrNotFound` before it has to.
 - `care_events` is append-only. Undo sets `voided_at`; nothing ever issues `DELETE`.
   Last-water dates can be older than a month (succulents); dropping them would
   reschedule from `acquired_at`.
@@ -813,7 +862,7 @@ plant that was rained on stops being due the moment the reservoir refills. Ancho
 the first crossing instead reports a freshly rained-on plant as overdue at 7 % depletion,
 and the explanation contradicts itself: *"deficit 2.0 of 28.8 mm — overdue"*.
 
-### 7.3 Indoor ET0 from Tado
+### 7.3 Indoor ET0 from room climate
 
 ```
 es(T) = 0.6108 × exp( 17.27·T / (T + 237.3) )      [kPa]   (Tetens)
@@ -831,10 +880,8 @@ radiator in winter.
 - Average samples per civil day in the household's timezone and integrate day by day.
   Never schedule off a single spot reading taken while a window was open.
 - If the newest sample for the plant's room is older than 3 hours, or the plant has no
-  `tado_room_id`, use `f_dry = 1.0` and set `Explanation.IndoorDataStale`.
-- When Tado reports exactly one room, the plant form stores that id and omits the picker.
-  A home with one thermostat has nothing to choose. Multiple rooms still get a select;
-  an unlinked home still gets a text field.
+  room, use `f_dry = 1.0` and set `Explanation.IndoorDataStale`.
+- The engine does not know where a sample came from: §20 has the sources.
 
 ### 7.4 Calibration scenarios — required tests
 
@@ -977,7 +1024,7 @@ of them re-derivable from the database, so a pod restart loses nothing:
 | Activity | Condition |
 |---|---|
 | refresh weather | for each distinct location: last successful fetch older than 1 h |
-| sample Tado rooms | last sample older than 30 min |
+| sample Tado rooms | a Tado room has an active plant, and the newest sample of any such room is older than 30 min |
 | refresh Tado token | the household's link is `linked`, **and** its access token is within 5 min of expiry **or** `refresh_obtained_at` is older than 7 days |
 | digest + alerts | the household's wall clock at or past its digest hour today **and** no `digest:<today>` row, today being the date in its timezone |
 | outbox sweep | hourly, at minute 0 UTC |
@@ -1114,7 +1161,7 @@ be usable at phone width.
 |---|---|---|
 | `/` | GET | dashboard: overdue, due today, upcoming |
 | `/plants` | GET | all plants with status |
-| `/plants/new` | GET, POST | add a plant (species picker, pot or in-ground, exposure; Tado room only when there is a choice; "Last watered", today by default, optional, never in the future nor more than 365 days back — a date before today is logged as a `water` event at noon that day) |
+| `/plants/new` | GET, POST | add a plant (species picker, pot or in-ground, exposure; one of the household's rooms, chosen already when it has exactly one; "Last watered", today by default, optional, never in the future nor more than 365 days back — a date before today is logged as a `water` event at noon that day) |
 | `/plants/{id}` | GET | detail, explanation panel, care history |
 | `/plants/{id}/edit` | GET, POST | edit, including overrides |
 | `/plants/{id}/delete` | POST | soft delete (`active=false`) |
@@ -1131,6 +1178,11 @@ be usable at phone width.
 | `/settings/household/webhook/delete` | POST | remove the Discord webhook |
 | `/settings/tado` | GET, POST | start and complete the device flow |
 | `/settings/tado/status` | GET | the link status fragment of that page, polled by htmx while a flow is pending |
+| `/settings/rooms` | GET, POST | the household's rooms with their latest reading and, when it differs, the name Tado has for them, the Tado rooms not yet added, and its tokens; POST adds a room |
+| `/settings/rooms/{id}` | POST | rename a room |
+| `/settings/rooms/{id}/delete` | POST | delete a room and its readings; its plants keep going without one |
+| `/settings/rooms/tokens` | POST | make a household token, and show it this once |
+| `/settings/rooms/tokens/{id}/delete` | POST | delete a token, which stops working at once |
 | `/settings/diagnostics` | GET | weather staleness, last digest, token countdown, catalog version |
 | `/settings/test-notification` | POST | send a test Discord message |
 | `/settings/people` | GET | the household's members and its open invitations |
@@ -1149,12 +1201,14 @@ be usable at phone width.
 | `/sign-in/google` | POST | go to Google |
 | `/sign-in/google/callback` | GET | come back from Google |
 | `/sign-out` | POST | end this session |
+| `/api/v1/…` | | the JSON API (§21) |
 | `/healthz` | GET | liveness — process only, **must not touch the database** |
 | `/readyz` | GET | readiness — DB ping |
 
-Every mutation is POST-only and returns an HTMX fragment. Responses carry
-`X-Robots-Tag: noindex`. If `PLANTATION_WRITE_TOKEN` is set, POST routes require it as a
-bearer token; it cannot be combined with sign-in (§12).
+Every mutation on a page is POST-only and returns an HTMX fragment. Responses carry
+`X-Robots-Tag: noindex`. If `PLANTATION_WRITE_TOKEN` is set, every route that changes
+something requires it as a bearer token, except the one that takes a household token (§20);
+it cannot be combined with sign-in (§12).
 
 Every route in the table acts for one household (§17), except the two health checks and
 those under `/invitations`, `/welcome`, `/sign-in` and `/sign-out`, which are how a person
@@ -1190,7 +1244,7 @@ the app boots against a database where it has none, and are not used again (§18
 | `PLANTATION_TADO_ENABLED` | no | `true` | false wires `NoopClimate` |
 | `PLANTATION_DISCORD_ENABLED` | no | `true` | false wires `NoopNotifier` for every household, so a copy of a live database can be booted without posting to anyone's channel |
 | `PLANTATION_DISCORD_WEBHOOK_URL` | no | — | seed. Checked as §10.3 says; never logged |
-| `PLANTATION_WRITE_TOKEN` | no | — | optional bearer on POST routes |
+| `PLANTATION_WRITE_TOKEN` | no | — | optional bearer on every route that changes something |
 | `PLANTATION_OPENAI_API_KEY` | no | — | enables species drafting (§16); absent wires `NoopDrafter` and the species screens show the manual form. Never logged. |
 | `PLANTATION_OPENAI_MODEL` | no | `gpt-6-astra` | model id for drafting; a malformed value is a fatal startup error |
 | `PLANTATION_LOG_LEVEL` | no | `info` | `debug\|info\|warn\|error` |
@@ -1217,8 +1271,8 @@ overlay). Coordinates may live in the cluster Helm overlay.
 
 - Structured logging with `log/slog`, JSON handler, level from config. Log keys are
   `snake_case`. **Never log** the Discord webhook URL, Tado tokens, the OpenAI API key, the
-  Google client secret, the SMTP password, a session token, a sign-in link, an email address,
-  or coordinates, in any precision (§10.1). `user_id` and `household_id` are random and may
+  Google client secret, the SMTP password, a session or household token, a sign-in link, an
+  email address, or coordinates, in any precision (§10.1). `user_id` and `household_id` are random and may
   be logged.
 - Errors wrap with `fmt.Errorf("doing x: %w", err)`. Sentinel errors are exported only
   where callers branch on them. Providers return typed staleness/status data rather than
@@ -1297,6 +1351,10 @@ overlay). Coordinates may live in the cluster Helm overlay.
 | species scope | migration 0010 over a seeded database keeps every species, task, plant and care event, and every plant's species; two households and the shared catalog can each hold one slug; a plant cannot be given another household's species, by create or by update; only the operator changes a shared species |
 | sign-in | a link works once, not after 15 minutes, and not by being fetched; an address that may not sign in gets the same answer as one that may, and no email; a Google token is refused for a wrong audience, issuer, nonce or expiry and for an address Google does not vouch for; a callback without the browser's own state is refused; a session ends at sign-out and after 30 idle days; somebody removed from a household sees none of it from their next request, though they stay signed in; no log line holds an address or a token |
 | phase 3 | **the proof**, against Postgres as an ordinary role: with sign-up open, a stranger signs up by email, sees none of the default household's data by any route, and adds a plant whose species the shared catalog lacks, which the default household does not see; an invited partner joins by signing in; with nothing configured, the app serves the default household with no cookie |
+| rooms | migration 0012 over a seeded database gives every Tado room id one room, and keeps every plant on it and every sample in it; a plant cannot be given another household's room; deleting a room leaves its plants; only a Tado room with an active plant is sampled |
+| readings | a household token reaches the readings of its own household's rooms and nothing else; a deleted one is refused; the same reading twice is stored once; a sensor fault is counted and not stored; a reading for a Tado room is refused; the token never reaches a log line or a second page |
+| API | the served document names every route and no other, and a change to it shows as a change to `openapi.json`; a repeated care event with one id is stored once and answered the same; every id of another household answers 404; every error has the documented shape, the ones raised before a handler included |
+| phase 4 | **the proof**, against Postgres as an ordinary role and over HTTP alone: species, plant, care, task control, settings and room are each made, read, changed and undone through the API; a plant in a room with no readings is scheduled on stale indoor data, and after a script posts readings with a household token it is not |
 | CI | a push to `main` publishes the next `X.Y.Z` (from the tagging strategy) and `sha-<short>`, writes `image.tag` once, pushes git tag `vX.Y.Z`, and that write-back does not retrigger the workflow |
 
 `go test ./... -race` is the gate. Integration tests that need Postgres read
@@ -1325,7 +1383,8 @@ temperature), the text fields, the care tasks, and a self-assessment: `confidenc
 the real `care.ScheduleWater` at the reference point (`catalog.ModelledIntervalDays`) with
 generous bounds around it (`species.IntervalBounds`), so the §7.6 consistency check passes
 by construction instead of by the model guessing a compatible number. The slug is the
-scientific name in kebab-case, derived in code.
+scientific name in kebab-case, derived in code. A slug has at most 200
+characters and `max_interval_days` is at most 3650, whoever wrote the species.
 
 **One gate.** A draft is converted to a `domain.Species` and run through `catalog.Validate`,
 the same function a hand-typed species passes. If it fails, the model is shown the errors
@@ -1398,7 +1457,7 @@ deployment.
 
 | | Scoped | Shared |
 |---|---|---|
-| Tables | `household_settings`; `notification_targets`; `plants`, and through `plant_id` `care_tasks` and `care_events`; `tado_token`; `room_climate_samples`; `notifications`; `memberships`; `invitations`; `species` with a `household_id`, and through `species_id` their `species_tasks` | `households`; `species` with none, and their `species_tasks`; `weather_daily`; `users`, `sessions` and `sign_in_links`, which belong to a person |
+| Tables | `household_settings`; `notification_targets`; `rooms`; `household_tokens`; `plants`, and through `plant_id` `care_tasks` and `care_events`; `tado_token`; `room_climate_samples`; `notifications`; `memberships`; `invitations`; `species` with a `household_id`, and through `species_id` their `species_tasks` | `households`; `species` with none, and their `species_tasks`; `weather_daily`; `users`, `sessions` and `sign_in_links`, which belong to a person |
 | In-memory state | species draft jobs and the draft rate limit (§16); Tado device-flow state and the raw-response ring (§10.2); the scheduler's lost-token flag | the scheduler lock and last-tick time |
 | Configuration | timezone, digest hour, location and notification target (§18) | every variable in §12 |
 
@@ -1413,6 +1472,7 @@ scoped nor listed:
 - `SpeciesRepo.CreateShared` and `SpeciesRepo.UpdateShared`, which are the operator's;
 - every method of `UserRepo` and `SessionRepo`, which answer for a person and are how a
   request's household is found (§19);
+- `HouseholdTokenRepo.Household`, which is how a script's household is found (§20);
 - `NotificationRepo.StaleClaims` and `RetentionRepo.PurgeOlderThan`, which are
   deployment-wide maintenance.
 
@@ -1599,3 +1659,93 @@ mistyped address is enough to get in.
 unless another address is given, without sending anything. Whoever can run a command in the
 pod already holds the database. It is there for the day Google or the mail server does not
 work, and before relying on either.
+
+## 20. Rooms
+
+A **room** is a place in a household whose temperature and humidity are known. A plant
+names its room by the room's id, and the care engine reads the room's samples (§7.3). Where
+the samples come from is the room's **source**:
+
+| Source | Its samples |
+|---|---|
+| `tado` | read by the scheduler (§9) from the room of the linked Tado home whose id is `tado_room_id` |
+| `posted` | sent by a script to `POST /api/v1/rooms/{id}/readings` |
+
+**A person adds rooms.** Linking Tado adds none: the rooms page offers the ones Tado
+reports and the household lacks, each with Tado's name for it, and one click adds one.
+Adding them unasked would bring a deleted room back at the next sample. Only a Tado room
+with an active plant in it is sampled.
+
+A household has at most 50 rooms. Changing what a room is called changes nothing else.
+Deleting one deletes its samples and leaves its plants, which are then scheduled as plants
+whose climate is unknown.
+
+**Migration `0012`** gave every Tado room id in use, on a plant or on a sample, a room of
+its own named `Tado room <id>`, because the name Tado shows was never stored. The rooms page
+shows Tado's name beside it whenever Tado answers, so that a person can tell which is which.
+
+**Posted readings.** The request names one room and carries up to 500 readings, each a
+temperature, a humidity and optionally the time it was taken, now by default. A time more
+than 5 minutes ahead or more than 14 days back is refused, and refuses the request. A
+reading §7.3 would call a sensor fault is counted and dropped, as one from Tado is.
+Times are cut to 5 minutes, and a room keeps the first reading of each 5: so a repeated
+request changes nothing, and a script in a loop cannot fill the table.
+
+**A household token** is what a script sends, as a bearer token. It is `sgh_` and 32 random
+bytes; the database holds its SHA-256, and the token is shown once, when it is made. It can
+post readings to its household's `posted` rooms and do nothing else, so one left in a
+script on a Raspberry Pi gives away nobody's plants. A household has at most 10, each with a
+name, and any member can delete any. `last_used_at` is written at most once an hour.
+
+## 21. API
+
+Everything a person can do on §11's pages, except signing in, they can do as JSON under
+`/api/v1`. The pages and the API are two faces of one set of rules: a value one refuses the
+other refuses, for the same reason, because both call the same function.
+
+**The document.** `GET /api/v1/openapi.json` is an OpenAPI 3.1 description of every route. It is
+built from the route table and the Go types the handlers take and return, so it cannot
+describe something else, and a copy is kept in the repository so that a change to the API
+shows in a diff. It is served to anybody, session or not: it describes the software, which
+is public, and holds nothing of a deployment's.
+
+**Who is asking** is answered as on the pages: the default household while sign-in is off,
+the session cookie while it is on (§19). `readings` alone takes a household token instead
+(§20). Signing out needs no session, so it also works with one that has ended. A request from another site is refused, and every body must be `application/json`,
+which no form on another site can send.
+
+**Which household.** A client that may have been left open says which household it means,
+in a `Sillgrove-Household` header. A write that names one the session is no longer using is
+refused with 409, as a form is (§19).
+
+**Errors** are one shape, whatever raised them:
+
+```json
+{"error": {"code": "invalid", "message": "Some values were not accepted.",
+           "fields": {"pot_diameter_cm": "Pot diameter must be 4–200 cm"}}}
+```
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `malformed` | the body is not the JSON the route takes; an unknown property counts |
+| 401 | `signed_out` | no session, or no such token |
+| 403 | `forbidden`, `cross_site`, `no_household` | not allowed; from another site; signed in and in no household |
+| 404 | `not_found` | no such thing, or somebody else's (§17) |
+| 409 | `conflict`, `household_changed` | it already exists, or the thing is not in a state that allows it |
+| 415 | `not_json` | the body is not declared as JSON |
+| 422 | `invalid` | read and refused; `fields` says which and why. A property the route needs and the body lacks is `Required` |
+| 429 | `rate_limited` | the hourly drafts are spent (§16) |
+| 503 | `unavailable` | this deployment has the feature switched off, or Tado did not start a link when asked |
+| 500 | `internal` | ours; the cause is in the log and not in the answer |
+
+**Values.** Property names are `snake_case`. An instant is RFC 3339 in UTC, a day is
+`YYYY-MM-DD` in the household's timezone, and something absent is `null` rather than
+missing. Text cannot contain a NUL, which Postgres does not store. `PUT` replaces the whole of what it names. A list is `{"items": […]}`, so that it
+can gain a property beside them.
+
+**Care events are safe to send twice.** The client chooses the event's id, a UUID, before
+its first attempt. Sent again with the same id for the same plant and task, the event is not
+logged again, and the answer is the stored event with 200 instead of 201. The same id with
+another task is a 409. An event can be up to 365 days old and at most 5 minutes in the future, for a phone that was
+offline and a clock that is fast; one in the future is logged as now. Undoing one twice is as good as undoing it once,
+and a retry that arrives after the undo leaves it undone.

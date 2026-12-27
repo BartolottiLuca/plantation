@@ -303,19 +303,6 @@ func (f *speciesForm) build() (sp domain.Species, rows []int) {
 	}
 	sp.DormantMonths = months
 
-	if len([]rune(f.CommonName)) > maxNameChars {
-		f.setErr("common_name", "Name is too long")
-	}
-	if len([]rune(f.ScientificName)) > maxNameChars {
-		f.setErr("scientific_name", "Scientific name is too long")
-	}
-	if len([]rune(f.Description)) > maxProseChars {
-		f.setErr("description", "Description is too long")
-	}
-	if len([]rune(f.CareAdvice)) > maxProseChars {
-		f.setErr("care_advice", "Care advice is too long")
-	}
-
 	for i, row := range f.Tasks {
 		if row.Remove || row.blank() {
 			continue
@@ -337,42 +324,85 @@ func (f *speciesForm) build() (sp domain.Species, rows []int) {
 			f.setErr(field("active_months"), err.Error())
 		}
 		t.ActiveMonths = ms
-		if len([]rune(row.Label)) > maxLabelChars {
-			f.setErr(field("label"), "Label is too long")
-		}
 		sp.Tasks = append(sp.Tasks, t)
 		rows = append(rows, i)
 	}
 	return sp, rows
 }
 
+// checkSpecies says what is wrong with a species, whoever wrote it. A task's
+// problems are under its position in sp.Tasks.
+func checkSpecies(sp domain.Species) fieldErrors {
+	errs := fieldErrors{}
+	for _, c := range []struct {
+		field, value, msg string
+		limit             int
+	}{
+		{"common_name", sp.CommonName, "Name is too long", maxNameChars},
+		{"scientific_name", sp.ScientificName, "Scientific name is too long", maxNameChars},
+		{"description", sp.Description, "Description is too long", maxProseChars},
+		{"care_advice", sp.CareAdvice, "Care advice is too long", maxProseChars},
+	} {
+		if len([]rune(c.value)) > c.limit {
+			errs.set(c.field, c.msg)
+		}
+	}
+	for i, t := range sp.Tasks {
+		if len([]rune(t.Label)) > maxLabelChars {
+			errs.set(fmt.Sprintf("tasks[%d].label", i), "Label is too long")
+		}
+	}
+	errs.addAll(catalog.Validate(sp))
+	return errs
+}
+
+// addAll shows every rule that a field breaks, not only the first.
+func (e fieldErrors) addAll(problems []error) {
+	for _, p := range problems {
+		field, msg := "", p.Error()
+		var fe *catalog.FieldError
+		if errors.As(p, &fe) {
+			field, msg = fe.Field, fe.Message
+		}
+		e.add(field, msg)
+	}
+}
+
+func (e fieldErrors) add(field, msg string) {
+	switch have := e[field]; {
+	case have == "":
+		e[field] = msg
+	case !strings.Contains(have, msg):
+		e[field] = have + "; " + msg
+	}
+}
+
 var taskFieldIndex = regexp.MustCompile(`^tasks\[(\d+)\]\.`)
 
-// validate runs the same gate a drafted species passes and folds its errors
-// into the form, translating a task's position in the species back to its row.
+// validate folds what checkSpecies found into the form, translating a task's
+// position in the species back to its row.
 func (f *speciesForm) validate(sp domain.Species, rows []int) {
-	for _, e := range catalog.Validate(sp) {
-		var fe *catalog.FieldError
-		if !errors.As(e, &fe) {
-			f.setErr("", e.Error())
-			continue
-		}
-		field := taskFieldIndex.ReplaceAllStringFunc(fe.Field, func(m string) string {
+	for field, msg := range checkSpecies(sp) {
+		field = taskFieldIndex.ReplaceAllStringFunc(field, func(m string) string {
 			idx, _ := strconv.Atoi(taskFieldIndex.FindStringSubmatch(m)[1])
 			if idx >= 0 && idx < len(rows) {
 				return fmt.Sprintf("tasks[%d].", rows[idx])
 			}
 			return m
 		})
-		if existing, taken := f.Errors[field]; taken {
-			// Several rules can hit one field; show them all rather than the first.
-			if !strings.Contains(existing, fe.Message) {
-				f.Errors[field] = existing + "; " + fe.Message
-			}
-			continue
-		}
-		f.Errors[field] = fe.Message
+		fieldErrors(f.Errors).add(field, msg)
 	}
+}
+
+// modelledIntervals is how often the water balance expects sp to need water. It
+// is false when the constants it is worked out from are no good.
+func modelledIntervals(sp domain.Species) (base, lo, hi int, ok bool) {
+	if !catalogSubstrate(sp.Substrate) || !inRangeF(sp.Kc, catalog.KcMin, catalog.KcMax) || !inRangeF(sp.MAD, catalog.MADMin, catalog.MADMax) {
+		return 0, 0, 0, false
+	}
+	base = catalog.ModelledIntervalDays(sp.Kc, sp.MAD, sp.Substrate)
+	lo, hi = species.IntervalBounds(base)
+	return base, lo, hi, true
 }
 
 // reconcileIntervals decides what to do about the three interval fields, which
@@ -391,12 +421,10 @@ func (f *speciesForm) reconcileIntervals(sp *domain.Species) (recomputed bool) {
 	if _, bad := f.Errors["mad"]; bad {
 		return false
 	}
-	if !catalogSubstrate(sp.Substrate) || !inRangeF(sp.Kc, catalog.KcMin, catalog.KcMax) || !inRangeF(sp.MAD, catalog.MADMin, catalog.MADMax) {
+	base, lo, hi, ok := modelledIntervals(*sp)
+	if !ok {
 		return false
 	}
-
-	base := catalog.ModelledIntervalDays(sp.Kc, sp.MAD, sp.Substrate)
-	lo, hi := species.IntervalBounds(base)
 	fill := func() {
 		f.BaseInterval, f.MinInterval, f.MaxInterval = strconv.Itoa(base), strconv.Itoa(lo), strconv.Itoa(hi)
 		delete(f.Errors, "base_interval_days")

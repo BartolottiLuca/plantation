@@ -1,0 +1,95 @@
+{{define "title"}}Rooms · Settings · Sillgrove{{end}}
+{{define "content"}}
+<h1>Rooms</h1>
+{{template "settings-links" .}}
+{{with .Error}}<p class="error" role="alert">{{.}}</p>{{end}}
+{{with .NewToken}}
+<p class="ok" role="status">Here is the new token. Copy it now: it is not shown again.</p>
+<pre class="token">{{.}}</pre>
+{{end}}
+
+<section aria-labelledby="rooms-heading">
+  <h2 id="rooms-heading">Your rooms</h2>
+  <p class="meta">An indoor plant is watered by the temperature and humidity of its room. Say which room a plant is in when you edit it.</p>
+  {{range .Rooms}}
+  <article class="room" id="room-{{.ID}}">
+    <p><strong>{{.Name}}</strong><br><span class="meta">{{if .Posted}}Readings from a script{{else}}Tado{{with .InTado}}, where it is called {{.}}{{end}}{{end}} · {{if .Reading}}{{.Reading}}{{else}}no reading yet{{end}}</span></p>
+    {{if .Posted}}<details><summary>Send it readings</summary>
+      <pre>curl -X POST {{.URL}} \
+  -H "Authorization: Bearer YOUR_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"readings":[{"temp_c":21.5,"humidity_pct":48}]}'</pre>
+    </details>{{end}}
+    <form class="inline" method="post" action="/settings/rooms/{{.ID}}">
+      {{template "household-field" $}}
+      <input name="name" type="text" required maxlength="100" value="{{.Name}}" aria-label="Name of {{.Name}}" autocomplete="off">
+      <button type="submit">Rename</button>
+    </form>
+    <form class="danger" method="post" action="/settings/rooms/{{.ID}}/delete"
+          hx-post="/settings/rooms/{{.ID}}/delete" hx-confirm="Delete {{.Name}} and its readings? Its plants stay, in no room.">
+      {{template "household-field" $}}
+      <button type="submit">Delete</button>
+    </form>
+  </article>
+  {{else}}
+  <p class="empty">No rooms yet.</p>
+  {{end}}
+</section>
+
+{{if .FromTado}}
+<section aria-labelledby="tado-rooms-heading">
+  <h2 id="tado-rooms-heading">From Tado</h2>
+  {{range .FromTado}}
+  <article class="event">
+    <p><strong>{{.Name}}</strong></p>
+    <form method="post" action="/settings/rooms">
+      {{template "household-field" $}}
+      <input type="hidden" name="source" value="tado">
+      <input type="hidden" name="tado_room_id" value="{{.RoomID}}">
+      <input type="hidden" name="name" value="{{.Name}}">
+      <button type="submit" class="accept">Add</button>
+    </form>
+  </article>
+  {{end}}
+</section>
+{{else if not .TadoOff}}
+<p class="meta">Have a Tado thermostat? <a href="/settings/tado">Link it</a>, and its rooms can be added here.</p>
+{{end}}
+
+<section aria-labelledby="add-room-heading">
+  <h2 id="add-room-heading">Add a room with its own sensor</h2>
+  <form class="plant-form" method="post" action="/settings/rooms">
+    {{template "household-field" .}}
+    <input type="hidden" name="source" value="posted">
+    <label for="room-name">Name
+      <input id="room-name" name="name" type="text" required maxlength="100" autocomplete="off">
+      <span class="meta">For anything that can send a web request: a script on a Raspberry Pi, or a home automation.</span>
+    </label>
+    <button type="submit">Add room</button>
+  </form>
+</section>
+
+{{if or .AnyPosted .Tokens .NewToken}}
+<section aria-labelledby="tokens-heading">
+  <h2 id="tokens-heading">Tokens</h2>
+  <p class="meta">What a script sends to prove it is yours. A token can add readings to your rooms and do nothing else.</p>
+  {{range .Tokens}}
+  <article class="event">
+    <p><strong>{{.Name}}</strong><br><span class="meta">Since {{.Since}} · {{if .LastUsed}}last used {{.LastUsed}}{{else}}not used yet{{end}}</span></p>
+    <form method="post" action="/settings/rooms/tokens/{{.ID}}/delete"
+          hx-post="/settings/rooms/tokens/{{.ID}}/delete" hx-confirm="Delete {{.Name}}? A script that uses it stops working.">
+      {{template "household-field" $}}
+      <button type="submit">Delete</button>
+    </form>
+  </article>
+  {{end}}
+  <form class="plant-form" method="post" action="/settings/rooms/tokens">
+    {{template "household-field" .}}
+    <label for="token-name">What will use it
+      <input id="token-name" name="name" type="text" required maxlength="100" placeholder="Raspberry Pi" autocomplete="off">
+    </label>
+    <button type="submit">Make a token</button>
+  </form>
+</section>
+{{end}}
+{{end}}

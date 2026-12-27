@@ -4,6 +4,8 @@ import (
 	"context"
 	"html/template"
 	"net/http"
+	"sync"
+	"time"
 
 	"github.com/BartolottiLuca/plantation/internal/care"
 	"github.com/BartolottiLuca/plantation/internal/climate"
@@ -42,7 +44,9 @@ type CareEventRepo interface {
 	Void(ctx context.Context, hh domain.HouseholdID, id int64) error
 	LatestByKind(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID) ([]domain.CareEvent, error)
 	LatestByKindForPlants(ctx context.Context, hh domain.HouseholdID, plantIDs []uuid.UUID) (map[uuid.UUID][]domain.CareEvent, error)
-	SinceDate(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID, kind domain.TaskKind, from domain.Date) ([]domain.CareEvent, error)
+	History(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID) ([]domain.CareEvent, error)
+	AddOnce(ctx context.Context, hh domain.HouseholdID, e domain.CareEvent) (domain.CareEvent, bool, error)
+	VoidUID(ctx context.Context, hh domain.HouseholdID, plantID, uid uuid.UUID) error
 }
 
 // CareTaskRepo is the per-plant task control: enable, snooze, interval
@@ -54,8 +58,32 @@ type CareTaskRepo interface {
 	Upsert(ctx context.Context, hh domain.HouseholdID, t store.CareTask) (store.CareTask, error)
 }
 
-// RoomLister is the optional Tado room picker. climate.IndoorClimateProvider satisfies it.
-type RoomLister interface {
+// RoomRepo is a household's rooms. *store.RoomRepo satisfies it.
+type RoomRepo interface {
+	List(ctx context.Context, hh domain.HouseholdID) ([]domain.Room, error)
+	Get(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) (domain.Room, error)
+	Create(ctx context.Context, hh domain.HouseholdID, r domain.Room) (domain.Room, error)
+	Rename(ctx context.Context, hh domain.HouseholdID, id uuid.UUID, name string) (domain.Room, error)
+	Delete(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) error
+}
+
+// RoomClimate is what the rooms have measured. *store.ClimateRepo satisfies it.
+type RoomClimate interface {
+	LatestSamples(ctx context.Context, hh domain.HouseholdID) (map[uuid.UUID]store.ClimateSample, error)
+	AddSamples(ctx context.Context, hh domain.HouseholdID, samples []store.ClimateSample) (int, error)
+}
+
+// HouseholdTokens is what scripts prove their household with.
+// *store.HouseholdTokenRepo satisfies it.
+type HouseholdTokens interface {
+	List(ctx context.Context, hh domain.HouseholdID) ([]store.HouseholdToken, error)
+	Create(ctx context.Context, hh domain.HouseholdID, name string, tokenHash []byte) (store.HouseholdToken, error)
+	Delete(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) error
+	Household(ctx context.Context, tokenHash []byte, now time.Time) (domain.HouseholdID, error)
+}
+
+// TadoRooms is the rooms of a linked Tado home. climate.IndoorClimateProvider satisfies it.
+type TadoRooms interface {
 	Rooms(ctx context.Context, hh domain.HouseholdID) ([]climate.RoomClimate, error)
 }
 
@@ -84,7 +112,10 @@ var (
 	_ SpeciesRepo         = (*store.SpeciesRepo)(nil)
 	_ CareEventRepo       = (*store.CareEventRepo)(nil)
 	_ CareTaskRepo        = (*store.CareTaskRepo)(nil)
-	_ RoomLister          = (*climate.NoopClimate)(nil)
+	_ RoomRepo            = (*store.RoomRepo)(nil)
+	_ RoomClimate         = (*store.ClimateRepo)(nil)
+	_ HouseholdTokens     = (*store.HouseholdTokenRepo)(nil)
+	_ TadoRooms           = (*climate.NoopClimate)(nil)
 )
 
 // Server is the plant tracker UI. Health routes stay on RegisterHealth.
@@ -106,7 +137,11 @@ type Server struct {
 	Clock   care.Clock
 	// WriteToken, when non-empty, is required as Authorization: Bearer on POSTs.
 	WriteToken string
-	Rooms      RoomLister
+	Rooms      RoomRepo
+	Climate    RoomClimate
+	Tokens     HouseholdTokens
+	// TadoRooms is nil while Tado is off.
+	TadoRooms TadoRooms
 	// LastDigestFailed, when non-nil, drives the failed-digest banner.
 	// NotificationRepo has no "last digest" query; cmd injects this.
 	LastDigestFailed func(context.Context, domain.HouseholdID) bool
@@ -132,6 +167,8 @@ type Server struct {
 	drafts     *draftStore
 	draftLimit *limit.Limiter[domain.HouseholdID]
 
+	document func() apiDocumentBody
+
 	cookies     cookieJar
 	crossOrigin *http.CrossOriginProtection
 }
@@ -150,6 +187,7 @@ func NewServer(opts Server) *Server {
 	s.tadoFlows = newTadoFlows()
 	s.drafts = newDraftStore()
 	s.draftLimit = limit.PerHour[domain.HouseholdID](draftsPerHour)
+	s.document = sync.OnceValue(func() apiDocumentBody { return openAPI(apiRoutes()) })
 	s.cookies = newCookieJar(s.BaseURL)
 	s.crossOrigin = newCrossOrigin(s.BaseURL)
 	return &s
@@ -182,7 +220,9 @@ func (s *Server) Register(mux Mux) {
 	mux.HandleFunc("GET /species/{id}/edit", s.readAs(s.editSpeciesGET))
 	mux.HandleFunc("POST /species/{id}/edit", s.writeAs(s.editSpeciesPOST))
 	s.registerSettings(mux)
+	s.registerRooms(mux)
 	s.registerAccounts(mux)
+	s.registerAPI(mux)
 	mux.HandleFunc("GET /static/", s.guard(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		http.FileServer(http.FS(staticFS)).ServeHTTP(w, r)

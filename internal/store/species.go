@@ -8,12 +8,8 @@ import (
 	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
-
-// uniqueViolation is SQLSTATE 23505.
-const uniqueViolation = "23505"
 
 type SpeciesRepo struct {
 	pool *pgxpool.Pool
@@ -74,11 +70,7 @@ func insertSpecies(ctx context.Context, tx pgx.Tx, owner *domain.HouseholdID, s 
 		s.CareAdvice, s.Retired, originOrManual(s.Origin), nullIfEmpty(s.AIModel), s.AIDraftedAt,
 	).Scan(&id)
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == uniqueViolation {
-			err = ErrConflict
-		}
-		return domain.Species{}, fmt.Errorf("creating species %s: %w", s.Slug, err)
+		return domain.Species{}, fmt.Errorf("creating species %s: %w", s.Slug, mapUnique(err))
 	}
 	if err := insertTasks(ctx, tx, id, s.Tasks); err != nil {
 		return domain.Species{}, err

@@ -145,7 +145,7 @@ func TestWithoutAHouseholdThereIsOnlyWelcome(t *testing.T) {
 		"GET /welcome": true, "POST /welcome/household": true, "POST /settings/account/sign-out-everywhere": true,
 		"POST /invitations/{id}/accept": true, "POST /invitations/{id}/decline": true,
 	}
-	for _, pattern := range ui.mux.patterns {
+	for _, pattern := range ui.mux.pages() {
 		if open[pattern] || withoutSession[pattern] {
 			continue
 		}

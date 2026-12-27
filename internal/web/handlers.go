@@ -6,9 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
-	"github.com/BartolottiLuca/plantation/internal/climate"
 	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/BartolottiLuca/plantation/internal/store"
 	"github.com/google/uuid"
@@ -55,14 +53,13 @@ type detailData struct {
 
 type formData struct {
 	page
-	Heading       string
-	Action        string
-	Submit        string
-	Form          plantForm
-	Species       []domain.Species
-	Rooms         []climate.RoomClimate
-	UseRoomSelect bool
-	AdvancedOpen  bool
+	Heading      string
+	Action       string
+	Submit       string
+	Form         plantForm
+	Species      []domain.Species
+	Rooms        []domain.Room
+	AdvancedOpen bool
 	// New is the add form; after that, a watering is logged from the plant page.
 	New               bool
 	Today             string
@@ -125,6 +122,12 @@ func (s *Server) listPlants(w http.ResponseWriter, r *http.Request, hh domain.Ho
 
 func (s *Server) newPlantGET(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	f := blankForm(s.today(hh))
+	if rooms, err := s.Rooms.List(r.Context(), hh.ID); err != nil {
+		s.internal(w, hh, "listing rooms", err)
+		return
+	} else if len(rooms) == 1 {
+		f.RoomID = rooms[0].ID.String()
+	}
 	var drafted *domain.Species
 	// Arriving from "add a species": select it. Where this plant lives is asked
 	// here, on the plant, because the species does not decide it.
@@ -143,34 +146,20 @@ func (s *Server) newPlantPOST(w http.ResponseWriter, r *http.Request, hh domain.
 	f := parsePlantForm(r)
 	now := s.Clock.Now()
 	p := domain.Plant{Active: true, AcquiredAt: &now}
-	f.apply(&p)
-	watered := f.lastWatered(domain.TodayIn(now, hh.Settings.Zone), hh.Settings.Zone)
-	s.bindSoleTadoRoom(r.Context(), hh, &p)
-	if err := s.chooseSpecies(r.Context(), hh, &f, &p); err != nil {
-		s.internal(w, hh, "loading species", err)
+	watered := f.lastWatered(now, hh.Settings.Zone)
+	errs, err := s.checkPlant(r.Context(), hh, f.input(), &p)
+	if err != nil {
+		s.internal(w, hh, "checking plant", err)
 		return
 	}
-	if !f.ok() {
+	if f.refuse(errs); !f.ok() {
 		s.renderForm(w, r, hh, http.StatusBadRequest, "Add a plant", "/plants/new", "Add plant", f, "")
 		return
 	}
-	created, err := s.Plants.Create(r.Context(), hh.ID, p)
+	created, err := s.createPlant(r.Context(), hh, p, watered, "web")
 	if err != nil {
-		s.internal(w, hh, "creating plant", err)
+		s.internal(w, hh, "adding plant", err)
 		return
-	}
-	if watered != nil {
-		slug := domain.WaterSlug
-		if _, err := s.Events.Add(r.Context(), hh.ID, domain.CareEvent{
-			PlantID:  created.ID,
-			Kind:     domain.Water,
-			TaskSlug: &slug,
-			DoneAt:   *watered,
-			Source:   "web",
-		}); err != nil {
-			s.internal(w, hh, "logging last watering", err)
-			return
-		}
 	}
 	s.redirect(w, r, "/plants/"+created.ID.String())
 }
@@ -238,13 +227,12 @@ func (s *Server) editPlantPOST(w http.ResponseWriter, r *http.Request, hh domain
 		return
 	}
 	f := parsePlantForm(r)
-	f.apply(&p)
-	s.bindSoleTadoRoom(r.Context(), hh, &p)
-	if err := s.chooseSpecies(r.Context(), hh, &f, &p); err != nil {
-		s.internal(w, hh, "loading species", err)
+	errs, err := s.checkPlant(r.Context(), hh, f.input(), &p)
+	if err != nil {
+		s.internal(w, hh, "checking plant", err)
 		return
 	}
-	if !f.ok() {
+	if f.refuse(errs); !f.ok() {
 		s.renderForm(w, r, hh, http.StatusBadRequest, "Edit "+p.Name, "/plants/"+p.ID.String()+"/edit", "Save", f, p.ID.String())
 		return
 	}
@@ -352,9 +340,10 @@ func (s *Server) renderFormWith(w http.ResponseWriter, r *http.Request, hh domai
 		s.internal(w, hh, "listing species", err)
 		return
 	}
-	rooms := s.listRooms(r.Context(), hh)
-	if id, ok := soleTadoRoom(rooms); ok && f.TadoRoomID == "" {
-		f.TadoRoomID = id
+	rooms, err := s.Rooms.List(r.Context(), hh.ID)
+	if err != nil {
+		s.internal(w, hh, "listing rooms", err)
+		return
 	}
 	nav := "add"
 	if plantID != "" {
@@ -369,7 +358,6 @@ func (s *Server) renderFormWith(w http.ResponseWriter, r *http.Request, hh domai
 		Form:              f,
 		Species:           species,
 		Rooms:             rooms,
-		UseRoomSelect:     len(rooms) > 1,
 		AdvancedOpen:      f.advancedOpen(),
 		Drafted:           drafted,
 		New:               plantID == "",
@@ -461,30 +449,27 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request, hh domain.Ho
 		return
 	}
 
-	t := store.CareTask{
-		PlantID:  p.ID,
-		TaskSlug: slug,
-		Enabled:  r.FormValue("enabled") != "",
-	}
+	in := taskInput{Enabled: r.FormValue("enabled") != ""}
 	if raw := strings.TrimSpace(r.FormValue("interval_days")); raw != "" {
 		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > 3650 {
-			http.Error(w, "interval_days must be a whole number of days from 1 to 3650", http.StatusBadRequest)
+		if err != nil {
+			http.Error(w, badTaskInterval, http.StatusBadRequest)
 			return
 		}
-		// Water is scheduled from the reservoir model, not an interval; the
-		// plant-level base_interval_days_override is its knob (SPEC §7.7).
-		if kind != domain.Water {
-			t.IntervalDaysOverride = &n
-		}
+		in.IntervalDays = &n
 	}
 	if raw := strings.TrimSpace(r.FormValue("snooze_until")); raw != "" {
-		d, err := parseISODate(raw)
+		d, err := domain.ParseDate(raw)
 		if err != nil {
 			http.Error(w, "snooze_until must be a date as YYYY-MM-DD", http.StatusBadRequest)
 			return
 		}
-		t.SnoozedUntil = &d
+		in.SnoozeUntil = &d
+	}
+	t, errs := in.control(p.ID, slug, kind)
+	if msg := errs["interval_days"]; msg != "" {
+		http.Error(w, msg, http.StatusBadRequest)
+		return
 	}
 	if _, err := s.Tasks.Upsert(ctx, hh.ID, t); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -495,12 +480,4 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request, hh domain.Ho
 		return
 	}
 	s.redirect(w, r, "/plants/"+p.ID.String())
-}
-
-func parseISODate(raw string) (domain.Date, error) {
-	t, err := time.Parse("2006-01-02", raw)
-	if err != nil {
-		return domain.Date{}, err
-	}
-	return domain.Date{Year: t.Year(), Month: t.Month(), Day: t.Day()}, nil
 }

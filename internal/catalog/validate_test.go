@@ -71,6 +71,8 @@ func TestValidateReportsEveryFailureWithItsField(t *testing.T) {
 		{"dormant month repeated", func(s *domain.Species) { s.DormantMonths = []time.Month{11, 12, 11} }, "dormant_months", "entry 11 appears more than once"},
 		{"min interval not below base", func(s *domain.Species) { s.MinIntervalDays = s.BaseIntervalDays }, "min_interval_days", "not less than base_interval_days"},
 		{"min interval zero", func(s *domain.Species) { s.MinIntervalDays = 0 }, "min_interval_days", "must be at least 1"},
+		{"max interval endless", func(s *domain.Species) { s.MaxIntervalDays = 3000000000 }, "max_interval_days", "over 3650"},
+		{"slug endless", func(s *domain.Species) { s.Slug = strings.Repeat("x", 201) }, "slug", "longer than 200"},
 		{"base interval not below max", func(s *domain.Species) { s.MaxIntervalDays = s.BaseIntervalDays }, "max_interval_days", "not less than max_interval_days"},
 	}
 	for _, tt := range tests {

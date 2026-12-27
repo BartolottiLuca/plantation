@@ -47,12 +47,16 @@ func testUI(t *testing.T, extra func(*memDB, *Server)) (*Server, *memDB, *http.S
 	clock := &care.NoopClock{Instant: testNow}
 	db := newMem(clock)
 	db.addSpecies(fixtureSpecies())
+	rooms := newMemRooms()
 	s := NewServer(Server{
 		Actor:   headerActor,
 		Plants:  db,
 		Species: memSpecies{db},
 		Events:  db,
 		Clock:   clock,
+		Rooms:   rooms,
+		Climate: rooms,
+		Tokens:  &memTokens{},
 		Targets: memTargets{hhA: secretWebhook, hhB: secretWebhook},
 	})
 	if extra != nil {
@@ -83,7 +87,7 @@ func doPOST(t *testing.T, h http.Handler, path string, form url.Values) *httptes
 func doGETAs(t *testing.T, h http.Handler, hh domain.HouseholdID, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, path, nil)
-	req.Header.Set(householdHeader, hh.String())
+	req.Header.Set(actAsHeader, hh.String())
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
@@ -511,7 +515,7 @@ func TestCarePostHTMXFragmentAndVoid(t *testing.T) {
 		t.Fatalf("HTMX care POST should return an empty fragment, got %q", html(hx))
 	}
 
-	events, err := db.SinceDate(context.Background(), hhA, p.ID, domain.Water, historyFrom)
+	events, err := db.History(context.Background(), hhA, p.ID)
 	if err != nil || len(events) < 2 {
 		t.Fatalf("events = %+v err=%v", events, err)
 	}
@@ -569,6 +573,9 @@ func TestWriteTokenRequiredOnPOST(t *testing.T) {
 	s := NewServer(Server{
 		Actor:      headerActor,
 		Plants:     db,
+		Rooms:      newMemRooms(),
+		Climate:    newMemRooms(),
+		Tokens:     &memTokens{},
 		Species:    memSpecies{db},
 		Events:     db,
 		Clock:      clock,
@@ -598,53 +605,44 @@ func TestDigestFailedBanner(t *testing.T) {
 	assertContains(t, rec, "Last digest failed")
 }
 
-func TestRoomPickerHiddenWhenOnlyOneRoom(t *testing.T) {
-	_, _, mux := testUI(t, func(_ *memDB, s *Server) {
-		s.Rooms = roomsByHousehold{hhA: {{RoomID: "living", Name: "Living room", TempC: 21, HumidityPct: 50, ObservedAt: testNow}}}
-	})
-	rec := doGET(t, mux, "/plants/new")
-	assertStatus(t, rec, http.StatusOK)
-	assertContains(t, rec, `type="hidden"`, `name="tado_room_id"`, `value="living"`)
-	assertNotContains(t, rec, "Tado room", "Living room")
-}
+func TestPlantFormOffersTheHouseholdsRooms(t *testing.T) {
+	s, db, mux := testUI(t, nil)
+	rooms := s.Rooms.(*memRooms)
+	none := doGET(t, mux, "/plants/new")
+	assertStatus(t, none, http.StatusOK)
+	assertContains(t, none, `href="/settings/rooms"`)
+	assertNotContains(t, none, `name="room_id"`)
 
-func TestRoomPickerWhenMultipleRooms(t *testing.T) {
-	_, _, mux := testUI(t, func(_ *memDB, s *Server) {
-		s.Rooms = roomsByHousehold{hhA: {
-			{RoomID: "living", Name: "Living room", TempC: 21, HumidityPct: 50, ObservedAt: testNow},
-			{RoomID: "hall", Name: "Hall", TempC: 19, HumidityPct: 48, ObservedAt: testNow},
-		}}
-	})
-	rec := doGET(t, mux, "/plants/new")
-	assertStatus(t, rec, http.StatusOK)
-	assertContains(t, rec, "<select", "Living room", "Hall", "id=\"tado_room_id\"")
-}
+	living := rooms.add(hhA, "Living room", "")
+	theirs := rooms.add(hhB, "Attic", "")
+	picked := func(r domain.Room) string { return `value="` + r.ID.String() + `" selected` }
+	assertContains(t, doGET(t, mux, "/plants/new"), `name="room_id"`, picked(living))
+	hall := rooms.add(hhA, "Hall", "7")
+	two := doGET(t, mux, "/plants/new")
+	assertContains(t, two, "Living room", "Hall")
+	assertNotContains(t, two, picked(living), picked(hall), "Attic")
 
-func TestCreateAssignsSoleTadoRoom(t *testing.T) {
-	_, db, mux := testUI(t, func(_ *memDB, s *Server) {
-		s.Rooms = roomsByHousehold{hhA: {{RoomID: "living", Name: "Living room", TempC: 21, HumidityPct: 50, ObservedAt: testNow}}}
-	})
-	created := doPOST(t, mux, "/plants/new", validPlantForm("Basil"))
-	assertStatus(t, created, http.StatusSeeOther)
+	form := validPlantForm("Basil")
+	form.Set("room_id", hall.ID.String())
+	assertStatus(t, doPOST(t, mux, "/plants/new", form), http.StatusSeeOther)
 	rows, err := db.List(context.Background(), hhA)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || len(rows) != 1 || rows[0].Plant.RoomID == nil || *rows[0].Plant.RoomID != hall.ID {
+		t.Fatalf("plants = %+v, %v; want Basil in the hall", rows, err)
 	}
-	if len(rows) != 1 || rows[0].Plant.TadoRoomID == nil || *rows[0].Plant.TadoRoomID != "living" {
-		t.Fatalf("plant = %+v", rows)
-	}
-}
+	edit := "/plants/" + rows[0].Plant.ID.String() + "/edit"
+	assertContains(t, doGET(t, mux, edit), picked(hall))
 
-func TestTadoRoomTextFieldWithoutLister(t *testing.T) {
-	_, _, mux := testUI(t, nil)
-	rec := doGET(t, mux, "/plants/new")
-	assertStatus(t, rec, http.StatusOK)
-	assertContains(t, rec, `name="tado_room_id"`)
-	if strings.Contains(html(rec), "<select") && strings.Contains(html(rec), "tado_room_id") {
-		// species picker is a select; tado should be an input when no rooms
-		if !strings.Contains(html(rec), `<input id="tado_room_id"`) {
-			t.Fatalf("expected tado text input\n%s", html(rec))
+	for name, id := range map[string]string{"another household's": theirs.ID.String(), "a made-up": uuid.NewString(), "a malformed": "7"} {
+		form.Set("room_id", id)
+		rec := doPOST(t, mux, edit, form)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(html(rec), "Unknown room") {
+			t.Errorf("%s room = %d, want 400 and Unknown room", name, rec.Code)
 		}
+	}
+	form.Set("room_id", "")
+	assertStatus(t, doPOST(t, mux, edit, form), http.StatusSeeOther)
+	if p, _ := db.Get(context.Background(), hhA, rows[0].Plant.ID); p.RoomID != nil {
+		t.Errorf("room after choosing none = %v", p.RoomID)
 	}
 }
 

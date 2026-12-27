@@ -147,13 +147,13 @@ type SpeciesTask struct {
 }
 
 type Plant struct {
-	ID         uuid.UUID
-	Name       string
-	SpeciesID  uuid.UUID
-	Location   Location
-	Place      string
-	TadoRoomID *string
-	InGround   bool
+	ID        uuid.UUID
+	Name      string
+	SpeciesID uuid.UUID
+	Location  Location
+	Place     string
+	RoomID    *uuid.UUID // one of the household's rooms; nil when its climate is unknown
+	InGround  bool
 	// PotDiameterCM is centimeters, what a person measures with a tape and reads
 	// off a label; 0 when InGround. care.Effective converts to millimeters for
 	// the reservoir model, which works in the same unit as ET0 and rainfall.
@@ -178,7 +178,10 @@ type Overrides struct {
 }
 
 type CareEvent struct {
-	ID      int64
+	ID int64
+	// UID is what the API calls the event. The client that logs it chooses it, so
+	// that sending it twice logs it once (SPEC §21). Unique within its plant.
+	UID     uuid.UUID
 	PlantID uuid.UUID
 	Kind    TaskKind
 	// TaskSlug names the species task this event satisfies. It is nil on every

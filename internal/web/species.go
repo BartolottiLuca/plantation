@@ -106,6 +106,18 @@ func (a Actor) mayChange(sp domain.Species) bool {
 	return sp.HouseholdID != nil || a.Operator
 }
 
+var sharedSpecies = &refusal{
+	Code: codeForbidden, Message: "This species is shared by every household, so only the operator can change it.",
+}
+
+// saveSpecies puts sp where current is kept: the shared catalog or hh's own.
+func (s *Server) saveSpecies(ctx context.Context, hh domain.Household, current, sp domain.Species) error {
+	if current.HouseholdID == nil {
+		return s.Species.UpdateShared(ctx, sp)
+	}
+	return s.Species.Update(ctx, hh.ID, sp)
+}
+
 func (s *Server) speciesList(w http.ResponseWriter, r *http.Request, a Actor) {
 	hh := a.Household
 	all, err := s.Species.List(r.Context(), hh.ID)
@@ -171,33 +183,53 @@ func (s *Server) draftPOST(w http.ResponseWriter, r *http.Request, a Actor) {
 		Notes:     strings.TrimSpace(r.FormValue("notes")),
 	}
 	ask := askData{page: s.page(r, hh, "add"), Name: req.Name, LabelText: req.LabelText, Notes: req.Notes, Operator: a.Operator}
-	if err := req.Validate(); err != nil {
-		ask.Error = capitalise(err.Error()) + "."
-		s.render(w, http.StatusBadRequest, "species_ask.html", ask)
+	id, matches, err := s.startDraft(r.Context(), a, req, r.FormValue("anyway") == "1")
+	if no := asRefusal(err); no != nil {
+		ask.Error = no.Message
+		s.render(w, no.pageStatus(), "species_ask.html", ask)
 		return
 	}
-	if r.FormValue("anyway") != "1" {
-		all, err := s.Species.List(r.Context(), hh.ID)
-		if err != nil {
-			s.internal(w, hh, "listing species", err)
-			return
-		}
-		if ask.Matches = matchSpecies(all, req.Name); len(ask.Matches) > 0 {
-			s.render(w, http.StatusOK, "species_ask.html", ask)
-			return
-		}
-	}
-	if !s.draftLimit.Allow(hh.ID, s.Clock.Now()) {
-		ask.Error = "That is a lot of drafts for one hour. Try again a little later, or fill the species in by hand."
-		s.render(w, http.StatusTooManyRequests, "species_ask.html", ask)
-		return
-	}
-	id, err := s.drafts.start(s.Clock.Now(), hh.ID, req, s.draftAndSave(a, req))
 	if err != nil {
 		s.internal(w, hh, "starting species draft", err)
 		return
 	}
+	if len(matches) > 0 {
+		ask.Matches = matches
+		s.render(w, http.StatusOK, "species_ask.html", ask)
+		return
+	}
 	s.redirect(w, r, "/drafts/"+id)
+}
+
+// startDraft either begins a draft or, unless it is wanted anyway, returns the
+// species that the name could already mean and begins none.
+func (s *Server) startDraft(ctx context.Context, a Actor, req species.Request, anyway bool) (id string, matches []domain.Species, err error) {
+	if err := req.Validate(); err != nil {
+		no := &refusal{Code: codeInvalid, Message: capitalise(err.Error()) + "."}
+		var wrong *species.RequestError
+		if errors.As(err, &wrong) {
+			no.Fields = fieldErrors{wrong.Field: no.Message}
+		}
+		return "", nil, no
+	}
+	hh := a.Household.ID
+	if !anyway {
+		all, err := s.Species.List(ctx, hh)
+		if err != nil {
+			return "", nil, fmt.Errorf("listing species: %w", err)
+		}
+		if matches = matchSpecies(all, req.Name); len(matches) > 0 {
+			return "", matches, nil
+		}
+	}
+	now := s.Clock.Now()
+	if !s.draftLimit.Allow(hh, now) {
+		return "", nil, &refusal{
+			Code: codeRateLimited, Message: "That is a lot of drafts for one hour. Try again a little later, or fill the species in by hand.",
+		}
+	}
+	id, err = s.drafts.start(now, hh, req, s.draftAndSave(a, req))
+	return id, nil, err
 }
 
 // matchSpecies finds the species a typed name could already mean: its slug,
@@ -470,7 +502,7 @@ func (s *Server) editSpeciesPOST(w http.ResponseWriter, r *http.Request, a Actor
 		return
 	}
 	if !a.mayChange(current) {
-		http.Error(w, "this species is shared by every household, so only the operator can change it", http.StatusForbidden)
+		http.Error(w, sharedSpecies.Message, sharedSpecies.pageStatus())
 		return
 	}
 	f := parseSpeciesForm(r)
@@ -489,13 +521,7 @@ func (s *Server) editSpeciesPOST(w http.ResponseWriter, r *http.Request, a Actor
 		s.renderSpeciesForm(w, r, hh, http.StatusOK, data)
 		return
 	}
-	var err error
-	if current.HouseholdID == nil {
-		err = s.Species.UpdateShared(r.Context(), sp)
-	} else {
-		err = s.Species.Update(r.Context(), hh.ID, sp)
-	}
-	if err != nil {
+	if err := s.saveSpecies(r.Context(), hh, current, sp); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			s.notFound(w)
 			return

@@ -38,10 +38,10 @@ func target(pattern string) (method, path string) {
 
 func TestNoRouteWorksWithoutASession(t *testing.T) {
 	ui := accounts(t, nil)
-	if len(ui.mux.patterns) < 40 {
-		t.Fatalf("only %d routes were recorded", len(ui.mux.patterns))
+	if len(ui.mux.pages()) < 40 {
+		t.Fatalf("only %d routes were recorded", len(ui.mux.pages()))
 	}
-	for _, pattern := range ui.mux.patterns {
+	for _, pattern := range ui.mux.pages() {
 		method, path := target(pattern)
 		for name, hdr := range map[string]http.Header{
 			"no cookie":    {},
@@ -77,12 +77,12 @@ func TestSignInOffHasNoCookiesAndNoAccountRoutes(t *testing.T) {
 	})
 	s.Register(off)
 	there := map[string]bool{}
-	for _, p := range off.patterns {
+	for _, p := range off.pages() {
 		there[p] = true
 	}
 
 	added := 0
-	for _, pattern := range on.mux.patterns {
+	for _, pattern := range on.mux.pages() {
 		method, path := target(pattern)
 		rec := doHdr(t, off, method, path, nil, nil)
 		if len(rec.Result().Cookies()) != 0 {
@@ -115,7 +115,7 @@ func TestCrossSitePostsAreRefused(t *testing.T) {
 		"signed in":   {on.mux, on.as(operatorEmail)},
 		"sign-in off": {offMux, http.Header{}},
 	} {
-		for _, pattern := range tc.mux.patterns {
+		for _, pattern := range tc.mux.pages() {
 			method, path := target(pattern)
 			if method != http.MethodPost {
 				continue

@@ -17,6 +17,7 @@ import (
 	"github.com/BartolottiLuca/plantation/internal/climate"
 	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/BartolottiLuca/plantation/internal/store"
+	"github.com/google/uuid"
 )
 
 const (
@@ -28,23 +29,18 @@ const (
 	debugBodyCap     = 8 << 10
 	maxFetchAttempts = 3
 	retryBackoff     = 50 * time.Millisecond
-
-	minTempC    = 0.0
-	maxTempC    = 45.0
-	minHumidity = 10.0
-	maxHumidity = 95.0
 )
 
 // ClimateStore is the persistence seam Sample writes through.
 // *store.ClimateRepo satisfies it with no adapter.
 type ClimateStore interface {
-	AddSamples(ctx context.Context, hh domain.HouseholdID, samples []store.ClimateSample) error
+	AddSamples(ctx context.Context, hh domain.HouseholdID, samples []store.ClimateSample) (int, error)
 }
 
-// PlantRooms is the plant list Sample uses to decide which of a household's
-// rooms to persist. *store.PlantRepo satisfies it with no adapter.
-type PlantRooms interface {
-	List(ctx context.Context, hh domain.HouseholdID) ([]store.PlantWithSpecies, error)
+// RoomSource names the household's rooms that Sample persists readings for.
+// *store.RoomRepo satisfies it with no adapter.
+type RoomSource interface {
+	TadoInUse(ctx context.Context, hh domain.HouseholdID) ([]domain.Room, error)
 }
 
 // Sampler turns a household's linked Tado X account into per-room climate
@@ -60,7 +56,7 @@ type PlantRooms interface {
 type Sampler struct {
 	auth       *Client
 	climate    ClimateStore
-	plants     PlantRooms
+	rooms      RoomSource
 	httpClient *http.Client
 	clock      Clock
 	meURL      string
@@ -94,13 +90,13 @@ func WithHopsBaseURL(raw string) SamplerOption {
 }
 
 // NewSampler builds a rooms/climate sampler that borrows tokens from auth.
-// climate and plants may be nil when the caller only needs Rooms/Status
-// (the plant-form picker); Sample is then a no-op.
-func NewSampler(auth *Client, climate ClimateStore, plants PlantRooms, opts ...SamplerOption) *Sampler {
+// climate and rooms may be nil when the caller only needs Rooms/Status; Sample
+// is then a no-op.
+func NewSampler(auth *Client, climate ClimateStore, rooms RoomSource, opts ...SamplerOption) *Sampler {
 	s := &Sampler{
 		auth:       auth,
 		climate:    climate,
-		plants:     plants,
+		rooms:      rooms,
 		httpClient: &http.Client{Timeout: httpTimeout},
 		meURL:      defaultMeURL,
 		hopsBase:   defaultHopsBaseURL,
@@ -134,7 +130,7 @@ func NewSampler(auth *Client, climate ClimateStore, plants PlantRooms, opts ...S
 var (
 	_ climate.IndoorClimateProvider = (*Sampler)(nil)
 	_ ClimateStore                  = (*store.ClimateRepo)(nil)
-	_ PlantRooms                    = (*store.PlantRepo)(nil)
+	_ RoomSource                    = (*store.RoomRepo)(nil)
 )
 
 // Rooms returns one current reading per room of hh's linked home with a
@@ -174,32 +170,37 @@ func (s *Sampler) Rooms(ctx context.Context, hh domain.HouseholdID) ([]climate.R
 	return rooms, nil
 }
 
-// Sample persists, under hh, one ClimateSample per room of hh's home that has
-// at least one of hh's active plants mapped to it. ObservedAt is truncated to
-// a 30-minute UTC bucket so a double tick cannot double-insert (the store PK
-// is (household_id, tado_room_id, observed_at)).
+// Sample persists one ClimateSample per room of hh that is fed by Tado and has
+// an active plant. ObservedAt is truncated to a 30-minute UTC bucket so a double
+// tick cannot double-insert (the store PK is (room_id, observed_at)).
 func (s *Sampler) Sample(ctx context.Context, hh domain.HouseholdID) error {
 	if s == nil {
 		return nil
 	}
-	rooms, err := s.Rooms(ctx, hh)
-	if err != nil || len(rooms) == 0 {
+	readings, err := s.Rooms(ctx, hh)
+	if err != nil || len(readings) == 0 {
 		return nil
 	}
-	if s.plants == nil || s.climate == nil {
+	if s.rooms == nil || s.climate == nil {
 		return nil
 	}
-	mapped, ok := s.mappedRoomIDs(ctx, hh)
-	if !ok {
+	inUse, err := s.rooms.TadoInUse(ctx, hh)
+	if err != nil {
+		logFor(hh).Error("listing rooms for climate sample failed", "op", "tado_sample")
 		return nil
 	}
-	samples := make([]store.ClimateSample, 0, len(rooms))
-	for _, r := range rooms {
-		if _, yes := mapped[r.RoomID]; !yes {
+	ours := make(map[string]uuid.UUID, len(inUse))
+	for _, r := range inUse {
+		ours[r.TadoRoomID] = r.ID
+	}
+	samples := make([]store.ClimateSample, 0, len(inUse))
+	for _, r := range readings {
+		id, ok := ours[r.RoomID]
+		if !ok {
 			continue
 		}
 		samples = append(samples, store.ClimateSample{
-			RoomID:      r.RoomID,
+			RoomID:      id,
 			ObservedAt:  bucketUTC(r.ObservedAt),
 			TempC:       r.TempC,
 			HumidityPct: r.HumidityPct,
@@ -208,7 +209,7 @@ func (s *Sampler) Sample(ctx context.Context, hh domain.HouseholdID) error {
 	if len(samples) == 0 {
 		return nil
 	}
-	if err := s.climate.AddSamples(ctx, hh, samples); err != nil {
+	if _, err := s.climate.AddSamples(ctx, hh, samples); err != nil {
 		logFor(hh).Error("persisting climate samples failed", "op", "tado_sample")
 		return nil
 	}
@@ -313,25 +314,6 @@ func (s *Sampler) persistHomeID(ctx context.Context, hh domain.HouseholdID, home
 		next.HomeID = &id
 		return w.Write(ctx, next)
 	})
-}
-
-func (s *Sampler) mappedRoomIDs(ctx context.Context, hh domain.HouseholdID) (map[string]struct{}, bool) {
-	plants, err := s.plants.List(ctx, hh)
-	if err != nil {
-		logFor(hh).Error("listing plants for climate sample failed", "op", "tado_sample")
-		return nil, false
-	}
-	mapped := make(map[string]struct{})
-	for _, row := range plants {
-		if !row.Plant.Active {
-			continue
-		}
-		if row.Plant.TadoRoomID == nil || *row.Plant.TadoRoomID == "" {
-			continue
-		}
-		mapped[*row.Plant.TadoRoomID] = struct{}{}
-	}
-	return mapped, true
 }
 
 func (s *Sampler) roomsURL(homeID string) string {
@@ -612,7 +594,7 @@ func parseOneRoom(log *slog.Logger, item any, observedAt time.Time) (climate.Roo
 		log.Info("tado room skipped: no usable sensor reading", "op", "tado_rooms", "room_id", id)
 		return climate.RoomClimate{}, false
 	}
-	if temp < minTempC || temp > maxTempC || hum < minHumidity || hum > maxHumidity {
+	if climate.SensorFault(temp, hum) {
 		log.Info("tado room skipped: sensor fault",
 			"op", "tado_rooms",
 			"room_id", id,

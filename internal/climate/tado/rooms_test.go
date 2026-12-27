@@ -19,6 +19,7 @@ import (
 	"github.com/BartolottiLuca/plantation/internal/climate"
 	"github.com/BartolottiLuca/plantation/internal/domain"
 	"github.com/BartolottiLuca/plantation/internal/store"
+	"github.com/google/uuid"
 )
 
 const testAccess = "test-access-token"
@@ -59,27 +60,30 @@ func linkedToken(clk Clock, homeID *string) store.TadoToken {
 	}
 }
 
-type fakePlants struct {
-	rows map[domain.HouseholdID][]store.PlantWithSpecies
-	err  error
+type fakeRooms struct {
+	inUse map[domain.HouseholdID][]domain.Room
+	err   error
 }
 
-func plantsFor(hh domain.HouseholdID, rows ...store.PlantWithSpecies) *fakePlants {
-	return &fakePlants{rows: map[domain.HouseholdID][]store.PlantWithSpecies{hh: rows}}
+func roomsFor(hh domain.HouseholdID, tadoIDs ...string) *fakeRooms {
+	f := &fakeRooms{inUse: map[domain.HouseholdID][]domain.Room{}}
+	f.add(hh, tadoIDs...)
+	return f
 }
 
-func (f *fakePlants) List(_ context.Context, hh domain.HouseholdID) ([]store.PlantWithSpecies, error) {
-	if f.err != nil {
-		return nil, f.err
+func (f *fakeRooms) add(hh domain.HouseholdID, tadoIDs ...string) {
+	for _, id := range tadoIDs {
+		f.inUse[hh] = append(f.inUse[hh], domain.Room{ID: ourRoom(hh, id), Source: domain.RoomTado, TadoRoomID: id})
 	}
-	return f.rows[hh], nil
 }
 
-func plantIn(room string, active bool) store.PlantWithSpecies {
-	id := room
-	return store.PlantWithSpecies{
-		Plant: domain.Plant{Name: "plant-" + room, Active: active, TadoRoomID: &id},
-	}
+func (f *fakeRooms) TadoInUse(_ context.Context, hh domain.HouseholdID) ([]domain.Room, error) {
+	return f.inUse[hh], f.err
+}
+
+// ourRoom is the id hh's own room has for one of Tado's.
+func ourRoom(hh domain.HouseholdID, tadoID string) uuid.UUID {
+	return uuid.NewSHA1(uuid.UUID(hh), []byte(tadoID))
 }
 
 // recordingClimate keeps samples per household and drops a repeat of
@@ -91,7 +95,7 @@ type recordingClimate struct {
 	err   error
 }
 
-func (r *recordingClimate) AddSamples(_ context.Context, hh domain.HouseholdID, samples []store.ClimateSample) error {
+func (r *recordingClimate) AddSamples(_ context.Context, hh domain.HouseholdID, samples []store.ClimateSample) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.calls == nil {
@@ -100,8 +104,9 @@ func (r *recordingClimate) AddSamples(_ context.Context, hh domain.HouseholdID, 
 	}
 	r.calls[hh]++
 	if r.err != nil {
-		return r.err
+		return 0, r.err
 	}
+	added := 0
 	for _, s := range samples {
 		dup := false
 		for _, existing := range r.rows[hh] {
@@ -112,9 +117,10 @@ func (r *recordingClimate) AddSamples(_ context.Context, hh domain.HouseholdID, 
 		}
 		if !dup {
 			r.rows[hh] = append(r.rows[hh], s)
+			added++
 		}
 	}
-	return nil
+	return added, nil
 }
 
 func (r *recordingClimate) snapshot(hh domain.HouseholdID) (calls int, rows []store.ClimateSample) {
@@ -230,12 +236,12 @@ func twoLinkedHouseholds(clk Clock) *fakeRepo {
 	return repo
 }
 
-func newTestSampler(t *testing.T, repo *fakeRepo, srv *httptest.Server, climate ClimateStore, plants PlantRooms) (*Sampler, *fakeClock) {
+func newTestSampler(t *testing.T, repo *fakeRepo, srv *httptest.Server, climate ClimateStore, rooms RoomSource) (*Sampler, *fakeClock) {
 	t.Helper()
 	clk := newFakeClock(time.Date(2026, 9, 16, 12, 17, 0, 0, time.UTC))
 	c := NewClient(repo, WithClock(clk))
 	c.baseURL = "http://127.0.0.1:1" // refresh must not be reached unless a test overrides
-	s := NewSampler(c, climate, plants,
+	s := NewSampler(c, climate, rooms,
 		WithMeURL(srv.URL+"/api/v2/me"),
 		WithHopsBaseURL(srv.URL),
 		WithSamplerClock(clk),
@@ -476,8 +482,8 @@ func TestSample_TwiceWithinBucketInsertsOneRow(t *testing.T) {
 	defer srv.Close()
 
 	clim := &recordingClimate{}
-	plants := plantsFor(hhA, plantIn("1", true))
-	s, _ := newTestSampler(t, repoWith(linkedToken(clk, strp("12345"))), srv, clim, plants)
+	inUse := roomsFor(hhA, "1")
+	s, _ := newTestSampler(t, repoWith(linkedToken(clk, strp("12345"))), srv, clim, inUse)
 
 	if err := s.Sample(context.Background(), hhA); err != nil {
 		t.Fatalf("first Sample: %v", err)
@@ -494,7 +500,7 @@ func TestSample_TwiceWithinBucketInsertsOneRow(t *testing.T) {
 		t.Fatalf("persisted rows = %d, want 1", len(rows))
 	}
 	wantAt := time.Date(2026, 9, 16, 12, 0, 0, 0, time.UTC)
-	if rows[0].RoomID != "1" || !rows[0].ObservedAt.Equal(wantAt) {
+	if rows[0].RoomID != ourRoom(hhA, "1") || !rows[0].ObservedAt.Equal(wantAt) {
 		t.Errorf("row = %+v, want room 1 at %v", rows[0], wantAt)
 	}
 	if rows[0].TempC != 21.4 || rows[0].HumidityPct != 47.2 {
@@ -508,9 +514,9 @@ func TestSample_NewBucketInsertsSecondRow(t *testing.T) {
 	defer srv.Close()
 
 	clim := &recordingClimate{}
-	plants := plantsFor(hhA, plantIn("1", true))
+	inUse := roomsFor(hhA, "1")
 	repo := repoWith(linkedToken(newFakeClock(fixed), strp("12345")))
-	s, clk := newTestSampler(t, repo, srv, clim, plants)
+	s, clk := newTestSampler(t, repo, srv, clim, inUse)
 
 	if err := s.Sample(context.Background(), hhA); err != nil {
 		t.Fatalf("first Sample: %v", err)
@@ -527,24 +533,20 @@ func TestSample_NewBucketInsertsSecondRow(t *testing.T) {
 	}
 }
 
-func TestSample_UnmappedAndInactiveNotPersisted(t *testing.T) {
+func TestSample_RoomsNotInUseAreNotPersisted(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 9, 16, 12, 17, 0, 0, time.UTC))
 	srv := startTadoAPI(t, readTestdata(t, "me.json"), readTestdata(t, "rooms.json"), 0, 0)
 	defer srv.Close()
 
 	clim := &recordingClimate{}
-	plants := plantsFor(hhA,
-		plantIn("2", false),
-		store.PlantWithSpecies{Plant: domain.Plant{Name: "no-room", Active: true}},
-		plantIn("1", true),
-	)
-	s, _ := newTestSampler(t, repoWith(linkedToken(clk, strp("12345"))), srv, clim, plants)
+	inUse := roomsFor(hhA, "1", "gone from tado")
+	s, _ := newTestSampler(t, repoWith(linkedToken(clk, strp("12345"))), srv, clim, inUse)
 
 	if err := s.Sample(context.Background(), hhA); err != nil {
 		t.Fatalf("Sample: %v", err)
 	}
 	calls, rows := clim.snapshot(hhA)
-	if calls != 1 || len(rows) != 1 || rows[0].RoomID != "1" {
+	if calls != 1 || len(rows) != 1 || rows[0].RoomID != ourRoom(hhA, "1") {
 		t.Errorf("calls=%d rows=%+v, want one row for room 1", calls, rows)
 	}
 }
@@ -554,11 +556,9 @@ func TestSample_RoomOneInTwoHouseholdsIsTwoSeries(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 9, 16, 12, 17, 0, 0, time.UTC))
 	repo := twoLinkedHouseholds(clk)
 	clim := &recordingClimate{}
-	plants := &fakePlants{rows: map[domain.HouseholdID][]store.PlantWithSpecies{
-		hhA: {plantIn("1", true)},
-		hhB: {plantIn("1", true)},
-	}}
-	s, _ := newTestSampler(t, repo, startTwoHomes(t), clim, plants)
+	inUse := roomsFor(hhA, "1")
+	inUse.add(hhB, "1")
+	s, _ := newTestSampler(t, repo, startTwoHomes(t), clim, inUse)
 
 	for _, h := range []tadoHome{homeA, homeB} {
 		if err := s.Sample(context.Background(), h.hh); err != nil {
@@ -575,7 +575,7 @@ func TestSample_RoomOneInTwoHouseholdsIsTwoSeries(t *testing.T) {
 		if len(rows) != 1 {
 			t.Fatalf("household %s: persisted rows = %+v, want one sample for its room 1", h.hh, rows)
 		}
-		if rows[0].RoomID != "1" || !rows[0].ObservedAt.Equal(wantAt) {
+		if rows[0].RoomID != ourRoom(h.hh, "1") || !rows[0].ObservedAt.Equal(wantAt) {
 			t.Errorf("household %s: row = %+v, want room 1 at %v", h.hh, rows[0], wantAt)
 		}
 		if rows[0].TempC != h.tempC || rows[0].HumidityPct != h.humPct {
@@ -594,10 +594,10 @@ func TestSample_RoomOneInTwoHouseholdsIsTwoSeries(t *testing.T) {
 	}
 }
 
-func TestSample_PersistsOnlyRoomsTheHouseholdsOwnPlantsUse(t *testing.T) {
+func TestSample_PersistsOnlyTheHouseholdsOwnRoomsInUse(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 9, 16, 12, 17, 0, 0, time.UTC))
 	clim := &recordingClimate{}
-	s, _ := newTestSampler(t, twoLinkedHouseholds(clk), startTwoHomes(t), clim, plantsFor(hhA, plantIn("1", true)))
+	s, _ := newTestSampler(t, twoLinkedHouseholds(clk), startTwoHomes(t), clim, roomsFor(hhA, "1"))
 
 	for _, hh := range []domain.HouseholdID{hhA, hhB} {
 		if err := s.Sample(context.Background(), hh); err != nil {
@@ -606,10 +606,10 @@ func TestSample_PersistsOnlyRoomsTheHouseholdsOwnPlantsUse(t *testing.T) {
 	}
 
 	if _, rows := clim.snapshot(hhA); len(rows) != 1 {
-		t.Errorf("household A rows = %+v, want its mapped room 1", rows)
+		t.Errorf("household A rows = %+v, want its room 1", rows)
 	}
 	if calls, rows := clim.snapshot(hhB); calls != 0 || len(rows) != 0 {
-		t.Errorf("household B calls=%d rows=%+v, want nothing: only A has a plant in a room 1", calls, rows)
+		t.Errorf("household B calls=%d rows=%+v, want nothing: only A has a room 1 in use", calls, rows)
 	}
 }
 
@@ -623,8 +623,8 @@ func TestSample_OutOfRangeDropped(t *testing.T) {
 	defer srv.Close()
 
 	clim := &recordingClimate{}
-	plants := plantsFor(hhA, plantIn("1", true), plantIn("2", true))
-	s, _ := newTestSampler(t, repoWith(linkedToken(clk, strp("12345"))), srv, clim, plants)
+	inUse := roomsFor(hhA, "1", "2")
+	s, _ := newTestSampler(t, repoWith(linkedToken(clk, strp("12345"))), srv, clim, inUse)
 
 	rooms, err := s.Rooms(context.Background(), hhA)
 	if err != nil {
@@ -637,7 +637,7 @@ func TestSample_OutOfRangeDropped(t *testing.T) {
 		t.Fatalf("Sample: %v", err)
 	}
 	_, rows := clim.snapshot(hhA)
-	if len(rows) != 1 || rows[0].RoomID != "2" {
+	if len(rows) != 1 || rows[0].RoomID != ourRoom(hhA, "2") {
 		t.Errorf("persisted %+v, want only room 2", rows)
 	}
 }
@@ -661,7 +661,7 @@ func TestSampler_UnlinkedAndNeedsReauthDegrade(t *testing.T) {
 
 			clim := &recordingClimate{}
 			repo := repoWith(store.TadoToken{State: tc.state, AccessToken: strp(testAccess)})
-			s, _ := newTestSampler(t, repo, srv, clim, plantsFor(hhA, plantIn("1", true)))
+			s, _ := newTestSampler(t, repo, srv, clim, roomsFor(hhA, "1"))
 
 			rooms, err := s.Rooms(context.Background(), hhA)
 			if err != nil {
@@ -709,7 +709,7 @@ func TestSampler_RefreshNeedsReauthDegrades(t *testing.T) {
 	})
 	c := NewClient(repo, WithClock(clk))
 	c.baseURL = oauth.URL
-	s := NewSampler(c, &recordingClimate{}, plantsFor(hhA, plantIn("1", true)),
+	s := NewSampler(c, &recordingClimate{}, roomsFor(hhA, "1"),
 		WithHopsBaseURL(hops.URL),
 		WithMeURL(hops.URL+"/api/v2/me"),
 		WithSamplerClock(clk),
@@ -968,7 +968,7 @@ func TestSample_StoreErrorDoesNotPropagate(t *testing.T) {
 
 	clim := &recordingClimate{err: errors.New("db down")}
 	s, _ := newTestSampler(t, repoWith(linkedToken(clk, strp("12345"))), srv, clim,
-		plantsFor(hhA, plantIn("1", true)))
+		roomsFor(hhA, "1"))
 
 	if err := s.Sample(context.Background(), hhA); err != nil {
 		t.Fatalf("Sample: %v", err)

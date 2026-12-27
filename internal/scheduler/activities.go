@@ -44,27 +44,20 @@ func (l *Loop) sampleTado(ctx context.Context, hh domain.Household) error {
 }
 
 func (l *Loop) sampleDue(ctx context.Context, hh domain.Household) (bool, error) {
-	if l.Climate == nil || l.Plants == nil {
+	if l.Climate == nil || l.Rooms == nil {
 		return true, nil
 	}
-	rows, err := l.Plants.List(ctx, hh.ID)
+	rooms, err := l.Rooms.TadoInUse(ctx, hh.ID)
 	if err != nil {
-		return false, fmt.Errorf("listing plants for climate freshness: %w", err)
+		return false, fmt.Errorf("listing rooms for climate freshness: %w", err)
 	}
-	seen := map[string]struct{}{}
-	for _, row := range rows {
-		if !row.Plant.Active || row.Plant.TadoRoomID == nil || *row.Plant.TadoRoomID == "" {
-			continue
-		}
-		seen[*row.Plant.TadoRoomID] = struct{}{}
-	}
-	if len(seen) == 0 {
+	if len(rooms) == 0 {
 		return false, nil
 	}
 	var newest time.Time
 	found := false
-	for roomID := range seen {
-		s, err := l.Climate.LatestSample(ctx, hh.ID, roomID)
+	for _, room := range rooms {
+		s, err := l.Climate.LatestSample(ctx, hh.ID, room.ID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				continue

@@ -7,7 +7,7 @@ there is actually something to do.
 Outdoor plants are scheduled from real weather: the app tracks a soil-moisture deficit
 from evapotranspiration minus rainfall, and defers watering when enough rain is forecast
 in the next two days. Indoor plants are scheduled from the actual temperature and
-humidity of the room they sit in, read from a Tado X thermostat.
+humidity of the room they sit in, read from a Tado X thermostat or posted by a script of yours.
 
 Single Go binary, Postgres, one pod. Out of the box it is one household with nobody to sign
 in; switch accounts on and people sign in with Google or an emailed link, share a household
@@ -75,6 +75,24 @@ go run ./cmd/plantation sign-in-link   # in another terminal: a link that signs 
 ```
 
 Full config table: [SPEC.md](SPEC.md) §12.
+
+### The API
+
+Everything the pages do is also JSON under `/api/v1`, described by the OpenAPI document at
+`/api/v1/openapi.json`, of which [a copy](internal/web/openapi.json) is kept here. It takes the
+same session as the pages. [SPEC.md](SPEC.md) §21 is the contract.
+
+A script with a sensor needs no session. Under **Settings → Rooms**, add a room whose readings
+are posted and make a token, then:
+
+```sh
+curl https://plants.example.com/api/v1/rooms/$ROOM_ID/readings \
+  -H "Authorization: Bearer $TOKEN" --json '{"readings": [{"temp_c": 21.4, "humidity_pct": 48}]}'
+```
+
+Every 5 to 60 minutes is plenty: one reading is kept per 5 minutes, and a room silent for 3 hours
+counts as unknown. The token can post readings and nothing else. If Cloudflare Access is in
+front, [deploy/README.md](deploy/README.md), "Letting a script post readings", is how to get past it.
 
 ### Tests
 

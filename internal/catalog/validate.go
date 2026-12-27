@@ -29,6 +29,10 @@ const (
 
 	TaskIntervalMin = 1
 	TaskIntervalMax = 3650
+
+	WaterIntervalMax = 3650
+
+	SlugMax = 200
 )
 
 const (
@@ -80,6 +84,8 @@ func Validate(s domain.Species) []error {
 
 	if s.Slug == "" {
 		fail("slug", "slug is required")
+	} else if len(s.Slug) > SlugMax {
+		fail("slug", "slug is longer than %d characters", SlugMax)
 	} else if !slugPattern.MatchString(s.Slug) {
 		fail("slug", "slug %q must be kebab-case (lowercase letters, digits, single hyphens)", s.Slug)
 	}
@@ -129,6 +135,9 @@ func Validate(s domain.Species) []error {
 		baseOK = false
 		fail("max_interval_days", "base_interval_days %d not less than max_interval_days %d", s.BaseIntervalDays, s.MaxIntervalDays)
 	}
+	if s.MaxIntervalDays > WaterIntervalMax {
+		fail("max_interval_days", "max_interval_days %d is over %d", s.MaxIntervalDays, WaterIntervalMax)
+	}
 
 	// The physics check needs valid Kc/MAD/substrate/base to mean anything;
 	// skip it rather than pile a confusing second error on top of the first.
@@ -152,6 +161,10 @@ func validateTasks(fail func(field, format string, args ...any), tasks []domain.
 
 		if t.Slug == "" {
 			fail(field("slug"), "task with kind %q: slug is required", t.Kind)
+			continue
+		}
+		if len(t.Slug) > SlugMax {
+			fail(field("slug"), "slug is longer than %d characters", SlugMax)
 			continue
 		}
 		if !slugPattern.MatchString(t.Slug) {

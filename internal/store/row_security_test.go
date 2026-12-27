@@ -109,7 +109,10 @@ func TestRowSecurityHoldsAStatementToItsHousehold(t *testing.T) {
 		if err := NewCareTaskRepo(pool).Enable(ctx, hh, p.ID, "feed"); err != nil {
 			t.Fatal(err)
 		}
-		if err := NewClimateRepo(pool).AddSamples(ctx, hh, []ClimateSample{{RoomID: "1", ObservedAt: invitedAt}}); err != nil {
+		if _, err := NewClimateRepo(pool).AddSamples(ctx, hh, []ClimateSample{{RoomID: mustRoom(t, pool, hh, "Hall"), ObservedAt: invitedAt}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewHouseholdTokenRepo(pool).Create(ctx, hh, "pi", []byte(name)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := NewNotificationRepo(pool).Claim(ctx, hh, "digest:2026-09-01", "digest"); err != nil {

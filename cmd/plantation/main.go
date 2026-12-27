@@ -252,6 +252,7 @@ func newRuntime(pool *pgxpool.Pool, cfg config.Config, people *identity.Service,
 	// same per-plant task controls or they can disagree about what is due.
 	taskRepo := store.NewCareTaskRepo(pool)
 	climateRepo := store.NewClimateRepo(pool)
+	roomRepo := store.NewRoomRepo(pool)
 	tokenRepo := store.NewTadoTokenRepo(pool)
 
 	var weatherSvc *weather.Service
@@ -267,7 +268,7 @@ func newRuntime(pool *pgxpool.Pool, cfg config.Config, people *identity.Service,
 	var sampler *tado.Sampler
 	if cfg.TadoEnabled {
 		auth = tado.NewClient(tokenRepo, tado.WithClock(clk))
-		sampler = tado.NewSampler(auth, climateRepo, plantRepo)
+		sampler = tado.NewSampler(auth, climateRepo, roomRepo)
 	}
 
 	var notifier scheduler.Notifier = &notify.NoopNotifier{}
@@ -296,6 +297,7 @@ func newRuntime(pool *pgxpool.Pool, cfg config.Config, people *identity.Service,
 		Events:         eventRepo,
 		Tasks:          taskRepo,
 		Climate:        climateRepo,
+		Rooms:          roomRepo,
 		Notify:         notifier,
 		Sweep:          sweeper,
 		Retain:         store.NewRetentionRepo(pool),
@@ -320,7 +322,10 @@ func newRuntime(pool *pgxpool.Pool, cfg config.Config, people *identity.Service,
 		Settings:   householdRepo,
 		Targets:    targetRepo,
 		WriteToken: cfg.WriteToken,
-		Rooms:      roomLister(sampler),
+		Rooms:      roomRepo,
+		Climate:    climateRepo,
+		Tokens:     store.NewHouseholdTokenRepo(pool),
+		TadoRooms:  tadoRooms(sampler),
 		Env:        loop.PlantEnv,
 		Tado:       tadoLinker(auth),
 		Notifier:   uiNotify,
@@ -405,7 +410,7 @@ func weatherSource(svc *weather.Service) scheduler.WeatherSource {
 	return svc
 }
 
-func roomLister(s *tado.Sampler) web.RoomLister {
+func tadoRooms(s *tado.Sampler) web.TadoRooms {
 	if s == nil {
 		return nil
 	}

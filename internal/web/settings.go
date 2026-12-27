@@ -130,7 +130,11 @@ func (s *Server) settingsTadoGET(w http.ResponseWriter, r *http.Request, hh doma
 }
 
 func (s *Server) settingsTadoPOST(w http.ResponseWriter, r *http.Request, hh domain.Household) {
-	data := s.startTadoFlow(r, hh)
+	var startErr string
+	if s.Tado != nil {
+		startErr = s.startTadoFlow(r.Context(), hh)
+	}
+	data := s.tadoPage(r, hh, startErr)
 	if isHTMX(r) {
 		s.renderPartial(w, http.StatusOK, "settings_tado.html", "tado-status", data)
 		return
@@ -142,19 +146,17 @@ func (s *Server) settingsTadoStatus(w http.ResponseWriter, r *http.Request, hh d
 	s.renderPartial(w, http.StatusOK, "settings_tado.html", "tado-status", s.tadoPage(r, hh, ""))
 }
 
-func (s *Server) startTadoFlow(r *http.Request, hh domain.Household) tadoPageData {
-	if s.Tado == nil {
-		return s.tadoPage(r, hh, "")
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), tadoFlowHTTPTimeout)
+// startTadoFlow returns what went wrong, in words, or "".
+func (s *Server) startTadoFlow(ctx context.Context, hh domain.Household) string {
+	ctx, cancel := context.WithTimeout(ctx, tadoFlowHTTPTimeout)
 	defer cancel()
 	dc, err := s.Tado.StartDeviceFlow(ctx)
 	if err != nil {
 		slog.Error("starting tado device flow", "household_id", hh.ID.String(), "err", err)
-		return s.tadoPage(r, hh, publicError(err.Error()))
+		return publicError(err.Error())
 	}
 	s.watchTadoLink(hh, dc)
-	return s.tadoPage(r, hh, "")
+	return ""
 }
 
 func (s *Server) watchTadoLink(hh domain.Household, dc tado.DeviceCode) {
@@ -277,7 +279,7 @@ func (s *Server) tadoPage(r *http.Request, hh domain.Household, startErr string)
 	data.State = st.State
 	data.HomeID = st.HomeID
 	if st.State == climate.StateLinked || phase == flowLinked {
-		data.Rooms = s.listRooms(ctx, hh)
+		data.Rooms = s.tadoRooms(ctx, hh)
 	}
 	return data
 }
@@ -361,6 +363,7 @@ type weatherDiagView struct {
 	Unavailable  bool
 	NeverFetched bool
 	LastFetch    string
+	LastFetchAt  time.Time
 	OutdoorStale bool
 	Estimated    bool
 }
@@ -371,12 +374,14 @@ type tadoDiagView struct {
 	AccessCountdown string
 	RefreshAge      string
 	ReauthWarning   bool
+	Link            climate.LinkStatus
 }
 
 type notifyDiagView struct {
 	LastDigestFailed bool
 	LastStatus       string
 	LastAt           string
+	LastSentAt       time.Time
 	HistoryUnknown   bool
 	Off              bool // for the whole deployment
 	NoWebhook        bool
@@ -393,6 +398,7 @@ type schedDiagView struct {
 	Running   bool
 	HoldsLock bool
 	LastTick  string
+	TickedAt  time.Time
 }
 
 type testNotifyView struct {
@@ -437,7 +443,7 @@ func (s *Server) weatherDiag(ctx context.Context, hh domain.Household) weatherDi
 			view.NeverFetched = true
 			view.OutdoorStale = true
 		} else {
-			view.LastFetch = formatTime(at, hh.Settings.Zone)
+			view.LastFetch, view.LastFetchAt = formatTime(at, hh.Settings.Zone), at
 			if now.Sub(at) > weatherStaleAfter {
 				view.OutdoorStale = true
 			}
@@ -470,7 +476,7 @@ func (s *Server) tadoDiag(ctx context.Context, hh domain.Household) tadoDiagView
 	defer cancel()
 	st := s.Tado.Status(ctx, hh.ID)
 	now := s.Clock.Now()
-	view := tadoDiagView{State: st.State}
+	view := tadoDiagView{State: st.State, Link: st}
 	if !st.AccessExpiresAt.IsZero() {
 		d := st.AccessExpiresAt.Sub(now)
 		if d >= 0 {
@@ -512,7 +518,7 @@ func (s *Server) notifyDiag(ctx context.Context, hh domain.Household) notifyDiag
 		return view
 	}
 	view.LastStatus = snap.LastStatus
-	view.LastAt = formatTime(snap.LastAt, hh.Settings.Zone)
+	view.LastAt, view.LastSentAt = formatTime(snap.LastAt, hh.Settings.Zone), snap.LastAt
 	view.SkippedThisWeek = snap.SkippedThisWeek
 	view.Failed = make([]FailedNotification, 0, len(snap.Failed))
 	for _, row := range snap.Failed {
@@ -546,10 +552,12 @@ func (s *Server) schedDiag(hh domain.Household) schedDiagView {
 	if s.Scheduler == nil {
 		return schedDiagView{}
 	}
+	at := s.Scheduler.LastTick()
 	return schedDiagView{
 		Running:   true,
 		HoldsLock: s.Scheduler.HoldsLock(),
-		LastTick:  formatTime(s.Scheduler.LastTick(), hh.Settings.Zone),
+		LastTick:  formatTime(at, hh.Settings.Zone),
+		TickedAt:  at,
 	}
 }
 

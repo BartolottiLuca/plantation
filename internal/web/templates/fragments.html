@@ -45,6 +45,7 @@
 <p class="settings-links">
   <a href="/settings/household"{{if eq .Tab "household"}} aria-current="page"{{end}}>Household</a>
   {{if .SignIn}}<a href="/settings/people"{{if eq .Tab "people"}} aria-current="page"{{end}}>People</a>{{end}}
+  <a href="/settings/rooms"{{if eq .Tab "rooms"}} aria-current="page"{{end}}>Rooms</a>
   <a href="/settings/tado"{{if eq .Tab "tado"}} aria-current="page"{{end}}>Tado</a>
   <a href="/settings/diagnostics"{{if eq .Tab "diagnostics"}} aria-current="page"{{end}}>Diagnostics</a>
   {{if .SignIn}}<a href="/settings/account"{{if eq .Tab "account"}} aria-current="page"{{end}}>Account</a>{{end}}

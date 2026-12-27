@@ -26,7 +26,7 @@ logging library, no assertion library.
 
 ## Go conventions
 
-- Go 1.23 or newer. `gofmt`, `go vet` and `golangci-lint run` clean before you are done.
+- Go 1.27 or newer, for `encoding/json/v2`. `gofmt`, `go vet` and `golangci-lint run` clean before you are done.
 - The import rules in `SPEC.md` §2 are hard: **`internal/care` imports only the
   standard library and `internal/domain`**, providers do not import each other, only
   `cmd/plantation` builds concrete implementations.
@@ -36,7 +36,7 @@ logging library, no assertion library.
   states (stale weather, unlinked Tado) are typed data on the result, not errors.
 - `log/slog` with the JSON handler, `snake_case` keys. **Never log** the Discord webhook
   URL, Tado tokens, the OpenAI API key, the Google client secret, the SMTP password, a
-  session token or sign-in link, an email address, or coordinates.
+  session token or sign-in link, a household token, an email address, or coordinates.
 - Anything that reads the clock takes a `Clock`. No `time.Now()` outside `cmd`.
 
 ## Comments
@@ -67,6 +67,9 @@ fDry = clamp(fDry, 0.5, 2.0)
   Point it at a database whose name ends in `_test`, as a role that may create databases
   and roles: the tests make their own database beside it, owned by an ordinary role,
   because row-level security (SPEC §17) does not bind a superuser.
+- `internal/web/openapi.json` is generated. After a change to a route or to a type it takes or
+  returns, run `UPDATE_OPENAPI=1 go test ./internal/web -run TestTheAPIDocument` and read the
+  diff: it is what a client will notice.
 - Do not test getters. Do test every branch of the care engine — that is where wrong
   answers are plausible enough to survive review.
 

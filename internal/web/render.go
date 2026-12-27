@@ -19,7 +19,7 @@ var staticFS embed.FS
 
 func parsePages() map[string]*template.Template {
 	names := []string{
-		"dashboard.html", "plants.html", "detail.html", "form.html", "settings_household.html", "settings_tado.html", "settings_diagnostics.html",
+		"dashboard.html", "plants.html", "detail.html", "form.html", "settings_household.html", "settings_rooms.html", "settings_tado.html", "settings_diagnostics.html",
 		"settings_people.html", "settings_account.html", "sign_in.html", "sign_in_link.html", "welcome.html",
 		"species_list.html", "species_ask.html", "species_form.html", "species_drafting.html",
 	}
