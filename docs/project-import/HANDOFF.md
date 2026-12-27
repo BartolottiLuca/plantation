@@ -1,33 +1,40 @@
 # Handoff from the Sillgrove cloud project
 
-Imported 2026-12-26 from the claude.ai Code project "Sillgrove", which ran 22–23 December.
+Imported 2026-12-26 from the claude.ai Code project "Sillgrove", which ran 22–23 December,
+and updated 2026-12-27.
 Settled decisions are in [ROADMAP.md](../../ROADMAP.md); this file holds only what is not.
 
-## State on 2026-12-26
+## State on 2026-12-27
 
 | Phase | State |
 |---|---|
 | 1 Households | Merged (PR 64), released as 0.2.0 |
-| 2 Household settings | Merged (PR 68), released as 0.3.0, running on the cluster at migration 0008 |
-| 3 Accounts and sign-in | Built in PR 69, branch `claude/project-thread-uigkv4`, CI green, not merged |
-| 4 to 8 | Not started, no cards yet |
+| 2 Household settings | Merged (PR 68), released as 0.3.0 |
+| 3 Accounts and sign-in | Merged (PR 69), released as 0.4.0 and running on the cluster, with sign-in off |
+| 4 Rooms and API v1 | Built and tested locally on branch `api-v1`, not committed or pushed. Cards C41 to C46 |
+| 5 to 8 | Not started, no cards yet |
 
 Also merged: PR 66 (species draft review, duplicate check) and PR 67 (FSL licence,
 hosting and drafting decisions).
 
 The digest has been sent once a day since 0.2.0 and 0.3.0 went live.
 
-## Waiting on a decision: merge PR 69
+## After PR 69
 
-Merging to `main` releases it. Sign-in ships off, so access stays through Cloudflare Access.
+No dump was taken before the merge, by the owner's choice, and 0.3.0 cannot run on the migrated
+database. So going back to 0.3.0 means starting from an empty one.
 
-- 0.3.0 cannot run on the migrated database, so going back needs a dump taken before the
-  merge, or an empty database. On 22 December the owner said losing the live data is fine.
 - Google and SMTP sign-in were only tested against stand-ins.
-- Turning sign-in on later needs the operator's address plus a Google client, an SMTP
-  account, or both: `deploy/README.md` on the PR branch, "Turning sign-in on".
+- Turning sign-in on needs the operator's address plus a Google client, an SMTP account, or
+  both: `deploy/README.md` on `main`, "Turning sign-in on".
 - Two calls the owner has not confirmed: household members are equals (call 6), and species
-  the operator adds are shared with every household (call 8). Both are in the PR's roadmap.
+  the operator adds are shared with every household (call 8). Both are in the roadmap on `main`.
+
+## Before phase 4 is released
+
+- Merging to `main` releases it. Take a dump just before: 0.4.0 cannot run on a database that has
+  migration `0012`, so going back means restoring one.
+- The Tado parts were only tested against fakes.
 
 ## Loose ends
 
@@ -46,7 +53,7 @@ Merging to `main` releases it. Sign-in ships off, so access stays through Cloudf
   ignored since the first boot of 0.3.0. Keep them: a rollback to 0.2.1 needs them, and so does
   the first boot after a database reset, which will not start without the timezone.
 - Renovate PRs 59, 63 and 70 are open. 59 is a major version of the OpenAI SDK.
-- On 22 December the local dev Postgres was still on 18 while `compose.yaml` said 19.
+- The local dev Postgres container is still on 18 while `compose.yaml` says 19.
 
 ## Database commands from the release thread
 
