@@ -10,8 +10,8 @@ Settled decisions are in [ROADMAP.md](../../ROADMAP.md); this file holds only wh
 |---|---|
 | 1 Households | Merged (PR 64), released as 0.2.0 |
 | 2 Household settings | Merged (PR 68), released as 0.3.0 |
-| 3 Accounts and sign-in | Merged (PR 69), released as 0.4.0 and running on the cluster, with sign-in off |
-| 4 Rooms and API v1 | Built and tested locally on branch `api-v1`, not committed or pushed. Cards C41 to C46 |
+| 3 Accounts and sign-in | Merged (PR 69), released as 0.4.0, with sign-in off |
+| 4 Rooms and API v1 | Merged (PR 71), released as 0.5.0. 0.5.1 (PR 73) fixes reading Tado X rooms and is what the cluster runs |
 | 5 to 8 | Not started, no cards yet |
 
 Also merged: PR 66 (species draft review, duplicate check) and PR 67 (FSL licence,
@@ -30,16 +30,19 @@ database. So going back to 0.3.0 means starting from an empty one.
 - Two calls the owner has not confirmed: household members are equals (call 6), and species
   the operator adds are shared with every household (call 8). Both are in the roadmap on `main`.
 
-## Before phase 4 is released
+## After phase 4
 
-- Merging to `main` releases it. Take a dump just before: 0.4.0 cannot run on a database that has
-  migration `0012`, so going back means restoring one.
-- The Tado parts were only tested against fakes.
+- No room exists yet. Add the Tado one under Settings → Rooms, then pick it on each indoor plant
+  that lives there. Tado is only sampled once an active plant is in the room, so storing a real
+  reading is still to be seen; finding the room on the live link works since 0.5.1.
+- 0.4.x cannot run on a database that has migration `0012`, so going back means restoring a dump:
+  `deploy/README.md` on `main`, "Rolling back past a migration". One was taken just before 0.5.0
+  and restored cleanly into a scratch database. It is on the server, outside the repository, and
+  holds live secrets, so delete it once the release has proved itself.
+- The OpenAPI document has not been through an outside validator.
 
 ## Loose ends
 
-- Tado needs linking again (Settings → Tado). The live link is `needs_reauth`, there are no
-  stored room readings, and an ops alert goes out every day until it is done.
 - Phase 5 questions, at the end of [the seed catalog proposal](seed-catalog-proposal.md): how
   many species, which owned plants to include, and whether the live database gets them.
 - Before phase 5 switches the drafting model, compare it on about 20 known species:
@@ -52,7 +55,8 @@ database. So going back to 0.3.0 means starting from an empty one.
 - The old timezone, digest hour, location and webhook values in the cluster config have been
   ignored since the first boot of 0.3.0. Keep them: a rollback to 0.2.1 needs them, and so does
   the first boot after a database reset, which will not start without the timezone.
-- Renovate PRs 59, 63 and 70 are open. 59 is a major version of the OpenAI SDK.
+- Renovate PRs 59, 63 and 72 are open. 59 is a major version of the OpenAI SDK. Renovate merges
+  some updates by itself, and each merge to `main` is a release: PR 70 became 0.4.1.
 - The local dev Postgres container is still on 18 while `compose.yaml` says 19.
 
 ## Database commands from the release thread
