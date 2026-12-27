@@ -84,8 +84,13 @@ type TaskLister interface {
 
 // ClimateSource is *store.ClimateRepo.
 type ClimateSource interface {
-	DailyMeans(ctx context.Context, hh domain.HouseholdID, roomID string, zone *time.Location, from, to domain.Date) ([]store.ClimateDailyMean, error)
-	LatestSample(ctx context.Context, hh domain.HouseholdID, roomID string) (store.ClimateSample, error)
+	DailyMeans(ctx context.Context, hh domain.HouseholdID, roomID uuid.UUID, zone *time.Location, from, to domain.Date) ([]store.ClimateDailyMean, error)
+	LatestSample(ctx context.Context, hh domain.HouseholdID, roomID uuid.UUID) (store.ClimateSample, error)
+}
+
+// RoomSource is *store.RoomRepo.TadoInUse.
+type RoomSource interface {
+	TadoInUse(ctx context.Context, hh domain.HouseholdID) ([]domain.Room, error)
 }
 
 // Notifier is notify.Notifier. Empty messages become skipped rows.
@@ -121,6 +126,7 @@ type Loop struct {
 	Events     EventSource
 	Tasks      TaskLister
 	Climate    ClimateSource
+	Rooms      RoomSource
 	Notify     Notifier
 	Sweep      Sweeper
 	Retain     Retainer

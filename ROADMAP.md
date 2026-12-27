@@ -228,6 +228,48 @@ are still open:
 - Limits on signing up itself, account deletion and export, a privacy policy and terms
   (phase 8).
 
+## Phase 4 — API v1
+
+The contract is SPEC §20 and §21, with the edits they caused in §1 to §3, §5, §7.3, §9, §11,
+§12, §13, §15 and §17.
+
+| Card | Scope | Deps |
+|---|---|---|
+| [C41](tasks/C41-rooms-store.md) | a household's own rooms, and samples kept per room: migration `0012`, the sampler and the scheduler | — |
+| [C42](tasks/C42-tokens-events-store.md) | household tokens and client-chosen event ids: migrations `0013` and `0014` | — |
+| [C43](tasks/C43-rooms-web.md) | the rooms page, tokens, and the plant form's room | C41, C42 |
+| [C44](tasks/C44-api-plants.md) | the API's frame and its document; schedule, plants, care, task controls, species, rooms | C43 |
+| [C45](tasks/C45-api-settings.md) | the rest of the pages as JSON: drafts, settings, Tado, diagnostics, people, account | C44 |
+| [C46](tasks/C46-readings-wiring.md) | posted readings, wiring, the operator's notes, and the proof | C44, C45 |
+
+### Waves
+
+They run one after the other: C41 and C42 share `internal/store`, and the rest share
+`internal/web`. All of it lands on one branch, which merges to `main` once, after C46's
+definition of done holds.
+
+### Where the risk is
+
+- **C41** rewrites how a plant names its room and drops the column it used. The previous
+  image cannot run against the migrated database, so going back means restoring a dump.
+- **C42** adds a column to `care_events`, the one table that cannot be rebuilt. No existing
+  value changes, and the migration test compares every row.
+- **C46** opens the first route that a request with no person behind it can write to.
+
+### Design calls
+
+Made while writing the cards on 2026-12-26, and open to being overruled.
+
+| # | Call | Instead of | Card |
+|---|---|---|---|
+| 1 | A person adds rooms, and Tado's are offered | adding every Tado room by itself, which would bring back the ones somebody deleted | C41, C43 |
+| 2 | A household token can only post readings | a token for the whole API, which would sit in plain text on a Raspberry Pi | C42 |
+| 3 | Signing in stays on the pages; the API takes their cookie | designing the phone's sign-in now, before there is a phone app to try it with (phase 7) | C44 |
+| 4 | The OpenAPI document is generated from the handlers' types, and a copy is committed | writing it by hand, which drifts, or generating code from it, which needs a dependency | C44 |
+| 5 | The API lives in `internal/web`, next to the pages | a package of its own, which would have to share or copy the rules the pages apply. Phase 6 deletes the templates and leaves the API there | C44 |
+| 6 | Posted readings are kept one per 5 minutes | keeping all of them, which lets a script in a loop fill the disk | C46 |
+| 7 | A care event's id is unique within its plant | unique across the deployment, which would tell one household about another's | C42 |
+
 ## Open decisions
 
 - **Which weather plan.** Open-Meteo's free API is for non-commercial use and allows 10,000

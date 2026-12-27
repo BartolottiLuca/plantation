@@ -22,6 +22,12 @@ type RoomClimate struct {
 	ObservedAt  time.Time
 }
 
+// SensorFault reports a reading no room of a home gives: the sensor is broken or
+// reading something else (SPEC §7.3).
+func SensorFault(tempC, humidityPct float64) bool {
+	return !(tempC >= 0 && tempC <= 45 && humidityPct >= 10 && humidityPct <= 95)
+}
+
 type LinkStatus struct {
 	State             string
 	HomeID            string

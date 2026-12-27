@@ -18,7 +18,7 @@ var (
 	ErrInvalidTimezone = errors.New("store: unknown timezone")
 	// ErrLastMember means a household would be left with nobody in it.
 	ErrLastMember = errors.New("store: the last member cannot leave")
-	// ErrTooMany means a household already has as many open invitations as it may.
+	// ErrTooMany means a household already has as many of something as it may.
 	ErrTooMany = errors.New("store: too many")
 )
 
@@ -68,12 +68,21 @@ type WeatherDay struct {
 	FetchedAt   time.Time
 }
 
-// ClimateSample is one Tado room reading. Do not import internal/climate.
+// ClimateSample is one reading of a room. Do not import internal/climate.
 type ClimateSample struct {
-	RoomID      string
+	RoomID      uuid.UUID
 	ObservedAt  time.Time
 	TempC       float64
 	HumidityPct float64
+}
+
+// HouseholdToken lets a script post readings for one household (SPEC §20). The
+// token itself is never stored, only its hash.
+type HouseholdToken struct {
+	ID         uuid.UUID
+	Name       string
+	CreatedAt  time.Time
+	LastUsedAt *time.Time
 }
 
 // ClimateDailyMean is the per-day average of ClimateSample rows.

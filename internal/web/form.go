@@ -2,28 +2,22 @@ package web
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/BartolottiLuca/plantation/internal/climate"
 	"github.com/BartolottiLuca/plantation/internal/domain"
-	"github.com/BartolottiLuca/plantation/internal/store"
 	"github.com/google/uuid"
 )
-
-const roomListTimeout = 3 * time.Second
 
 type plantForm struct {
 	Name          string
 	SpeciesID     string
 	Location      string
 	Place         string
-	TadoRoomID    string
+	RoomID        string
 	Container     string
 	PotDiameterCM string
 	FExposure     string
@@ -35,11 +29,8 @@ type plantForm struct {
 	MinInterval   string
 	MaxInterval   string
 	LastWatered   string
-	Errors        map[string]string
+	Errors        fieldErrors
 }
-
-// No watering interval exceeds 365 days, so an older date schedules the same; the bound catches a mistyped year.
-const lastWateredMaxAgeDays = 365
 
 func blankForm(today domain.Date) plantForm {
 	return plantForm{
@@ -49,7 +40,7 @@ func blankForm(today domain.Date) plantForm {
 		FRain:         "0.0",
 		PotDiameterCM: "18",
 		LastWatered:   today.String(),
-		Errors:        map[string]string{},
+		Errors:        fieldErrors{},
 	}
 }
 
@@ -63,14 +54,14 @@ func formFromPlant(p domain.Plant) plantForm {
 		PotDiameterCM: strconv.Itoa(p.PotDiameterCM),
 		FExposure:     fmt.Sprintf("%.1f", p.FExposure),
 		FRain:         fmt.Sprintf("%.1f", p.FRain),
-		Errors:        map[string]string{},
+		Errors:        fieldErrors{},
 	}
 	if p.InGround {
 		f.Container = "ground"
 		f.PotDiameterCM = ""
 	}
-	if p.TadoRoomID != nil {
-		f.TadoRoomID = *p.TadoRoomID
+	if p.RoomID != nil {
+		f.RoomID = p.RoomID.String()
 	}
 	o := p.Overrides
 	if o.Kc != nil {
@@ -100,7 +91,7 @@ func parsePlantForm(r *http.Request) plantForm {
 		SpeciesID:     strings.TrimSpace(r.FormValue("species_id")),
 		Location:      strings.TrimSpace(r.FormValue("location")),
 		Place:         strings.TrimSpace(r.FormValue("place")),
-		TadoRoomID:    strings.TrimSpace(r.FormValue("tado_room_id")),
+		RoomID:        strings.TrimSpace(r.FormValue("room_id")),
 		Container:     strings.TrimSpace(r.FormValue("container")),
 		PotDiameterCM: strings.TrimSpace(r.FormValue("pot_diameter_cm")),
 		FExposure:     strings.TrimSpace(r.FormValue("f_exposure")),
@@ -112,174 +103,107 @@ func parsePlantForm(r *http.Request) plantForm {
 		MinInterval:   strings.TrimSpace(r.FormValue("min_interval_days_override")),
 		MaxInterval:   strings.TrimSpace(r.FormValue("max_interval_days_override")),
 		LastWatered:   strings.TrimSpace(r.FormValue("last_watered")),
-		Errors:        map[string]string{},
+		Errors:        fieldErrors{},
 	}
 }
 
-// lastWatered returns nil for blank or today: the schedule already starts on the day the plant is added.
-func (f *plantForm) lastWatered(today domain.Date, loc *time.Location) *time.Time {
+// lastWatered is nil when there is nothing to log.
+func (f *plantForm) lastWatered(now time.Time, loc *time.Location) *time.Time {
 	if f.LastWatered == "" {
 		return nil
 	}
-	d, err := parseISODate(f.LastWatered)
-	switch {
-	case err != nil:
-		f.Errors["last_watered"] = "Enter a date as YYYY-MM-DD"
-		return nil
-	case today.Before(d):
-		f.Errors["last_watered"] = "Last watered cannot be in the future"
-		return nil
-	case d.Before(today.AddDays(-lastWateredMaxAgeDays)):
-		f.Errors["last_watered"] = "Last watered must be within the last year"
-		return nil
-	case d == today:
+	d, err := domain.ParseDate(f.LastWatered)
+	if err != nil {
+		f.Errors.set("last_watered", "Enter a date as YYYY-MM-DD")
 		return nil
 	}
-	// Noon keeps the civil date intact in any zone within 11 hours of loc.
-	at := time.Date(d.Year, d.Month, d.Day, 12, 0, 0, 0, loc)
-	return &at
+	return wateredOn(&d, now, loc, f.Errors)
 }
 
-func (f *plantForm) apply(p *domain.Plant) {
-	if f.Name == "" {
-		f.Errors["name"] = "Name is required"
-	} else if len(f.Name) > 200 {
-		f.Errors["name"] = "Name is too long"
-	} else {
-		p.Name = f.Name
+// input reads what was typed. What it cannot read it says here, and leaves at a
+// value that plantInput.apply refuses with the same words.
+func (f *plantForm) input() plantInput {
+	in := plantInput{
+		Name: f.Name, Place: f.Place, Location: domain.Location(f.Location),
+		FExposure: choice(f.FExposure), FRain: choice(f.FRain),
+		Kc:               number(f.Kc, "kc_override", f.Errors),
+		MAD:              number(f.MAD, "mad_override", f.Errors),
+		BaseIntervalDays: whole(f.BaseInterval, "base_interval_days_override", f.Errors),
+		MinIntervalDays:  whole(f.MinInterval, "min_interval_days_override", f.Errors),
+		MaxIntervalDays:  whole(f.MaxInterval, "max_interval_days_override", f.Errors),
 	}
-
-	if len(f.Place) > 200 {
-		f.Errors["place"] = "Place is too long"
-	} else {
-		p.Place = f.Place
+	if f.SpeciesID != "" {
+		id, err := uuid.Parse(f.SpeciesID)
+		if err != nil {
+			f.Errors.set("species_id", "Unknown species")
+		}
+		in.SpeciesID = id
 	}
-
-	switch f.Location {
-	case string(domain.Indoor), string(domain.Outdoor):
-		p.Location = domain.Location(f.Location)
-	default:
-		f.Errors["location"] = "Choose indoor or outdoor"
+	if f.RoomID != "" {
+		id, err := uuid.Parse(f.RoomID)
+		if err != nil {
+			f.Errors.set("room_id", "Unknown room")
+		}
+		in.RoomID = &id
 	}
-
-	switch f.FExposure {
-	case "1.0":
-		p.FExposure = 1.0
-	case "1.3":
-		p.FExposure = 1.3
-	default:
-		f.Errors["f_exposure"] = "Choose a listed exposure"
-	}
-
-	switch f.FRain {
-	case "0.0":
-		p.FRain = 0.0
-	case "0.6":
-		p.FRain = 0.6
-	case "0.9":
-		p.FRain = 0.9
-	default:
-		f.Errors["f_rain"] = "Choose a listed rain exposure"
-	}
-
-	container := f.Container
-	if container == "" {
-		container = "pot"
-	}
-	switch container {
+	switch f.Container {
+	case "", "pot":
+		if n, err := strconv.Atoi(f.PotDiameterCM); err == nil {
+			in.PotDiameterCM = &n
+		}
 	case "ground":
-		if p.Location != domain.Outdoor {
-			f.Errors["container"] = "In the ground is only for outdoor plants"
-			break
-		}
-		p.InGround = true
-		p.PotDiameterCM = 0
-	case "pot":
-		n, err := strconv.Atoi(f.PotDiameterCM)
-		if err != nil || n < 4 || n > 200 {
-			f.Errors["pot_diameter_cm"] = "Pot diameter must be 4–200 cm"
-		} else {
-			p.PotDiameterCM = n
-			p.InGround = false
-		}
+		in.InGround = true
 	default:
-		f.Errors["container"] = "Choose a pot or in the ground"
+		f.Errors.set("container", "Choose a pot or in the ground")
 	}
-
-	if f.TadoRoomID == "" {
-		p.TadoRoomID = nil
-	} else {
-		id := f.TadoRoomID
-		p.TadoRoomID = &id
+	if f.Substrate != "" {
+		kind := domain.SubstrateKind(f.Substrate)
+		in.Substrate = &kind
 	}
-
-	p.Overrides.Kc = optionalFloat(f.Kc, 0.05, 2.5, "kc_override", f.Errors)
-	p.Overrides.MAD = optionalFloat(f.MAD, 0.05, 1, "mad_override", f.Errors)
-	p.Overrides.BaseIntervalDays = optionalInt(f.BaseInterval, 1, 365, "base_interval_days_override", f.Errors)
-	p.Overrides.MinIntervalDays = optionalInt(f.MinInterval, 1, 365, "min_interval_days_override", f.Errors)
-	p.Overrides.MaxIntervalDays = optionalInt(f.MaxInterval, 1, 365, "max_interval_days_override", f.Errors)
-
-	switch f.Substrate {
-	case "":
-		p.Overrides.Substrate = nil
-	case string(domain.Peat), string(domain.Cactus), string(domain.Coir):
-		sk := domain.SubstrateKind(f.Substrate)
-		p.Overrides.Substrate = &sk
-	default:
-		f.Errors["substrate_override"] = "Choose peat, cactus or coir"
-	}
+	return in
 }
 
-func optionalFloat(s string, lo, hi float64, field string, errs map[string]string) *float64 {
+// refuse adds what checkPlant found. The form asks about the ground and the pot
+// as one question.
+func (f *plantForm) refuse(errs fieldErrors) {
+	if msg, ok := errs["in_ground"]; ok {
+		delete(errs, "in_ground")
+		errs["container"] = msg
+	}
+	f.Errors.merge(errs)
+}
+
+// choice is a value no choice has when s is not a number.
+func choice(s string) float64 {
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return -1
+	}
+	return v
+}
+
+func number(s, field string, errs fieldErrors) *float64 {
 	if s == "" {
 		return nil
 	}
 	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || v < lo || v > hi {
-		errs[field] = fmt.Sprintf("Must be between %g and %g", lo, hi)
+	if err != nil {
+		errs.set(field, outsideLimits(field))
 		return nil
 	}
 	return &v
 }
 
-func optionalInt(s string, lo, hi int, field string, errs map[string]string) *int {
+func whole(s, field string, errs fieldErrors) *int {
 	if s == "" {
 		return nil
 	}
 	n, err := strconv.Atoi(s)
-	if err != nil || n < lo || n > hi {
-		errs[field] = fmt.Sprintf("Must be between %d and %d", lo, hi)
+	if err != nil {
+		errs.set(field, outsideLimits(field))
 		return nil
 	}
 	return &n
-}
-
-// chooseSpecies puts the form's species on p. A species the household cannot see
-// is unknown to it.
-func (s *Server) chooseSpecies(ctx context.Context, hh domain.Household, f *plantForm, p *domain.Plant) error {
-	if f.SpeciesID == "" {
-		f.Errors["species_id"] = "Species is required"
-		return nil
-	}
-	id, err := uuid.Parse(f.SpeciesID)
-	if err != nil {
-		f.Errors["species_id"] = "Unknown species"
-		return nil
-	}
-	sp, err := s.Species.Get(ctx, hh.ID, id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			f.Errors["species_id"] = "Unknown species"
-			return nil
-		}
-		return fmt.Errorf("getting species: %w", err)
-	}
-	if sp.Retired && sp.ID != p.SpeciesID {
-		f.Errors["species_id"] = "That species is retired"
-		return nil
-	}
-	p.SpeciesID = sp.ID
-	return nil
 }
 
 func (f plantForm) ok() bool {
@@ -310,33 +234,4 @@ func (s *Server) pickerSpecies(ctx context.Context, hh domain.Household, keep st
 		}
 	}
 	return out, nil
-}
-
-func (s *Server) listRooms(ctx context.Context, hh domain.Household) []climate.RoomClimate {
-	if s.Rooms == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, roomListTimeout)
-	defer cancel()
-	rooms, err := s.Rooms.Rooms(ctx, hh.ID)
-	if err != nil {
-		slog.Error("listing rooms", "household_id", hh.ID.String(), "err", err)
-		return nil
-	}
-	return rooms
-}
-
-func soleTadoRoom(rooms []climate.RoomClimate) (string, bool) {
-	if len(rooms) != 1 || rooms[0].RoomID == "" {
-		return "", false
-	}
-	return rooms[0].RoomID, true
-}
-
-func (s *Server) bindSoleTadoRoom(ctx context.Context, hh domain.Household, p *domain.Plant) {
-	id, ok := soleTadoRoom(s.listRooms(ctx, hh))
-	if !ok {
-		return
-	}
-	p.TadoRoomID = &id
 }

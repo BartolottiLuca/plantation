@@ -152,7 +152,7 @@ func resetData(t *testing.T, pool *pgxpool.Pool) {
 	ctx := context.Background()
 	_, err := pool.Exec(ctx, `
 		TRUNCATE notifications, room_climate_samples, weather_daily, tado_token,
-			care_events, care_tasks, species_tasks, plants, species,
+			care_events, care_tasks, species_tasks, plants, species, rooms, household_tokens,
 			household_settings, notification_targets, sessions, sign_in_links, invitations, memberships, users
 		RESTART IDENTITY CASCADE`)
 	if err != nil {
@@ -212,4 +212,13 @@ func mustSpecies(t *testing.T, repo *SpeciesRepo, slug string) domain.Species {
 		t.Fatalf("CreateShared: %v", err)
 	}
 	return out
+}
+
+func mustRoom(t *testing.T, pool *pgxpool.Pool, hh domain.HouseholdID, name string) uuid.UUID {
+	t.Helper()
+	r, err := NewRoomRepo(pool).Create(context.Background(), hh, domain.Room{Name: name, Source: domain.RoomPosted})
+	if err != nil {
+		t.Fatalf("creating room %s: %v", name, err)
+	}
+	return r.ID
 }

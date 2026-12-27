@@ -129,11 +129,11 @@ func TestDailyMeansGroupByTheHouseholdsCivilDay(t *testing.T) {
 		}
 		// 14 March 2027 is a 23-hour day in Los Angeles; 4 April a 25-hour one in Auckland.
 		for _, day := range []domain.Date{{Year: 2027, Month: 3, Day: 14}, {Year: 2027, Month: 4, Day: 4}} {
-			room := name + day.String()
+			room := mustRoom(t, pool, home, name+day.String())
 			at := func(d domain.Date, h, m int) time.Time {
 				return time.Date(d.Year, d.Month, d.Day, h, m, 0, 0, zone)
 			}
-			if err := repo.AddSamples(ctx, home, []ClimateSample{
+			if _, err := repo.AddSamples(ctx, home, []ClimateSample{
 				{RoomID: room, ObservedAt: at(day.AddDays(-1), 23, 30), TempC: 10},
 				{RoomID: room, ObservedAt: at(day, 0, 30), TempC: 20},
 				{RoomID: room, ObservedAt: at(day, 23, 30), TempC: 22},

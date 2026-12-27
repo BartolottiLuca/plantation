@@ -116,13 +116,19 @@ const maxBody = 1 << 20
 
 // guard is what every page passes through, signed in or not (SPEC §11).
 func (s *Server) guard(next http.HandlerFunc) http.HandlerFunc {
+	return s.guarded(func(w http.ResponseWriter, no *refusal) {
+		http.Error(w, no.Message, no.pageStatus())
+	}, next)
+}
+
+func (s *Server) guarded(refuse func(http.ResponseWriter, *refusal), next http.HandlerFunc) http.HandlerFunc {
 	return noIndex(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Frame-Options", "DENY")
 		// A sign-in link carries its token in its URL. Not no-referrer: that turns
 		// the Origin of our own forms into "null".
 		w.Header().Set("Referrer-Policy", "same-origin")
 		if err := s.crossOrigin.Check(r); err != nil {
-			http.Error(w, "this request came from another site", http.StatusForbidden)
+			refuse(w, &refusal{Code: codeCrossSite, Message: "This request came from another site."})
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxBody)

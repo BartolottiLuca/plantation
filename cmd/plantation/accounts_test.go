@@ -390,6 +390,9 @@ func TestPhase3Proof(t *testing.T) {
 		if strings.Contains(path, "sign-") {
 			continue // these are about the stranger's own session
 		}
+		if strings.Contains(pattern, "/api/") {
+			continue // phase 4 has a proof of its own
+		}
 		id := fig.String()
 		switch {
 		case strings.HasPrefix(path, "/events/"):

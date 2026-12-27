@@ -1,6 +1,8 @@
 package web
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -85,28 +87,36 @@ func (s *Server) renderPeople(w http.ResponseWriter, r *http.Request, a Actor, s
 }
 
 func (s *Server) invitePOST(w http.ResponseWriter, r *http.Request, a Actor) {
-	d := peopleData{Email: strings.TrimSpace(r.PostFormValue("email"))}
-	email, err := identity.ParseEmail(d.Email)
-	if err != nil {
-		d.Error = "Enter an email address, such as name@example.com"
-		s.renderPeople(w, r, a, http.StatusBadRequest, d)
-		return
-	}
-	now := s.Clock.Now()
-	err = s.Members.Invite(r.Context(), a.Household.ID, a.User.ID, email, now, now.Add(identity.InvitationLife))
+	email := strings.TrimSpace(r.PostFormValue("email"))
+	err := s.invite(r.Context(), a, email)
+	no := asRefusal(err)
 	switch {
-	case errors.Is(err, store.ErrConflict):
-		d.Error = "That address is already a member"
-		s.renderPeople(w, r, a, http.StatusConflict, d)
-	case errors.Is(err, store.ErrTooMany):
-		d.Error = "There are too many open invitations. Withdraw one first"
-		s.renderPeople(w, r, a, http.StatusConflict, d)
-	case err != nil:
+	case err == nil:
+		s.redirect(w, r, "/settings/people?invited=1")
+	case no == nil:
 		s.internal(w, a.Household, "inviting", err)
 	default:
-		s.Identity.MailInvitation(email, a.User.Email)
-		s.redirect(w, r, "/settings/people?invited=1")
+		s.renderPeople(w, r, a, no.pageStatus(), peopleData{Email: email, Error: cmp.Or(no.Fields["email"], no.Message)})
 	}
+}
+
+func (s *Server) invite(ctx context.Context, a Actor, address string) error {
+	email, err := identity.ParseEmail(strings.TrimSpace(address))
+	if err != nil {
+		return invalid("email", "Enter an email address, such as name@example.com")
+	}
+	now := s.Clock.Now()
+	err = s.Members.Invite(ctx, a.Household.ID, a.User.ID, email, now, now.Add(identity.InvitationLife))
+	switch {
+	case errors.Is(err, store.ErrConflict):
+		return &refusal{Code: codeConflict, Message: "That address is already a member"}
+	case errors.Is(err, store.ErrTooMany):
+		return &refusal{Code: codeConflict, Message: "There are too many open invitations. Withdraw one first"}
+	case err != nil:
+		return err
+	}
+	s.Identity.MailInvitation(email, a.User.Email)
+	return nil
 }
 
 func (s *Server) revokeInvitationPOST(w http.ResponseWriter, r *http.Request, a Actor) {
@@ -130,13 +140,11 @@ func (s *Server) removeMemberPOST(w http.ResponseWriter, r *http.Request, a Acto
 		return
 	}
 	user := domain.UserID(id)
-	switch err := s.Members.Remove(r.Context(), a.Household.ID, user); {
+	switch err := s.removeMember(r.Context(), a.Household, user); {
 	case errors.Is(err, store.ErrNotFound):
 		s.notFound(w)
-	case errors.Is(err, store.ErrLastMember):
-		s.renderPeople(w, r, a, http.StatusConflict, peopleData{
-			Notice: "The last person in a household cannot leave it: nobody would be left to look after its plants.",
-		})
+	case errors.Is(err, lastMember):
+		s.renderPeople(w, r, a, lastMember.pageStatus(), peopleData{Notice: lastMember.Message})
 	case err != nil:
 		s.internal(w, a.Household, "removing a member", err)
 	case user == a.User.ID:
@@ -144,6 +152,18 @@ func (s *Server) removeMemberPOST(w http.ResponseWriter, r *http.Request, a Acto
 	default:
 		s.redirect(w, r, "/settings/people")
 	}
+}
+
+var lastMember = &refusal{
+	Code: codeConflict, Message: "The last person in a household cannot leave it: nobody would be left to look after its plants.",
+}
+
+func (s *Server) removeMember(ctx context.Context, hh domain.Household, user domain.UserID) error {
+	err := s.Members.Remove(ctx, hh.ID, user)
+	if errors.Is(err, store.ErrLastMember) {
+		return lastMember
+	}
+	return err
 }
 
 type accountData struct {
@@ -193,7 +213,7 @@ type welcomeData struct {
 	CanStart    bool
 	Name        string
 	Timezone    string
-	Errors      map[string]string
+	Errors      fieldErrors
 }
 
 func (s *Server) welcomeGET(w http.ResponseWriter, r *http.Request, a Actor) {
@@ -218,36 +238,50 @@ func (s *Server) renderWelcome(w http.ResponseWriter, r *http.Request, a Actor, 
 }
 
 func (s *Server) welcomeHouseholdPOST(w http.ResponseWriter, r *http.Request, a Actor) {
+	in := newHousehold{Name: strings.TrimSpace(r.PostFormValue("name")), Timezone: strings.TrimSpace(r.PostFormValue("timezone"))}
+	_, err := s.startHousehold(r.Context(), a, in)
+	no := asRefusal(err)
+	switch {
+	// Somebody who already has one has clicked twice.
+	case err == nil, errors.Is(err, hasOneAlready):
+		s.redirect(w, r, "/")
+	case no == nil:
+		s.failed(w, a, "starting a household", err)
+	case no.Code == codeInvalid:
+		s.renderWelcome(w, r, a, no.pageStatus(), welcomeData{Name: in.Name, Timezone: in.Timezone, Errors: no.Fields})
+	default:
+		http.Error(w, no.Message, no.pageStatus())
+	}
+}
+
+type newHousehold struct {
+	Name     string `json:"name" doc:"Up to 100 characters."`
+	Timezone string `json:"timezone" doc:"An IANA name, such as Europe/Rome."`
+}
+
+var hasOneAlready = &refusal{Code: codeConflict, Message: "You have a household already."}
+
+func (s *Server) startHousehold(ctx context.Context, a Actor, in newHousehold) (domain.HouseholdID, error) {
 	if !s.Identity.CanSignUp() {
-		http.Error(w, "new households are not open here", http.StatusForbidden)
-		return
+		return domain.HouseholdID{}, &refusal{Code: codeForbidden, Message: "New households are not open here."}
 	}
-	d := welcomeData{
-		Name: strings.TrimSpace(r.PostFormValue("name")), Timezone: strings.TrimSpace(r.PostFormValue("timezone")),
-		Errors: map[string]string{},
-	}
-	if n := len([]rune(d.Name)); n == 0 || n > maxHouseholdName {
-		d.Errors["name"] = "Give it a name of up to 100 characters"
-	}
-	zone, err := parseZone(d.Timezone)
+	errs := fieldErrors{}
+	name := checkName(in.Name, maxHouseholdName, errs)
+	zone, err := parseZone(in.Timezone)
 	if err != nil {
-		d.Errors["timezone"] = unknownTimezone
+		errs.set("timezone", unknownTimezone)
 	}
-	if len(d.Errors) == 0 {
-		_, err = s.Users.StartHousehold(r.Context(), a.User.ID, d.Name, domain.HouseholdSettings{Zone: zone, DigestHour: defaultDigestHour})
-		switch {
-		// Somebody who already has one has clicked twice.
-		case err == nil, errors.Is(err, store.ErrConflict):
-			s.redirect(w, r, "/")
-			return
-		case errors.Is(err, store.ErrInvalidTimezone):
-			d.Errors["timezone"] = unknownTimezone
-		default:
-			s.failed(w, a, "starting a household", err)
-			return
-		}
+	if err := errs.refusal(); err != nil {
+		return domain.HouseholdID{}, err
 	}
-	s.renderWelcome(w, r, a, http.StatusBadRequest, d)
+	id, err := s.Users.StartHousehold(ctx, a.User.ID, name, domain.HouseholdSettings{Zone: zone, DigestHour: defaultDigestHour})
+	switch {
+	case errors.Is(err, store.ErrConflict):
+		return domain.HouseholdID{}, hasOneAlready
+	case errors.Is(err, store.ErrInvalidTimezone):
+		return domain.HouseholdID{}, invalid("timezone", unknownTimezone)
+	}
+	return id, err
 }
 
 func (s *Server) acceptInvitationPOST(w http.ResponseWriter, r *http.Request, a Actor) {

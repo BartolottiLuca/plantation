@@ -334,7 +334,7 @@ func TestHouseholdListFailureRunsOnlySharedActivities(t *testing.T) {
 func TestPlantEnvReadsTheHouseholdsOwnRoomClimate(t *testing.T) {
 	now := time.Date(2026, 3, 20, 10, 0, 0, 0, time.UTC)
 	day := domain.Date{Year: 2026, Month: time.March, Day: 19}
-	room := "1"
+	room := uuid.New()
 	cl := &fakeClimate{
 		means: map[roomKey][]store.ClimateDailyMean{
 			{hh: hhA, room: room}: {{Date: day, TempC: 15, HumidityPct: 40}},
@@ -345,7 +345,7 @@ func TestPlantEnvReadsTheHouseholdsOwnRoomClimate(t *testing.T) {
 		},
 	}
 	loop := New(Loop{Clock: &testClock{t: now}, Climate: cl, Log: discardLog()})
-	plant := domain.Plant{Location: domain.Indoor, TadoRoomID: &room}
+	plant := domain.Plant{Location: domain.Indoor, RoomID: &room}
 
 	tests := []struct {
 		hh        domain.HouseholdID
@@ -363,6 +363,43 @@ func TestPlantEnvReadsTheHouseholdsOwnRoomClimate(t *testing.T) {
 		if env.IndoorDataStale != tc.wantStale {
 			t.Errorf("%s stale = %v, want %v", tc.hh, env.IndoorDataStale, tc.wantStale)
 		}
+	}
+}
+
+func TestTadoIsSampledForRoomsInUseOnly(t *testing.T) {
+	now := time.Date(2026, 3, 20, 10, 0, 0, 0, time.UTC)
+	hall, attic := domain.Room{ID: uuid.New()}, domain.Room{ID: uuid.New()}
+	at := func(age time.Duration, rooms ...domain.Room) map[roomKey]store.ClimateSample {
+		out := map[roomKey]store.ClimateSample{}
+		for _, r := range rooms {
+			out[roomKey{hh: hhA, room: r.ID}] = store.ClimateSample{RoomID: r.ID, ObservedAt: now.Add(-age)}
+		}
+		return out
+	}
+	tests := []struct {
+		name   string
+		inUse  []domain.Room
+		latest map[roomKey]store.ClimateSample
+		want   bool
+	}{
+		{name: "none in use", latest: at(48*time.Hour, hall)},
+		{name: "never sampled", inUse: []domain.Room{hall}, want: true},
+		{name: "sampled just now", inUse: []domain.Room{hall}, latest: at(10*time.Minute, hall)},
+		{name: "sampled a while ago", inUse: []domain.Room{hall}, latest: at(31*time.Minute, hall), want: true},
+		// A Tado room whose sensor is dead would otherwise be asked for every tick.
+		{name: "one of two is dead", inUse: []domain.Room{hall, attic}, latest: at(10*time.Minute, hall)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			loop := New(Loop{
+				Clock: &testClock{t: now}, Log: discardLog(),
+				Climate: &fakeClimate{latest: tc.latest}, Rooms: fakeRooms{hhA: tc.inUse},
+			})
+			got, err := loop.sampleDue(context.Background(), household(hhA, time.UTC, 9))
+			if err != nil || got != tc.want {
+				t.Errorf("sampleDue = %v, %v; want %v", got, err, tc.want)
+			}
+		})
 	}
 }
 

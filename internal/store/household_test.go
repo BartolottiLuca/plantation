@@ -30,7 +30,7 @@ func householdRows(t *testing.T, pool *pgxpool.Pool, hh domain.HouseholdID) stri
 			JOIN plants p ON p.id = e.plant_id WHERE p.household_id = $1`,
 		`SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) FROM care_tasks t
 			JOIN plants p ON p.id = t.plant_id WHERE p.household_id = $1`,
-		`SELECT jsonb_agg(to_jsonb(s) ORDER BY s.tado_room_id, s.observed_at)
+		`SELECT jsonb_agg(to_jsonb(s) ORDER BY s.room_id, s.observed_at)
 			FROM room_climate_samples s WHERE s.household_id = $1`,
 		`SELECT jsonb_agg(to_jsonb(n) ORDER BY n.id) FROM notifications n WHERE n.household_id = $1`,
 		`SELECT jsonb_agg(to_jsonb(k)) FROM tado_token k WHERE k.household_id = $1`,
@@ -41,6 +41,8 @@ func householdRows(t *testing.T, pool *pgxpool.Pool, hh domain.HouseholdID) stri
 			JOIN species s ON s.id = t.species_id WHERE s.household_id = $1`,
 		`SELECT jsonb_agg(to_jsonb(m) ORDER BY m.user_id) FROM memberships m WHERE m.household_id = $1`,
 		`SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM invitations i WHERE i.household_id = $1`,
+		`SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM rooms r WHERE r.household_id = $1`,
+		`SELECT jsonb_agg(to_jsonb(k) ORDER BY k.id) FROM household_tokens k WHERE k.household_id = $1`,
 	}
 	var dump string
 	for _, q := range queries {
@@ -102,6 +104,8 @@ func TestHouseholdIsolation(t *testing.T) {
 	species := NewSpeciesRepo(pool)
 	members := NewMemberRepo(pool)
 	users := NewUserRepo(pool)
+	rooms := NewRoomRepo(pool)
+	tokens := NewHouseholdTokenRepo(pool)
 	all := raw(t, pool)
 	catalog := mustSpecies(t, species, "monstera-deliciosa")
 
@@ -110,15 +114,13 @@ func TestHouseholdIsolation(t *testing.T) {
 	neverLinked := mustHousehold(t, households, "C")
 
 	const (
-		room       = "1"
-		bOnlyRoom  = "b-only"
-		digestKey  = "digest:2026-09-11"
-		bOnlyKey   = "ops:weather_stale:2026-09-11"
-		bOnlyKey2  = "rain_skip:2026-09-12"
-		tempA      = 21.0
-		tempB      = 18.0
-		monstera   = "Monstera"
-		bOnlyTempB = 15.0
+		tadoRoom  = "1"
+		digestKey = "digest:2026-09-11"
+		bOnlyKey  = "ops:weather_stale:2026-09-11"
+		bOnlyKey2 = "rain_skip:2026-09-12"
+		tempA     = 21.0
+		tempB     = 18.0
+		monstera  = "Monstera"
 	)
 	sampledAt := time.Date(2026, time.September, 11, 12, 0, 0, 0, time.UTC)
 	day := domain.Date{Year: 2026, Month: time.September, Day: 11}
@@ -131,14 +133,23 @@ func TestHouseholdIsolation(t *testing.T) {
 		species domain.Species
 		member  domain.User
 		invited uuid.UUID
+		room    domain.Room
+		token   HouseholdToken
 	}
 	invitedUntil := invitedAt.Add(fortnight)
 	seed := func(hh domain.HouseholdID, homeID string, temp float64) seeded {
 		t.Helper()
-		roomID := room
+		room, err := rooms.Create(ctx, hh, domain.Room{Name: "Hall", Source: domain.RoomTado, TadoRoomID: tadoRoom})
+		if err != nil {
+			t.Fatalf("seeding room: %v (a name and a Tado id are per household)", err)
+		}
+		token, err := tokens.Create(ctx, hh, "pi", []byte(homeID))
+		if err != nil {
+			t.Fatalf("seeding household token: %v", err)
+		}
 		p, err := plants.Create(ctx, hh, domain.Plant{
 			Name: monstera, SpeciesID: catalog.ID, Location: domain.Indoor,
-			TadoRoomID: &roomID, PotDiameterCM: 18, FExposure: 1, Active: true,
+			RoomID: &room.ID, PotDiameterCM: 18, FExposure: 1, Active: true,
 		})
 		if err != nil {
 			t.Fatalf("seeding plant: %v", err)
@@ -159,8 +170,8 @@ func TestHouseholdIsolation(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("seeding tado token: %v", err)
 		}
-		if err := climate.AddSamples(ctx, hh, []ClimateSample{
-			{RoomID: room, ObservedAt: sampledAt, TempC: temp, HumidityPct: 50},
+		if _, err := climate.AddSamples(ctx, hh, []ClimateSample{
+			{RoomID: room.ID, ObservedAt: sampledAt, TempC: temp, HumidityPct: 50},
 		}); err != nil {
 			t.Fatalf("seeding climate sample: %v", err)
 		}
@@ -183,15 +194,10 @@ func TestHouseholdIsolation(t *testing.T) {
 		if err != nil || len(open) != 1 {
 			t.Fatalf("seeding invitation: %+v, %v", open, err)
 		}
-		return seeded{plant: p, water: ev, species: private, member: member, invited: open[0].ID}
+		return seeded{plant: p, water: ev, species: private, member: member, invited: open[0].ID, room: room, token: token}
 	}
 	sa := seed(a, "home-a", tempA)
 	sb := seed(b, "home-b", tempB)
-	if err := climate.AddSamples(ctx, b, []ClimateSample{
-		{RoomID: bOnlyRoom, ObservedAt: sampledAt, TempC: bOnlyTempB, HumidityPct: 60},
-	}); err != nil {
-		t.Fatal(err)
-	}
 	for _, key := range []string{bOnlyKey, bOnlyKey2} {
 		if _, err := notes.Claim(ctx, b, key, "ops"); err != nil {
 			t.Fatal(err)
@@ -271,6 +277,11 @@ func TestHouseholdIsolation(t *testing.T) {
 			PotDiameterCM: 12, FExposure: 1, Active: true,
 		})
 		notFound(t, "Create with a species", err)
+		_, err = plants.Create(ctx, a, domain.Plant{
+			Name: "In B's room", SpeciesID: catalog.ID, Location: domain.Indoor, RoomID: &sb.room.ID,
+			PotDiameterCM: 12, FExposure: 1, Active: true,
+		})
+		notFound(t, "Create in a room", err)
 	})
 	check("PlantRepo.Update", func(t *testing.T) {
 		mine := sa.plant
@@ -290,6 +301,8 @@ func TestHouseholdIsolation(t *testing.T) {
 		if err := plants.Update(ctx, a, mine); err != nil {
 			t.Errorf("Update(A) to A's own species: %v", err)
 		}
+		mine.RoomID = &sb.room.ID
+		notFound(t, "Update to a room", plants.Update(ctx, a, mine))
 	})
 	check("PlantRepo.Delete", func(t *testing.T) {
 		notFound(t, "Delete", plants.Delete(ctx, a, sb.plant.ID))
@@ -323,17 +336,6 @@ func TestHouseholdIsolation(t *testing.T) {
 			t.Errorf("LatestByKind(A, B's plant) = %+v, %v; want empty", got, err)
 		}
 	})
-	check("CareEventRepo.SinceDate", func(t *testing.T) {
-		from := domain.Date{Year: 2026, Month: time.August, Day: 1}
-		got, err := events.SinceDate(ctx, a, sa.plant.ID, domain.Water, from)
-		if err != nil || len(got) != 1 || got[0].ID != sa.water.ID {
-			t.Errorf("SinceDate(A, A's plant) = %+v, %v; want A's watering", got, err)
-		}
-		got, err = events.SinceDate(ctx, a, sb.plant.ID, domain.Water, from)
-		if err != nil || len(got) != 0 {
-			t.Errorf("SinceDate(A, B's plant) = %+v, %v; want empty", got, err)
-		}
-	})
 	check("CareEventRepo.LatestByKindForPlants", func(t *testing.T) {
 		got, err := events.LatestByKindForPlants(ctx, a, []uuid.UUID{sa.plant.ID, sb.plant.ID})
 		if err != nil {
@@ -350,6 +352,39 @@ func TestHouseholdIsolation(t *testing.T) {
 		notFound(t, "Void", events.Void(ctx, a, sb.water.ID))
 		if err := events.Void(ctx, a, sa.water.ID); err != nil {
 			t.Errorf("Void(A, A's event): %v", err)
+		}
+	})
+
+	uid := uuid.New()
+	check("CareEventRepo.AddOnce", func(t *testing.T) {
+		prune := domain.CareEvent{UID: uid, PlantID: sa.plant.ID, Kind: domain.Prune, DoneAt: wateredAt, Source: "api"}
+		if ev, created, err := events.AddOnce(ctx, a, prune); err != nil || !created || ev.UID != uid {
+			t.Errorf("AddOnce(A, A's plant) = %+v, %v, %v", ev, created, err)
+		}
+		theirs := prune
+		theirs.PlantID, theirs.UID = sb.plant.ID, sb.water.UID
+		theirs.Kind = domain.Water
+		_, _, err := events.AddOnce(ctx, a, theirs)
+		notFound(t, "AddOnce repeating B's event", err)
+		theirs.UID = uuid.New()
+		_, _, err = events.AddOnce(ctx, a, theirs)
+		notFound(t, "AddOnce", err)
+	})
+	check("CareEventRepo.History", func(t *testing.T) {
+		got, err := events.History(ctx, a, sa.plant.ID)
+		if err != nil || len(got) != 2 || hasEvent(got, sa.water.ID) {
+			t.Errorf("History(A, A's plant) = %+v, %v; want A's inspection and pruning, not the voided watering", got, err)
+		}
+		got, err = events.History(ctx, a, sb.plant.ID)
+		if err != nil || len(got) != 0 {
+			t.Errorf("History(A, B's plant) = %+v, %v; want empty", got, err)
+		}
+	})
+	check("CareEventRepo.VoidUID", func(t *testing.T) {
+		notFound(t, "VoidUID", events.VoidUID(ctx, a, sb.plant.ID, sb.water.UID))
+		notFound(t, "VoidUID through A's plant", events.VoidUID(ctx, a, sa.plant.ID, sb.water.UID))
+		if err := events.VoidUID(ctx, a, sa.plant.ID, uid); err != nil {
+			t.Errorf("VoidUID(A, A's event): %v", err)
 		}
 	})
 
@@ -404,36 +439,109 @@ func TestHouseholdIsolation(t *testing.T) {
 	})
 
 	check("ClimateRepo.LatestSample", func(t *testing.T) {
-		got, err := climate.LatestSample(ctx, a, room)
+		got, err := climate.LatestSample(ctx, a, sa.room.ID)
 		if err != nil || got.TempC != tempA {
-			t.Errorf("LatestSample(A, %q) = %+v, %v; want A's %.1f °C", room, got, err, tempA)
+			t.Errorf("LatestSample(A, A's room) = %+v, %v; want %.1f °C", got, err, tempA)
 		}
-		_, err = climate.LatestSample(ctx, a, bOnlyRoom)
+		_, err = climate.LatestSample(ctx, a, sb.room.ID)
 		notFound(t, "LatestSample", err)
 	})
-	check("ClimateRepo.DailyMeans", func(t *testing.T) {
-		got, err := climate.DailyMeans(ctx, a, room, time.UTC, day, day)
-		if err != nil || len(got) != 1 || got[0].TempC != tempA {
-			t.Errorf("DailyMeans(A, %q) = %+v, %v; want A's %.1f °C alone", room, got, err, tempA)
+	check("ClimateRepo.LatestSamples", func(t *testing.T) {
+		got, err := climate.LatestSamples(ctx, a)
+		if err != nil || len(got) != 1 || got[sa.room.ID].TempC != tempA {
+			t.Errorf("LatestSamples(A) = %+v, %v; want A's %.1f °C alone", got, err, tempA)
 		}
-		got, err = climate.DailyMeans(ctx, a, bOnlyRoom, time.UTC, day, day)
+	})
+	check("ClimateRepo.DailyMeans", func(t *testing.T) {
+		got, err := climate.DailyMeans(ctx, a, sa.room.ID, time.UTC, day, day)
+		if err != nil || len(got) != 1 || got[0].TempC != tempA {
+			t.Errorf("DailyMeans(A, A's room) = %+v, %v; want %.1f °C alone", got, err, tempA)
+		}
+		got, err = climate.DailyMeans(ctx, a, sb.room.ID, time.UTC, day, day)
 		if err != nil || len(got) != 0 {
 			t.Errorf("DailyMeans(A, B's room) = %+v, %v; want empty", got, err)
 		}
 	})
 	check("ClimateRepo.AddSamples", func(t *testing.T) {
-		if err := climate.AddSamples(ctx, a, []ClimateSample{
-			{RoomID: room, ObservedAt: sampledAt, TempC: 30, HumidityPct: 40},
-			{RoomID: bOnlyRoom, ObservedAt: sampledAt, TempC: 25, HumidityPct: 45},
-		}); err != nil {
-			t.Fatalf("AddSamples(A): %v", err)
+		later := sampledAt.Add(time.Hour)
+		added, err := climate.AddSamples(ctx, a, []ClimateSample{
+			{RoomID: sa.room.ID, ObservedAt: sampledAt, TempC: 30, HumidityPct: 40},
+			{RoomID: sa.room.ID, ObservedAt: later, TempC: 25, HumidityPct: 45},
+			{RoomID: sb.room.ID, ObservedAt: later, TempC: 25, HumidityPct: 45},
+		})
+		if err != nil || added != 1 {
+			t.Errorf("AddSamples(A) = %d, %v; want only the new sample of A's own room", added, err)
 		}
-		if got, _ := climate.LatestSample(ctx, a, room); got.TempC != tempA {
+		if got, _ := climate.DailyMeans(ctx, a, sa.room.ID, time.UTC, day, day); len(got) != 1 || got[0].TempC != (tempA+25)/2 {
 			t.Errorf("A's existing sample overwritten: %+v", got)
 		}
-		if got, _ := climate.LatestSample(ctx, a, bOnlyRoom); got.TempC != 25 {
-			t.Errorf("A's sample in a room id B also uses = %+v, want 25 °C", got)
+	})
+
+	check("RoomRepo.List", func(t *testing.T) {
+		got, err := rooms.List(ctx, a)
+		if err != nil || len(got) != 1 || got[0] != sa.room {
+			t.Errorf("List(A) = %+v, %v; want A's %+v", got, err, sa.room)
 		}
+	})
+	check("RoomRepo.TadoInUse", func(t *testing.T) {
+		got, err := rooms.TadoInUse(ctx, a)
+		if err != nil || len(got) != 1 || got[0] != sa.room {
+			t.Errorf("TadoInUse(A) = %+v, %v; want A's %+v", got, err, sa.room)
+		}
+	})
+	check("RoomRepo.Get", func(t *testing.T) {
+		if got, err := rooms.Get(ctx, a, sa.room.ID); err != nil || got != sa.room {
+			t.Errorf("Get(A, A's room) = %+v, %v", got, err)
+		}
+		_, err := rooms.Get(ctx, a, sb.room.ID)
+		notFound(t, "Get", err)
+	})
+	var attic domain.Room
+	check("RoomRepo.Create", func(t *testing.T) {
+		var err error
+		attic, err = rooms.Create(ctx, a, domain.Room{Name: "Attic", Source: domain.RoomPosted})
+		if err != nil {
+			t.Fatalf("Create(A): %v", err)
+		}
+		_, err = rooms.Get(ctx, b, attic.ID)
+		notFound(t, "Get by B", err)
+	})
+	check("RoomRepo.Rename", func(t *testing.T) {
+		attic.Name = "Loft"
+		if got, err := rooms.Rename(ctx, a, attic.ID, "Loft"); err != nil || got != attic {
+			t.Errorf("Rename(A, A's room) = %+v, %v; want %+v", got, err, attic)
+		}
+		_, err := rooms.Rename(ctx, a, sb.room.ID, "written by A")
+		notFound(t, "Rename", err)
+	})
+	check("RoomRepo.Delete", func(t *testing.T) {
+		notFound(t, "Delete", rooms.Delete(ctx, a, sb.room.ID))
+		if err := rooms.Delete(ctx, a, attic.ID); err != nil {
+			t.Errorf("Delete(A, A's room): %v", err)
+		}
+	})
+
+	check("HouseholdTokenRepo.List", func(t *testing.T) {
+		got, err := tokens.List(ctx, a)
+		if err != nil || len(got) != 1 || got[0] != sa.token {
+			t.Errorf("List(A) = %+v, %v; want A's %+v", got, err, sa.token)
+		}
+	})
+	check("HouseholdTokenRepo.Create", func(t *testing.T) {
+		if _, err := tokens.Create(ctx, a, "second", []byte("a's second")); err != nil {
+			t.Fatalf("Create(A): %v", err)
+		}
+		if hh, err := tokens.Household(ctx, []byte("a's second"), invitedAt); err != nil || hh != a {
+			t.Errorf("the token A made is %v's, %v", hh, err)
+		}
+	})
+	check("HouseholdTokenRepo.Delete", func(t *testing.T) {
+		notFound(t, "Delete", tokens.Delete(ctx, a, sb.token.ID))
+		if err := tokens.Delete(ctx, a, sa.token.ID); err != nil {
+			t.Errorf("Delete(A, A's token): %v", err)
+		}
+		_, err := tokens.Household(ctx, []byte("home-a"), invitedAt)
+		notFound(t, "Household of a deleted token", err)
 	})
 
 	check("NotificationRepo.MarkSent", func(t *testing.T) {

@@ -105,7 +105,7 @@ kubectl -n plantation create secret generic plantation-smtp --from-literal=passw
    address you invited. While Access is in front, its policy has to let them in too.
 7. Removing Access is a separate decision, and optional. Before it, open the app in a private
    window and check that `/plants` leads to the sign-in page. Without Access, `/healthz`,
-   `/readyz`, `/version` and the sign-in page are what anybody can see.
+   `/readyz`, `/version`, `/api/v1/openapi.json` and the sign-in page are what anybody can see.
 
 Leave `signIn.signUpOpen` false. ROADMAP.md, "Before sign-up opens", lists what has to
 come first.
@@ -123,6 +123,26 @@ link works once, for 15 minutes. If the operator's address is mistyped, correct
 **Setting `signIn.enabled` back to false lets in whoever reaches the app, as its owner.** With
 Access in front that is a safe way back to how it was. Without Access it opens the app to
 everybody, so put Access back first.
+
+## Letting a script post readings
+
+A sensor script sends a household token (SPEC.md §20), which the app checks whether sign-in is on
+or off. Access does not know that token and sends the script to a login page, so give the script a
+way past Access **on that one path**:
+
+1. In Cloudflare Zero Trust, create a service token.
+2. Add a second self-hosted application for the app's hostname with the path
+   `api/v1/rooms/*/readings`, and give it one policy: action **Service Auth**, include that service
+   token. The more specific path wins, and inherits nothing from the application in front of the
+   rest.
+3. The script sends `CF-Access-Client-Id` and `CF-Access-Client-Secret` next to its
+   `Authorization: Bearer sgh_…`.
+
+**Do not add the service token to the application in front of the whole app.** While sign-in is
+off, whatever Access lets through is the owner, so the script's machine could do anything.
+
+To check, send the request without the two `CF-Access` headers, which must not reach the app, then
+with them. `/api/v1/plants` with the same headers must still be stopped by Access.
 
 ## Backups
 
@@ -384,7 +404,8 @@ and each one found is traced to such a row. Anything else stops the rollout.
 Migrations only go forward. When a release changes the schema in a way the previous image
 cannot use, putting the old image back is not enough: it finds a database it does not
 understand, and does not become ready. The release that brings `0009` to `0011` is one of
-those. So take a dump just before it ships, and keep it until you are sure of the release:
+those, and so is the one that brings `0012` to `0014`. So take a dump just before it ships, and
+keep it until you are sure of the release:
 
 ```sh
 P=$(kubectl -n plantation get pod -l cnpg.io/cluster=plantation,cnpg.io/instanceRole=primary -o name)

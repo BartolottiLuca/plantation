@@ -319,9 +319,15 @@ func (m *recordingMux) HandleFunc(pattern string, h func(http.ResponseWriter, *h
 	m.ServeMux.HandleFunc(pattern, h)
 }
 
+// pages is what was mounted but for the API, whose own tests cover it.
+func (m *recordingMux) pages() []string {
+	return slices.DeleteFunc(slices.Clone(m.patterns), func(p string) bool { return strings.Contains(p, apiPrefix) })
+}
+
 type accountsUI struct {
 	people *memPeople
 	db     *memDB
+	rooms  *memRooms
 	server *Server
 	mux    *recordingMux
 }
@@ -330,7 +336,7 @@ type accountsUI struct {
 func accounts(t *testing.T, extra func(*accountsUI, *Server)) *accountsUI {
 	t.Helper()
 	clock := &care.NoopClock{Instant: testNow}
-	ui := &accountsUI{people: newMemPeople(), db: newMem(clock), mux: &recordingMux{ServeMux: http.NewServeMux()}}
+	ui := &accountsUI{people: newMemPeople(), db: newMem(clock), rooms: newMemRooms(), mux: &recordingMux{ServeMux: http.NewServeMux()}}
 	ui.people.join(operatorEmail, hhA)
 	ui.people.join(memberEmail, hhB)
 	ui.db.addSpecies(fixtureSpecies())
@@ -338,6 +344,7 @@ func accounts(t *testing.T, extra func(*accountsUI, *Server)) *accountsUI {
 		Identity: ui.people, Users: ui.people, Members: memMembers{ui.people}, Settings: ui.people,
 		Plants: ui.db, Species: memSpecies{ui.db}, Events: ui.db, Tasks: newMemTasks(ui.db),
 		Targets: memTargets{hhA: secretWebhook, hhB: secretWebhook}, Notifier: fakeNotifier{},
+		Rooms: ui.rooms, Climate: ui.rooms, Tokens: &memTokens{},
 		Clock: clock, BaseURL: siteURL,
 	}
 	if extra != nil {

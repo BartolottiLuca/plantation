@@ -94,8 +94,8 @@ func TestSpeciesPlantAndCareRoundTrip(t *testing.T) {
 		t.Fatalf("List joined = %+v err=%v", joined, err)
 	}
 
-	room := "living"
-	if err := climate.AddSamples(ctx, home, []ClimateSample{{
+	room := mustRoom(t, pool, home, "Living room")
+	if _, err := climate.AddSamples(ctx, home, []ClimateSample{{
 		RoomID: room, ObservedAt: time.Date(2026, 9, 11, 12, 0, 0, 0, time.UTC),
 		TempC: 21.5, HumidityPct: 48,
 	}}); err != nil {

@@ -22,6 +22,7 @@ var (
 		"HouseholdRepo.Create":         true,
 		"HouseholdRepo.Get":            true,
 		"HouseholdRepo.List":           true,
+		"HouseholdTokenRepo.Household": true,
 		"NotificationRepo.StaleClaims": true,
 		"RetentionRepo.PurgeOlderThan": true,
 		"SpeciesRepo.CreateShared":     true,

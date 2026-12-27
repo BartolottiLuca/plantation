@@ -49,22 +49,29 @@ type Request struct {
 	Notes     string // optional free text
 }
 
-// Validate rejects a request that cannot be sent: empty or oversized.
+// RequestError says which part of a request cannot be sent, by its name in the
+// API.
+type RequestError struct{ Field, Message string }
+
+func (e *RequestError) Error() string { return e.Message }
+
+// Validate rejects a request that cannot be sent: empty or oversized. Its error
+// is a *RequestError.
 func (r Request) Validate() error {
 	if strings.TrimSpace(r.Name) == "" {
-		return errors.New("name is required")
+		return &RequestError{Field: "name", Message: "name is required"}
 	}
 	for _, f := range []struct {
-		name  string
-		value string
-		max   int
+		field, name string
+		value       string
+		max         int
 	}{
-		{"name", r.Name, maxNameLen},
-		{"label text", r.LabelText, maxLabelLen},
-		{"notes", r.Notes, maxNotesLen},
+		{"name", "name", r.Name, maxNameLen},
+		{"label_text", "label text", r.LabelText, maxLabelLen},
+		{"notes", "notes", r.Notes, maxNotesLen},
 	} {
 		if len([]rune(f.value)) > f.max {
-			return fmt.Errorf("%s is longer than %d characters", f.name, f.max)
+			return &RequestError{Field: f.field, Message: fmt.Sprintf("%s is longer than %d characters", f.name, f.max)}
 		}
 	}
 	return nil

@@ -340,6 +340,10 @@ func applyMigrationsThrough(t *testing.T, pool *pgxpool.Pool, lastFile string) {
 		t.Fatalf("acquiring conn: %v", err)
 	}
 	defer conn.Release()
+	if _, err := conn.Exec(ctx, `SET plantation.all_households = 'on'`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = conn.Exec(ctx, `RESET plantation.all_households`) }()
 
 	if _, err := conn.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -841,16 +845,98 @@ func TestSpeciesScopeMigrationKeepsEveryPlantOnItsSpecies(t *testing.T) {
 	}
 }
 
-// care_events is the table that cannot be rebuilt: this migration has no
-// business in it.
-func TestSpeciesScopeMigrationNamesNoCareTable(t *testing.T) {
-	body, err := migrationFS.ReadFile("migrations/0010_species_scope.sql")
-	if err != nil {
+// care_events is the table that cannot be rebuilt.
+func TestMigrationsThatHaveNoBusinessWithCareTablesNameNone(t *testing.T) {
+	for _, name := range []string{"0010_species_scope.sql", "0012_rooms.sql", "0013_household_tokens.sql"} {
+		body, err := migrationFS.ReadFile("migrations/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, table := range []string{"care_events", "care_tasks"} {
+			if strings.Contains(string(body), table) {
+				t.Errorf("%s names %s", name, table)
+			}
+		}
+	}
+}
+
+func TestRoomsMigrationKeepsEveryPlantInItsRoomAndEverySample(t *testing.T) {
+	pool := openFreshDB(t)
+	ctx := context.Background()
+	seedAt0008(t, pool)
+	applyMigrationsThrough(t, pool, "0011_row_security.sql")
+	all := raw(t, pool)
+	if _, err := all.Exec(ctx, `
+		INSERT INTO households (id, name) VALUES ('99999999-9999-9999-9999-999999999999', 'Other');
+		UPDATE plants SET tado_room_id = '1' WHERE name = 'Hall';
+		UPDATE plants SET tado_room_id = 'west 2' WHERE name = 'Study';
+		UPDATE plants SET tado_room_id = '' WHERE name = 'Bed';
+		INSERT INTO room_climate_samples (household_id, tado_room_id, observed_at, temp_c, humidity_pct) VALUES
+			('99999999-9999-9999-9999-999999999999', '1', '2026-09-11 12:00Z', 18, 60),
+			('99999999-9999-9999-9999-999999999999', 'no plant', '2026-09-11 12:00Z', 17, 61)`); err != nil {
 		t.Fatal(err)
 	}
-	for _, table := range []string{"care_events", "care_tasks"} {
-		if strings.Contains(string(body), table) {
-			t.Errorf("0010_species_scope.sql names %s", table)
+
+	untouched := []string{"care_events", "care_tasks", "households", "household_settings", "notification_targets",
+		"species", "species_tasks", "weather_daily", "notifications", "tado_token"}
+	dump := func(q string) (out string) {
+		t.Helper()
+		if err := all.QueryRow(ctx, q).Scan(&out); err != nil {
+			t.Fatalf("%s: %v", q, err)
 		}
+		return out
+	}
+	rest := dumpRows(t, all, untouched...)
+	plants := dump(`SELECT jsonb_agg((to_jsonb(p) - 'tado_room_id') || jsonb_build_object('room', NULLIF(p.tado_room_id, '')) ORDER BY p.id)::text FROM plants p`)
+	samples := dump(`SELECT jsonb_agg((to_jsonb(s) - 'tado_room_id') || jsonb_build_object('room', s.tado_room_id)
+		ORDER BY s.household_id, s.tado_room_id, s.observed_at)::text FROM room_climate_samples s`)
+
+	applyMigrationsThrough(t, pool, "0012_rooms.sql")
+
+	if after := dumpRows(t, all, untouched...); after != rest {
+		t.Errorf("0012 changed other tables\nbefore: %s\nafter:  %s", rest, after)
+	}
+	if after := dump(`SELECT jsonb_agg((to_jsonb(p) - 'room_id') || jsonb_build_object('room', r.tado_room_id) ORDER BY p.id)::text
+		FROM plants p LEFT JOIN rooms r ON r.id = p.room_id AND r.household_id = p.household_id`); after != plants {
+		t.Errorf("0012 moved a plant\nbefore: %s\nafter:  %s", plants, after)
+	}
+	if after := dump(`SELECT jsonb_agg((to_jsonb(s) - 'room_id') || jsonb_build_object('room', r.tado_room_id)
+		ORDER BY s.household_id, r.tado_room_id, s.observed_at)::text
+		FROM room_climate_samples s JOIN rooms r ON r.id = s.room_id AND r.household_id = s.household_id`); after != samples {
+		t.Errorf("0012 lost or moved a sample\nbefore: %s\nafter:  %s", samples, after)
+	}
+	if got := dump(`SELECT string_agg(name || '/' || source, ', ' ORDER BY household_id, name) FROM rooms`); got !=
+		"Tado room 1/tado, Tado room west 2/tado, Tado room 1/tado, Tado room no plant/tado" {
+		t.Errorf("rooms = %s", got)
+	}
+}
+
+func TestCareEventUIDMigrationChangesNoExistingValue(t *testing.T) {
+	pool := openFreshDB(t)
+	ctx := context.Background()
+	seedAt0008(t, pool)
+	applyMigrationsThrough(t, pool, "0013_household_tokens.sql")
+	all := raw(t, pool)
+	if _, err := all.Exec(ctx, `INSERT INTO rooms (household_id, name, source) SELECT id, 'Shed', 'posted' FROM households`); err != nil {
+		t.Fatal(err)
+	}
+	dump := func(row string) (out string) {
+		t.Helper()
+		if err := all.QueryRow(ctx, `SELECT jsonb_agg(`+row+` ORDER BY e.id)::text FROM care_events e`).Scan(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	before, others := dump(`to_jsonb(e)`), dumpRows(t, all, "plants", "care_tasks", "species", "rooms", "room_climate_samples")
+	applyMigrationsThrough(t, pool, "0014_care_event_uid.sql")
+	if after := dump(`to_jsonb(e) - 'uid'`); after != before {
+		t.Errorf("0014 changed an event\nbefore: %s\nafter:  %s", before, after)
+	}
+	if after := dumpRows(t, all, "plants", "care_tasks", "species", "rooms", "room_climate_samples"); after != others {
+		t.Errorf("0014 changed another table")
+	}
+	var rows, ids int
+	if err := all.QueryRow(ctx, `SELECT count(*), count(DISTINCT uid) FROM care_events`).Scan(&rows, &ids); err != nil || rows != ids || rows != 2 {
+		t.Errorf("%d events hold %d ids, %v; want one each", rows, ids, err)
 	}
 }

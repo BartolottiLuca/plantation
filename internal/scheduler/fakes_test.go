@@ -314,7 +314,7 @@ func (a *fakeAuth) Refresh(_ context.Context, hh domain.HouseholdID) error {
 
 type roomKey struct {
 	hh   domain.HouseholdID
-	room string
+	room uuid.UUID
 }
 
 type fakeClimate struct {
@@ -322,11 +322,11 @@ type fakeClimate struct {
 	latest map[roomKey]store.ClimateSample
 }
 
-func (c *fakeClimate) DailyMeans(_ context.Context, hh domain.HouseholdID, roomID string, _ *time.Location, _, _ domain.Date) ([]store.ClimateDailyMean, error) {
+func (c *fakeClimate) DailyMeans(_ context.Context, hh domain.HouseholdID, roomID uuid.UUID, _ *time.Location, _, _ domain.Date) ([]store.ClimateDailyMean, error) {
 	return c.means[roomKey{hh: hh, room: roomID}], nil
 }
 
-func (c *fakeClimate) LatestSample(_ context.Context, hh domain.HouseholdID, roomID string) (store.ClimateSample, error) {
+func (c *fakeClimate) LatestSample(_ context.Context, hh domain.HouseholdID, roomID uuid.UUID) (store.ClimateSample, error) {
 	s, ok := c.latest[roomKey{hh: hh, room: roomID}]
 	if !ok {
 		return store.ClimateSample{}, store.ErrNotFound
@@ -434,4 +434,10 @@ func testPlant(id uuid.UUID, watered time.Time) store.PlantWithSpecies {
 		},
 		Species: testSpecies(),
 	}
+}
+
+type fakeRooms map[domain.HouseholdID][]domain.Room
+
+func (f fakeRooms) TadoInUse(_ context.Context, hh domain.HouseholdID) ([]domain.Room, error) {
+	return f[hh], nil
 }

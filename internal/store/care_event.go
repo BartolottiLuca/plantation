@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -98,45 +99,94 @@ func (r *CareEventRepo) LatestByKind(ctx context.Context, hh domain.HouseholdID,
 	return out, nil
 }
 
-func (r *CareEventRepo) SinceDate(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID, kind domain.TaskKind, from domain.Date) ([]domain.CareEvent, error) {
+// History is every event of a plant that has not been undone, newest first.
+func (r *CareEventRepo) History(ctx context.Context, hh domain.HouseholdID, plantID uuid.UUID) ([]domain.CareEvent, error) {
 	var out []domain.CareEvent
 	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			SELECT `+careEventColumnsPrefixed+`
 			FROM care_events e
 			JOIN plants p ON p.id = e.plant_id
-			WHERE e.plant_id = $1 AND p.household_id = $2 AND e.kind = $3 AND e.done_at >= $4
-			ORDER BY e.done_at ASC, e.id ASC`,
-			plantID, uuid.UUID(hh), string(kind), civilDate(from))
+			WHERE e.plant_id = $1 AND p.household_id = $2 AND e.voided_at IS NULL
+			ORDER BY e.done_at DESC, e.id DESC`, plantID, uuid.UUID(hh))
 		if err != nil {
 			return fmt.Errorf("listing care events: %w", err)
 		}
-		defer rows.Close()
-		out = out[:0]
-		for rows.Next() {
-			e, err := scanCareEvent(rows)
-			if err != nil {
-				return fmt.Errorf("listing care events: %w", err)
-			}
-			out = append(out, e)
-		}
-		if err := rows.Err(); err != nil {
+		out, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (domain.CareEvent, error) {
+			return scanCareEvent(row)
+		})
+		if err != nil {
 			return fmt.Errorf("listing care events: %w", err)
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	if out == nil {
-		out = []domain.CareEvent{}
-	}
-	return out, nil
+	return out, err
 }
 
-const careEventColumns = `id, plant_id, kind, task_slug, done_at, note, source, voided_at`
+// AddOnce stores e under the UID it carries. When its plant already has an event
+// of that UID, that one is returned instead, undone or not, and created is false:
+// the client is repeating itself. It is ErrConflict when that event is of another
+// task.
+func (r *CareEventRepo) AddOnce(ctx context.Context, hh domain.HouseholdID, e domain.CareEvent) (out domain.CareEvent, created bool, err error) {
+	err = asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		row := tx.QueryRow(ctx, `
+			INSERT INTO care_events (plant_id, kind, task_slug, done_at, note, source, uid)
+			SELECT p.id, $3::text, $4::text, $5::timestamptz, $6::text, $7::text, $8::uuid
+			FROM plants p
+			WHERE p.id = $1 AND p.household_id = $2
+			ON CONFLICT (plant_id, uid) DO NOTHING
+			RETURNING `+careEventColumns,
+			e.PlantID, uuid.UUID(hh), string(e.Kind), e.TaskSlug, e.DoneAt, e.Note, e.Source, e.UID)
+		got, err := scanCareEvent(row)
+		if err == nil {
+			out, created = got, true
+			return nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("adding care event: %w", err)
+		}
+		created = false
+		out, err = scanCareEvent(tx.QueryRow(ctx, `
+			SELECT `+careEventColumnsPrefixed+`
+			FROM care_events e JOIN plants p ON p.id = e.plant_id
+			WHERE e.plant_id = $1 AND p.household_id = $2 AND e.uid = $3`, e.PlantID, uuid.UUID(hh), e.UID))
+		if err != nil {
+			return fmt.Errorf("adding care event: %w", mapNoRows(err))
+		}
+		if out.Kind != e.Kind || !sameSlug(out.TaskSlug, e.TaskSlug) {
+			return fmt.Errorf("adding care event: %w", ErrConflict)
+		}
+		return nil
+	})
+	return out, created, err
+}
 
-const careEventColumnsPrefixed = `e.id, e.plant_id, e.kind, e.task_slug, e.done_at, e.note, e.source, e.voided_at`
+func sameSlug(a, b *string) bool {
+	return a == b || (a != nil && b != nil && *a == *b)
+}
+
+// VoidUID undoes an event by the id its client gave it. Undoing it again
+// succeeds and leaves the first time standing.
+func (r *CareEventRepo) VoidUID(ctx context.Context, hh domain.HouseholdID, plantID, uid uuid.UUID) error {
+	return asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE care_events e SET voided_at = COALESCE(e.voided_at, now())
+			FROM plants p
+			WHERE e.plant_id = $1 AND e.uid = $3 AND p.id = e.plant_id AND p.household_id = $2`,
+			plantID, uuid.UUID(hh), uid)
+		if err != nil {
+			return fmt.Errorf("voiding care event: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
+const careEventColumns = `id, plant_id, kind, task_slug, done_at, note, source, voided_at, uid`
+
+const careEventColumnsPrefixed = `e.id, e.plant_id, e.kind, e.task_slug, e.done_at, e.note, e.source, e.voided_at, e.uid`
 
 func scanCareEvent(row speciesScanner) (domain.CareEvent, error) {
 	var (
@@ -145,7 +195,7 @@ func scanCareEvent(row speciesScanner) (domain.CareEvent, error) {
 		taskSlug *string
 		voided   *time.Time
 	)
-	if err := row.Scan(&e.ID, &e.PlantID, &kind, &taskSlug, &e.DoneAt, &e.Note, &e.Source, &voided); err != nil {
+	if err := row.Scan(&e.ID, &e.PlantID, &kind, &taskSlug, &e.DoneAt, &e.Note, &e.Source, &voided, &e.UID); err != nil {
 		return domain.CareEvent{}, err
 	}
 	e.Kind = domain.TaskKind(kind)

@@ -26,14 +26,14 @@ func (l *Loop) PlantEnv(ctx context.Context, hh domain.Household, p domain.Plant
 		}
 	}
 
-	if p.Location != domain.Indoor || p.TadoRoomID == nil || *p.TadoRoomID == "" || l.Climate == nil {
+	if p.Location != domain.Indoor || p.RoomID == nil || l.Climate == nil {
 		if p.Location == domain.Indoor {
 			env.IndoorDataStale = true
 		}
 		return env
 	}
 
-	means, err := l.Climate.DailyMeans(ctx, hh.ID, *p.TadoRoomID, hh.Settings.Zone, from, to)
+	means, err := l.Climate.DailyMeans(ctx, hh.ID, *p.RoomID, hh.Settings.Zone, from, to)
 	if err != nil {
 		l.Log.Error("reading indoor daily means", "household_id", hh.ID.String(), "err", err)
 		env.IndoorDataStale = true
@@ -48,7 +48,7 @@ func (l *Loop) PlantEnv(ctx context.Context, hh domain.Household, p domain.Plant
 		})
 	}
 
-	latest, err := l.Climate.LatestSample(ctx, hh.ID, *p.TadoRoomID)
+	latest, err := l.Climate.LatestSample(ctx, hh.ID, *p.RoomID)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
 			l.Log.Error("reading latest indoor sample", "household_id", hh.ID.String(), "err", err)
