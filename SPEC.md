@@ -1113,7 +1113,9 @@ GET  https://hops.tado.com/homes/{homeId}/rooms       → per-room temperature +
 
 Device code lives 300 s; poll every 5 s and honour `slow_down`. Access tokens last 10
 minutes. Tado X uses **rooms**, not the legacy v2 **zones**; `hops.tado.com` is
-undocumented and unversioned, so budget for it breaking.
+undocumented and unversioned, so budget for it breaking. It answers with a bare array of
+rooms, each with its reading in `sensorDataPoints.insideTemperature.value` and
+`sensorDataPoints.humidity.percentage`.
 
 Rules:
 

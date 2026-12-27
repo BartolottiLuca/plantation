@@ -294,6 +294,24 @@ func TestRooms_RecordedFixturesDoNotError(t *testing.T) {
 	}
 }
 
+func TestRooms_ReadsTadoXSensorDataPoints(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 9, 16, 12, 17, 0, 0, time.UTC))
+	srv := startTadoAPI(t, readTestdata(t, "me.json"), readTestdata(t, "rooms_tado_x.json"), 0, 0)
+	defer srv.Close()
+
+	s, _ := newTestSampler(t, repoWith(linkedToken(clk, strp("12345"))), srv, nil, nil)
+	got, err := s.Rooms(context.Background(), hhA)
+	if err != nil {
+		t.Fatalf("Rooms: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("len(Rooms) = %d, want 1 (%v)", len(got), got)
+	}
+	if r := got[0]; r.RoomID != "1" || r.Name != "Room 1" || r.TempC != 20.6 || r.HumidityPct != 43 {
+		t.Errorf("room = %+v, want id 1, Room 1, 20.6 °C, 43 %%", r)
+	}
+}
+
 func TestRooms_RecordedTwoRoomReadings(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 9, 16, 12, 17, 0, 0, time.UTC))
 	srv := startTadoAPI(t, readTestdata(t, "me.json"), readTestdata(t, "rooms.json"), 0, 0)
