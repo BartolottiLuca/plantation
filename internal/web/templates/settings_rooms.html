@@ -10,23 +10,27 @@
 
 <section aria-labelledby="rooms-heading">
   <h2 id="rooms-heading">Your rooms</h2>
-  <p class="meta">An indoor plant is watered by the temperature and humidity of its room. Say which room a plant is in when you edit it.</p>
+  <p class="meta">An indoor plant is watered by the temperature and humidity of its room. Say which room a plant is in when you add or edit it.</p>
   {{range .Rooms}}
   <article class="room" id="room-{{.ID}}">
-    <p><strong>{{.Name}}</strong><br><span class="meta">{{if .Posted}}Readings from a script{{else}}Tado{{with .InTado}}, where it is called {{.}}{{end}}{{end}} · {{if .Reading}}{{.Reading}}{{else}}no reading yet{{end}}</span></p>
+    <p><strong>{{.Name}}</strong><br><span class="meta">{{if .Preset}}What you say it is like · {{printf "%g °C, %g %%" .Preset.TempC .Preset.HumidityPct}} humidity{{else}}{{if .Posted}}Readings from a script{{else}}Tado{{with .InTado}}, where it is called {{.}}{{end}}{{end}} · {{if .Reading}}{{.Reading}}{{else}}no reading yet{{end}}{{end}}</span></p>
     {{if .Posted}}<details><summary>Send it readings</summary>
       <pre>curl -X POST {{.URL}} \
   -H "Authorization: Bearer YOUR_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"readings":[{"temp_c":21.5,"humidity_pct":48}]}'</pre>
     </details>{{end}}
-    <form class="inline" method="post" action="/settings/rooms/{{.ID}}">
+    <form class="inline{{if .Preset}} preset{{end}}" method="post" action="/settings/rooms/{{.ID}}">
       {{template "household-field" $}}
       <input name="name" type="text" required maxlength="100" value="{{.Name}}" aria-label="Name of {{.Name}}" autocomplete="off">
-      <button type="submit">Rename</button>
+      {{with .Preset}}
+      <label>°C <input name="temp_c" type="number" required min="0" max="45" step="any" value="{{.TempC}}"></label>
+      <label>% humidity <input name="humidity_pct" type="number" required min="10" max="95" step="any" value="{{.HumidityPct}}"></label>
+      {{end}}
+      <button type="submit">{{if .Preset}}Save{{else}}Rename{{end}}</button>
     </form>
     <form class="danger" method="post" action="/settings/rooms/{{.ID}}/delete"
-          hx-post="/settings/rooms/{{.ID}}/delete" hx-confirm="Delete {{.Name}} and its readings? Its plants stay, in no room.">
+          hx-post="/settings/rooms/{{.ID}}/delete" hx-confirm="Delete {{.Name}}{{if not .Preset}} and its readings{{end}}? Its plants stay, in no room.">
       {{template "household-field" $}}
       <button type="submit">Delete</button>
     </form>
@@ -34,6 +38,25 @@
   {{else}}
   <p class="empty">No rooms yet.</p>
   {{end}}
+</section>
+
+<section aria-labelledby="add-room-heading">
+  <h2 id="add-room-heading">Add a room</h2>
+  <form class="plant-form" method="post" action="/settings/rooms">
+    {{template "household-field" .}}
+    <input type="hidden" name="source" value="preset">
+    <label for="room-name">Name
+      <input id="room-name" name="name" type="text" required maxlength="100" placeholder="Living room" autocomplete="off">
+    </label>
+    <label for="room-like">What is it like?
+      <select id="room-like" name="like">
+        {{range .Likes}}<option value="{{.Value}}">{{.Label}} ({{printf "%g °C, %g %%" .Preset.TempC .Preset.HumidityPct}})</option>
+        {{end}}
+      </select>
+      <span class="meta">A guess will do. You can put in your own numbers once it is added.</span>
+    </label>
+    <button type="submit">Add room</button>
+  </form>
 </section>
 
 {{if .FromTado}}
@@ -56,13 +79,13 @@
 <p class="meta">Have a Tado thermostat? <a href="/settings/tado">Link it</a>, and its rooms can be added here.</p>
 {{end}}
 
-<section aria-labelledby="add-room-heading">
-  <h2 id="add-room-heading">Add a room with its own sensor</h2>
+<section aria-labelledby="add-sensor-heading">
+  <h2 id="add-sensor-heading">Add a room with its own sensor</h2>
   <form class="plant-form" method="post" action="/settings/rooms">
     {{template "household-field" .}}
     <input type="hidden" name="source" value="posted">
-    <label for="room-name">Name
-      <input id="room-name" name="name" type="text" required maxlength="100" autocomplete="off">
+    <label for="sensor-room-name">Name
+      <input id="sensor-room-name" name="name" type="text" required maxlength="100" autocomplete="off">
       <span class="meta">For anything that can send a web request: a script on a Raspberry Pi, or a home automation.</span>
     </label>
     <button type="submit">Add room</button>

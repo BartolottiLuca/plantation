@@ -219,6 +219,23 @@ func TestLoadOpenAIKeyAndModel(t *testing.T) {
 	}
 }
 
+func TestLoadDraftBudget(t *testing.T) {
+	for in, want := range map[string]int64{"": 25_000_000, "0": 0, " 7.5 ": 7_500_000} {
+		setRequired(t)
+		t.Setenv("PLANTATION_DRAFT_BUDGET_USD", in)
+		if cfg, err := Load(); err != nil || cfg.DraftBudgetMicros != want {
+			t.Errorf("%q = %d, %v; want %d", in, cfg.DraftBudgetMicros, err, want)
+		}
+	}
+	for _, bad := range []string{"-1", "$25", "NaN", "Inf", "1e9"} {
+		setRequired(t)
+		t.Setenv("PLANTATION_DRAFT_BUDGET_USD", bad)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "PLANTATION_DRAFT_BUDGET_USD") {
+			t.Errorf("%q = %v, want an error that names the variable", bad, err)
+		}
+	}
+}
+
 func TestLoadRejectsAMangledModelWithoutEchoingTheKey(t *testing.T) {
 	for _, bad := range []string{"gpt 6 astra", `"gpt-6-astra"`, "-gpt", "gpt;rm"} {
 		setRequired(t)

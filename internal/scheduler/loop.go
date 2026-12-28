@@ -90,6 +90,7 @@ type ClimateSource interface {
 
 // RoomSource is *store.RoomRepo.TadoInUse.
 type RoomSource interface {
+	Get(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) (domain.Room, error)
 	TadoInUse(ctx context.Context, hh domain.HouseholdID) ([]domain.Room, error)
 }
 

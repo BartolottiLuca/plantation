@@ -23,7 +23,7 @@ placeholders.
 | Latitude / longitude (seed) | `config.latitude` / `config.longitude` | Both or neither. Without them the household starts with no weather |
 | Discord webhook URL (seed) | `discord.existingSecretName` / `discord.existingSecretKey` | Name/key of a Secret you create yourself, e.g. `kubectl create secret generic plantation-discord --from-literal=webhookUrl=...`; empty name starts the household without one |
 | Write token (optional) | `writeToken.existingSecretName` / `writeToken.existingSecretKey` | Same pattern; optional bearer token required on POST routes |
-| OpenAI API key (optional) | `openai.existingSecretName` / `openai.existingSecretKey` | Enables drafting new species with an OpenAI model. Name/key of a Secret — in practice the one a SealedSecret in your cluster overlay unseals to (`kubeseal` a Secret holding `apiKey`); empty name disables drafting and the species screens fall back to the manual form. `openai.model` optionally overrides the model |
+| OpenAI API key (optional) | `openai.existingSecretName` / `openai.existingSecretKey` | Enables drafting new species with an OpenAI model. Name/key of a Secret — in practice the one a SealedSecret in your cluster overlay unseals to (`kubeseal` a Secret holding `apiKey`); empty name disables drafting and the species screens fall back to the manual form. `openai.model` optionally overrides the model, and `openai.monthlyBudgetUSD` the $25 that drafting may cost in a month (SPEC.md §16). Set a limit on the OpenAI account as well: the app counts at list price, and only its own drafts |
 | Sign-in (optional) | `signIn.*` | Off by default. "Turning sign-in on" below says what each value is and who can create it |
 | ArgoCD git repo URL | `argocd/application.yaml` → `spec.source.repoURL` | Never committed; fill in on the cluster's copy of this manifest |
 | Postgres image (optional) | `postgresql.image` | CNPG `imageName`, e.g. `ghcr.io/cloudnative-pg/postgresql:18.6-system-trixie@sha256:...`; empty uses the operator's default. Pin it in the cluster values so Renovate can bump it |
@@ -403,9 +403,9 @@ and each one found is traced to such a row. Anything else stops the rollout.
 
 Migrations only go forward. When a release changes the schema in a way the previous image
 cannot use, putting the old image back is not enough: it finds a database it does not
-understand, and does not become ready. The release that brings `0009` to `0011` is one of
-those, and so is the one that brings `0012` to `0014`. So take a dump just before it ships, and
-keep it until you are sure of the release:
+understand, and does not become ready. Every release that brings a migration is one of
+those: so far `0009` to `0011`, `0012` to `0014`, and `0015` to `0017`. So take a dump just
+before it ships, and keep it until you are sure of the release:
 
 ```sh
 P=$(kubectl -n plantation get pod -l cnpg.io/cluster=plantation,cnpg.io/instanceRole=primary -o name)
@@ -453,7 +453,10 @@ lq() { kubectl -n plantation exec "$P" -c postgres -- psql -d plantation -XAt -c
   `0009` to `0011`). The dashboard opens with no sign-in page, every plant has its species,
   and a species can still be edited. `lq 'SELECT count(*) FROM species WHERE household_id IS NOT NULL'`
   prints 0. The log says `"row-level security","in_force":true`.
-- **The next backup is not empty** (the same release). The newest file in the backup PVC is
+- **The curated catalog is beside yours** (the release that brings migrations `0015` to
+  `0017`). `lq "SELECT origin, count(*) FROM species GROUP BY 1"` shows your species as they
+  were and the curated ones that you lacked as `seed`. Your plants' due dates have not moved.
+- **The next backup is not empty** (the release that brings `0009` to `0011`). The newest file in the backup PVC is
   about as large as the one before it.
 - **The household kept its settings** (the release that brings migration `0008`). Settings →
   Household shows the timezone, digest hour and location the seeds hold and says a webhook

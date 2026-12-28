@@ -247,6 +247,50 @@ func TestStaleIndoorUsesUnitFDry(t *testing.T) {
 	}
 }
 
+func TestAPresetStandsForEveryDayWithoutAReading(t *testing.T) {
+	today := domain.Date{Year: 2026, Month: time.June, Day: 20}
+	p := Params{
+		Location: domain.Indoor, Kc: 1, Substrate: domain.Peat, MAD: 0.5,
+		BaseIntervalDays: 9, MinIntervalDays: 1, MaxIntervalDays: 90,
+		FExposure: 1, PotDiameterMM: 180,
+	}
+	watered := []domain.CareEvent{{Kind: domain.Water, DoneAt: time.Date(2026, time.June, 17, 8, 0, 0, 0, time.UTC)}}
+	at := func(tempC, humidityPct float64) EnvSeries {
+		return EnvSeries{IndoorPreset: &domain.Preset{TempC: tempC, HumidityPct: humidityPct}}
+	}
+	schedule := func(env EnvSeries) (Due, Explanation) {
+		t.Helper()
+		due, expl := ScheduleWater(p, watered, env, time.UTC, today)
+		if expl.Mode != ModeWaterBalance {
+			t.Errorf("%+v: mode %q, want water_balance", env.IndoorPreset, expl.Mode)
+		}
+		return due, expl
+	}
+
+	typical, expl := schedule(at(21, 50))
+	if expl.IndoorDataStale {
+		t.Error("a preset is never stale")
+	}
+	dry, _ := schedule(at(23, 35))
+	humid, _ := schedule(at(22, 65))
+	if !dry.On.Before(typical.On) || !typical.On.Before(humid.On) {
+		t.Errorf("due %s in a dry room, %s in a typical one and %s in a humid one", dry.On, typical.On, humid.On)
+	}
+
+	// The same climate, measured: each day as before, so the two must agree.
+	measured := EnvSeries{}
+	for d := today.AddDays(-3); !today.AddDays(60).Before(d); d = d.AddDays(1) {
+		measured.Indoor = append(measured.Indoor, IndoorDay{Date: d, TempC: 23, HumidityPct: 35})
+	}
+	if got, _ := schedule(measured); got.On != dry.On {
+		t.Errorf("due %s by a preset, %s by the same readings", dry.On, got.On)
+	}
+
+	if _, expl := ScheduleWater(p, watered, at(80, 5), time.UTC, today); expl.Mode == ModeWaterBalance {
+		t.Error("an impossible preset was scheduled by")
+	}
+}
+
 func TestOutOfRangeIndoorTreatedAsMissing(t *testing.T) {
 	today := domain.Date{Year: 2026, Month: time.June, Day: 1}
 	p := Params{

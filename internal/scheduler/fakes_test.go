@@ -438,6 +438,15 @@ func testPlant(id uuid.UUID, watered time.Time) store.PlantWithSpecies {
 
 type fakeRooms map[domain.HouseholdID][]domain.Room
 
+func (f fakeRooms) Get(_ context.Context, hh domain.HouseholdID, id uuid.UUID) (domain.Room, error) {
+	for _, r := range f[hh] {
+		if r.ID == id {
+			return r, nil
+		}
+	}
+	return domain.Room{}, store.ErrNotFound
+}
+
 func (f fakeRooms) TadoInUse(_ context.Context, hh domain.HouseholdID) ([]domain.Room, error) {
 	return f[hh], nil
 }

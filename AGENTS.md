@@ -75,8 +75,10 @@ fDry = clamp(fDry, 0.5, 2.0)
 
 ## Adding a species
 
-Species are rows in the `species` table; there is no file to edit, nothing is loaded at
-boot and nothing is seeded — a fresh database starts with an empty catalog. What the
+Species are rows in the `species` table; there is no file to edit and nothing is loaded at
+boot. Migration `0015` gives a database its curated catalog once, and never touches a row
+that is there; correcting a curated species for everybody is a new migration that skips the
+rows people have changed. What the
 operator adds is shared with every household; what anyone else adds is private to theirs
 (SPEC §17).
 

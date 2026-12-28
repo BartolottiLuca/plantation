@@ -113,9 +113,9 @@ func TestPhase4Proof(t *testing.T) {
 		t.Fatalf("me = %s", me.raw)
 	}
 
-	species := operator.api("POST", "/species", apiSpecies("Cheese plant", "Monstera deliciosa"), http.StatusCreated).str("id")
-	operator.api("PUT", "/species/"+species, apiSpecies("Swiss cheese plant", "Monstera deliciosa"), http.StatusOK)
-	if got := operator.api("GET", "/species/"+species, "", http.StatusOK); got.str("common_name") != "Swiss cheese plant" || got.str("slug") != "monstera-deliciosa" {
+	species := operator.api("POST", "/species", apiSpecies("Wax flower", "Hoya carnosa"), http.StatusCreated).str("id")
+	operator.api("PUT", "/species/"+species, apiSpecies("Wax plant", "Hoya carnosa"), http.StatusOK)
+	if got := operator.api("GET", "/species/"+species, "", http.StatusOK); got.str("common_name") != "Wax plant" || got.str("slug") != "hoya-carnosa" {
 		t.Errorf("the changed species = %s", got.raw)
 	}
 

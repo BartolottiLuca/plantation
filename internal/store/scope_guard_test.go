@@ -19,6 +19,8 @@ var (
 		"WeatherRepo": true,
 	}
 	sharedMethods = map[string]bool{
+		"DraftRepo.Spent":              true,
+		"DraftRepo.Start":              true,
 		"HouseholdRepo.Create":         true,
 		"HouseholdRepo.Get":            true,
 		"HouseholdRepo.List":           true,

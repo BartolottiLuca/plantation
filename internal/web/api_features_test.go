@@ -405,6 +405,8 @@ func TestPostedReadings(t *testing.T) {
 
 	tado := ui.rooms.add(hhA, "Kitchen", "7")
 	post(tado.ID.String(), apiBodies()["postReadings"]).want(t, http.StatusConflict, "conflict")
+	stated := callAPI(t, ui.mux, operator, http.MethodPost, "/rooms", `{"name":"Bath","source":"preset","preset":{"temp_c":22,"humidity_pct":65}}`).want(t, http.StatusCreated, "").str("id")
+	post(stated, apiBodies()["postReadings"]).want(t, http.StatusConflict, "conflict")
 	theirs := ui.rooms.add(hhB, "Attic", "")
 	post(theirs.ID.String(), apiBodies()["postReadings"]).want(t, http.StatusNotFound, "not_found")
 

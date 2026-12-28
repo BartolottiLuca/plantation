@@ -73,6 +73,11 @@ func TestPurgeOlderThanRemovesTelemetryKeepsCareEvents(t *testing.T) {
 	}
 
 	before := time.Date(2026, time.August, 19, 12, 0, 0, 0, time.UTC)
+	for _, at := range []time.Time{oldSample, keepSample} {
+		if _, err := NewDraftRepo(pool).Start(ctx, home, NewDraft{Now: at, Model: "m", Most: 1, Budget: 10}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := retain.PurgeOlderThan(ctx, before); err != nil {
 		t.Fatalf("PurgeOlderThan: %v", err)
 	}
@@ -90,6 +95,13 @@ func TestPurgeOlderThanRemovesTelemetryKeepsCareEvents(t *testing.T) {
 	}
 	if climateN != 1 {
 		t.Fatalf("climate rows = %d, want 1", climateN)
+	}
+	var draftN int
+	if err := all.QueryRow(ctx, `SELECT count(*) FROM species_drafts`).Scan(&draftN); err != nil {
+		t.Fatal(err)
+	}
+	if draftN != 1 {
+		t.Fatalf("draft rows = %d, want 1", draftN)
 	}
 	var noteN int
 	if err := all.QueryRow(ctx, `SELECT count(*) FROM notifications`).Scan(&noteN); err != nil {

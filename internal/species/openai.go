@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"time"
 
@@ -58,9 +59,36 @@ func NewOpenAIDrafter(apiKey, model string, clock care.Clock, log *slog.Logger, 
 
 var _ Drafter = (*OpenAIDrafter)(nil)
 
-// tally accumulates token counts across the draft's calls for one log line.
+func (d *OpenAIDrafter) Model() string { return d.model }
+
+// tally accumulates token counts across the draft's calls.
 type tally struct {
 	input, output, cached, reasoning int64
+	unmetered                        bool
+}
+
+func (t *tally) usage() Usage {
+	return Usage{InputTokens: t.input, OutputTokens: t.output, Unmetered: t.unmetered}
+}
+
+// watch sees every attempt, the ones the SDK retries on its own included.
+func (t *tally) watch(r *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+	res, err := next(r)
+	if err != nil {
+		t.lost(err)
+	}
+	return res, err
+}
+
+// lost notes an attempt that ended in err. An answer with an error status costs
+// nothing, and neither does a request that never left.
+func (t *tally) lost(err error) {
+	var answered *openai.Error
+	var network *net.OpError
+	if errors.As(err, &answered) || (errors.As(err, &network) && network.Op == "dial") {
+		return
+	}
+	t.unmetered = true
 }
 
 func (t *tally) add(u responses.ResponseUsage) {
@@ -91,7 +119,7 @@ func (d *OpenAIDrafter) Draft(ctx context.Context, req Request) (Result, error) 
 	proposal, firstText, err := d.call(ctx, input, &used)
 	if err != nil {
 		d.logDraft(start, used, false, -1, err)
-		return Result{}, err
+		return Result{Model: d.model, Usage: used.usage()}, err
 	}
 	res := d.assemble(proposal)
 
@@ -113,6 +141,7 @@ func (d *OpenAIDrafter) Draft(ctx context.Context, req Request) (Result, error) 
 		}
 	}
 
+	res.Usage = used.usage()
 	d.logDraft(start, used, res.Retried, len(res.Problems), nil)
 	return res, nil
 }
@@ -137,8 +166,9 @@ func (d *OpenAIDrafter) call(ctx context.Context, input responses.ResponseInputP
 		// A draft is reviewed and stored here; there is no reason for the
 		// provider to keep a copy of the conversation as well.
 		Store: openai.Bool(false),
-	})
+	}, option.WithMiddleware(used.watch))
 	if err != nil {
+		used.lost(err)
 		return Proposal{}, "", classify(err)
 	}
 	used.add(resp.Usage)
@@ -190,6 +220,7 @@ func (d *OpenAIDrafter) logDraft(start time.Time, used tally, retried bool, prob
 		"output_tokens", used.output,
 		"cached_tokens", used.cached,
 		"reasoning_tokens", used.reasoning,
+		"cost_usd", float64(Cost(d.model, used.usage())) / 1e6,
 		"retried", retried,
 	}
 	if err != nil {

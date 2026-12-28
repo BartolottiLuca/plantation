@@ -247,6 +247,48 @@
         ],
         "type": "string"
       },
+      "Drafting": {
+        "properties": {
+          "available": {
+            "description": "Whether a draft could start now, but for the hourly limit.",
+            "type": "boolean"
+          },
+          "enabled": {
+            "description": "Whether this deployment has drafting at all.",
+            "type": "boolean"
+          },
+          "left": {
+            "description": "How many of them are left.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "How many the household has until renews_at. Null when it has no limit of its own.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "renews_at": {
+            "description": "When there will be more. Null when nothing runs out.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "enabled",
+          "available",
+          "limit",
+          "left",
+          "renews_at"
+        ],
+        "type": "object"
+      },
       "Error": {
         "properties": {
           "error": {
@@ -1248,6 +1290,23 @@
         ],
         "type": "object"
       },
+      "PresetInput": {
+        "properties": {
+          "humidity_pct": {
+            "description": "Relative, from 10 to 95.",
+            "type": "number"
+          },
+          "temp_c": {
+            "description": "From 0 to 45.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "temp_c",
+          "humidity_pct"
+        ],
+        "type": "object"
+      },
       "Proposal": {
         "properties": {
           "alternatives": {
@@ -1515,10 +1574,21 @@
                 "type": "null"
               }
             ],
-            "description": "Null when it has had no reading."
+            "description": "Null when it has had no reading, as a preset room never has."
           },
           "name": {
             "type": "string"
+          },
+          "preset": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PresetInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the room is like, when its source is preset."
           },
           "source": {
             "$ref": "#/components/schemas/RoomSource"
@@ -1535,7 +1605,32 @@
           "name",
           "source",
           "tado_room_id",
+          "preset",
           "latest"
+        ],
+        "type": "object"
+      },
+      "RoomChangeInput": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "Up to 100 characters, and no other room of the household has it.",
+            "type": "string"
+          },
+          "preset": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PresetInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the room is usually like, when its source is preset. Changing it moves the schedule of the plants in it."
+          }
+        },
+        "required": [
+          "name"
         ],
         "type": "object"
       },
@@ -1546,9 +1641,20 @@
             "description": "Up to 100 characters, and no other room of the household has it.",
             "type": "string"
           },
+          "preset": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PresetInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the room is usually like, when source is preset."
+          },
           "source": {
             "$ref": "#/components/schemas/RoomSource",
-            "description": "tado is read from the linked Tado home; posted takes readings from a script."
+            "description": "preset is what you say it is like; tado is read from the linked Tado home; posted takes readings from a script. It cannot be changed later."
           },
           "tado_room_id": {
             "description": "Which of the Tado home's rooms this is, when source is tado.",
@@ -1566,6 +1672,7 @@
       },
       "RoomSource": {
         "enum": [
+          "preset",
           "tado",
           "posted"
         ],
@@ -1931,7 +2038,8 @@
       "SpeciesOrigin": {
         "enum": [
           "ai",
-          "manual"
+          "manual",
+          "seed"
         ],
         "type": "string"
       },
@@ -2695,6 +2803,32 @@
           }
         ],
         "summary": "How what this depends on is doing."
+      }
+    },
+    "/drafting": {
+      "get": {
+        "operationId": "getDrafting",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Drafting"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "default": {
+            "$ref": "#/components/responses/Failure"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "Whether a model can draft a species now, and how many drafts are left."
       }
     },
     "/households": {
@@ -3491,7 +3625,7 @@
         "summary": "Delete a room and its readings. Its plants stay, in no room."
       },
       "put": {
-        "operationId": "renameRoom",
+        "operationId": "changeRoom",
         "parameters": [
           {
             "in": "path",
@@ -3516,7 +3650,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/NameInput"
+                "$ref": "#/components/schemas/RoomChangeInput"
               }
             }
           },
@@ -3542,7 +3676,7 @@
             "session": []
           }
         ],
-        "summary": "Rename a room."
+        "summary": "Change a room's name, and what a preset room is like."
       }
     },
     "/rooms/{id}/readings": {

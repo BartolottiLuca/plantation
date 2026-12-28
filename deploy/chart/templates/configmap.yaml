@@ -50,3 +50,6 @@ data:
   {{- with .Values.openai.model }}
   PLANTATION_OPENAI_MODEL: {{ . | quote }}
   {{- end }}
+  {{- if ne (toString .Values.openai.monthlyBudgetUSD) "" }}
+  PLANTATION_DRAFT_BUDGET_USD: {{ .Values.openai.monthlyBudgetUSD | quote }}
+  {{- end }}

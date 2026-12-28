@@ -345,6 +345,7 @@ func accounts(t *testing.T, extra func(*accountsUI, *Server)) *accountsUI {
 		Plants: ui.db, Species: memSpecies{ui.db}, Events: ui.db, Tasks: newMemTasks(ui.db),
 		Targets: memTargets{hhA: secretWebhook, hhB: secretWebhook}, Notifier: fakeNotifier{},
 		Rooms: ui.rooms, Climate: ui.rooms, Tokens: &memTokens{},
+		Drafts: &fakeDrafts{}, DraftBudgetMicros: 1_000_000,
 		Clock: clock, BaseURL: siteURL,
 	}
 	if extra != nil {

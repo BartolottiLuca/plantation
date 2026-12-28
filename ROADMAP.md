@@ -223,7 +223,7 @@ are still open:
 
 - The banner for a failed digest is still not wired (phase 2, call 8).
 - Discord webhooks and Tado tokens are stored as plain text (phase 2, call 2).
-- Drafting is limited per hour, not by the quota of phase 5.
+- Drafting is limited per hour, not by the quota of phase 5. (C49 adds it.)
 - The weather plan, below.
 - Limits on signing up itself, account deletion and export, a privacy policy and terms
   (phase 8).
@@ -269,6 +269,46 @@ Made while writing the cards on 2026-12-26, and open to being overruled.
 | 5 | The API lives in `internal/web`, next to the pages | a package of its own, which would have to share or copy the rules the pages apply. Phase 6 deletes the templates and leaves the API there | C44 |
 | 6 | Posted readings are kept one per 5 minutes | keeping all of them, which lets a script in a loop fill the disk | C46 |
 | 7 | A care event's id is unique within its plant | unique across the deployment, which would tell one household about another's | C42 |
+
+## Phase 5 — usable without Tado
+
+The contract is SPEC §5's curated catalog, §16's cost control and §20's presets, with the
+edits they caused in §1, §3, §6, §7.3, §12, §15 and §17.
+
+| Card | Scope | Deps |
+|---|---|---|
+| [C47](tasks/C47-seed-catalog.md) | the curated catalog: migration `0015` and the `seed` origin | — |
+| [C48](tasks/C48-room-presets.md) | a room with a stated climate, as the default: migration `0016`, the engine, the pages and the API | — |
+| [C49](tasks/C49-draft-limits.md) | an allowance per household and a monthly budget for drafting: migration `0017` | — |
+| [C50](tasks/C50-first-plant.md) | the first plant without Tado or a key, the operator's notes, and the proof | C47, C48, C49 |
+
+They run one after the other on one branch, which merges to `main` once, after C50's
+definition of done holds.
+
+### Where the risk is
+
+- **C47** gives every household numbers that nobody in it chose. The validator catches an
+  impossible one, not a merely wrong one, so a person reads the list before it ships. A slug
+  is permanent, which makes a renamed plant the mistake that cannot be undone.
+- **C49** guards money. Its tests start drafts at once, because a limit that is only right
+  one request at a time is no limit. A draft that fails uses up no allowance but does cost
+  money, so a household whose drafts keep failing can use up everybody's month, slowed only
+  by the hourly limit. Look at that again before sign-up opens (phase 8).
+
+### Design calls
+
+Made while writing the cards on 2026-12-28, and open to being overruled.
+
+| # | Call | Instead of | Card |
+|---|---|---|---|
+| 1 | The live database gets the curated catalog too, beside the species it has | only fresh ones, which would leave the two catalogs to drift | C47 |
+| 2 | The snake plant stays *Sansevieria trifasciata* and the bedding geranium *Pelargonium × hortorum*, as labels have them; every other name is the one Kew accepts | *Dracaena trifasciata* and *Pelargonium × hybridum*, which would sit beside the species somebody drafts from a label | C47 |
+| 3 | A curated species that harms cats or dogs says so in its care advice, by the ASPCA's lists, and by the Pet Poison Helpline and NC State Extension for three plants those lack. One with no warning is not thereby safe: five are on no list | a field of its own, which every drafted and hand-written species would need too | C47 |
+| 4 | A preset stores two numbers | storing the answer, which could not be corrected against a thermometer | C48 |
+| 5 | A new household gets no room, and a plant with none is still scheduled as in a typical one | making a room for everybody, which most would have to rename or delete | C48 |
+| 6 | The operator has no allowance, only the budget | counting the drafts that fill the shared catalog against one household | C49 |
+| 7 | A draft that finds its species already there counts | giving it back, though it cost as much as any other | C49 |
+| 8 | The model stays as it is | moving to a cheaper one before it is compared on known species, which costs a few dollars and needs the owner's word | C49 |
 
 ## Open decisions
 

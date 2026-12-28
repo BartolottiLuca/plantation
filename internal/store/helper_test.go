@@ -152,7 +152,7 @@ func resetData(t *testing.T, pool *pgxpool.Pool) {
 	ctx := context.Background()
 	_, err := pool.Exec(ctx, `
 		TRUNCATE notifications, room_climate_samples, weather_daily, tado_token,
-			care_events, care_tasks, species_tasks, plants, species, rooms, household_tokens,
+			care_events, care_tasks, species_tasks, species_drafts, plants, species, rooms, household_tokens,
 			household_settings, notification_targets, sessions, sign_in_links, invitations, memberships, users
 		RESTART IDENTITY CASCADE`)
 	if err != nil {

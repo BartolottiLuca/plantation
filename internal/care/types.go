@@ -45,6 +45,9 @@ type EnvSeries struct {
 	Indoor          []IndoorDay
 	OutdoorStale    bool
 	IndoorDataStale bool
+	// IndoorPreset is what a person says the room is like. It stands for every
+	// day without a reading, the ones to come included.
+	IndoorPreset *domain.Preset
 }
 
 type Status string

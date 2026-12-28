@@ -344,7 +344,8 @@ func TestPlantEnvReadsTheHouseholdsOwnRoomClimate(t *testing.T) {
 			{hh: hhB, room: room}: {RoomID: room, ObservedAt: now.Add(-10 * time.Minute)},
 		},
 	}
-	loop := New(Loop{Clock: &testClock{t: now}, Climate: cl, Log: discardLog()})
+	tado := domain.Room{ID: room, Source: domain.RoomTado}
+	loop := New(Loop{Clock: &testClock{t: now}, Climate: cl, Rooms: fakeRooms{hhA: {tado}, hhB: {tado}}, Log: discardLog()})
 	plant := domain.Plant{Location: domain.Indoor, RoomID: &room}
 
 	tests := []struct {
@@ -363,6 +364,24 @@ func TestPlantEnvReadsTheHouseholdsOwnRoomClimate(t *testing.T) {
 		if env.IndoorDataStale != tc.wantStale {
 			t.Errorf("%s stale = %v, want %v", tc.hh, env.IndoorDataStale, tc.wantStale)
 		}
+	}
+}
+
+func TestAPresetRoomIsWhatItsHouseholdSaysAndNeverStale(t *testing.T) {
+	room := domain.Room{ID: uuid.New(), Source: domain.RoomPreset, Preset: &domain.Preset{TempC: 23, HumidityPct: 35}}
+	loop := New(Loop{
+		Clock: &testClock{t: time.Date(2026, 3, 20, 10, 0, 0, 0, time.UTC)}, Climate: &fakeClimate{},
+		Rooms: fakeRooms{hhA: {room}}, Log: discardLog(),
+	})
+	plant := domain.Plant{Location: domain.Indoor, RoomID: &room.ID}
+
+	env := loop.PlantEnv(context.Background(), household(hhA, time.UTC, 9), plant, domain.Species{})
+	if env.IndoorPreset == nil || *env.IndoorPreset != *room.Preset || env.IndoorDataStale {
+		t.Errorf("preset = %v, stale = %v; want what the room says, not stale", env.IndoorPreset, env.IndoorDataStale)
+	}
+	env = loop.PlantEnv(context.Background(), household(hhB, time.UTC, 9), plant, domain.Species{})
+	if env.IndoorPreset != nil || !env.IndoorDataStale {
+		t.Errorf("another household's room gave %v, stale = %v", env.IndoorPreset, env.IndoorDataStale)
 	}
 }
 

@@ -307,6 +307,12 @@ button,
 
 .room form.inline input { flex: 1 1 auto; min-width: 0; }
 
+.room form.preset { flex-wrap: wrap; }
+
+.room form.preset > input[type="text"] { flex-basis: 100%; }
+
+.room form.preset label { flex: 1 1 0; min-width: 0; }
+
 pre {
   overflow-x: auto;
   background: var(--bg);
@@ -345,6 +351,7 @@ form.danger button {
 }
 
 .room form.inline input[type="text"],
+.room form.inline input[type="number"],
 .plant-form input[type="text"],
 .plant-form input[type="email"],
 .plant-form input[type="number"],

@@ -43,6 +43,7 @@ func householdRows(t *testing.T, pool *pgxpool.Pool, hh domain.HouseholdID) stri
 		`SELECT jsonb_agg(to_jsonb(i) ORDER BY i.id) FROM invitations i WHERE i.household_id = $1`,
 		`SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM rooms r WHERE r.household_id = $1`,
 		`SELECT jsonb_agg(to_jsonb(k) ORDER BY k.id) FROM household_tokens k WHERE k.household_id = $1`,
+		`SELECT jsonb_agg(to_jsonb(d) ORDER BY d.id) FROM species_drafts d WHERE d.household_id = $1`,
 	}
 	var dump string
 	for _, q := range queries {
@@ -506,19 +507,41 @@ func TestHouseholdIsolation(t *testing.T) {
 		_, err = rooms.Get(ctx, b, attic.ID)
 		notFound(t, "Get by B", err)
 	})
-	check("RoomRepo.Rename", func(t *testing.T) {
+	check("RoomRepo.Update", func(t *testing.T) {
 		attic.Name = "Loft"
-		if got, err := rooms.Rename(ctx, a, attic.ID, "Loft"); err != nil || got != attic {
-			t.Errorf("Rename(A, A's room) = %+v, %v; want %+v", got, err, attic)
+		if got, err := rooms.Update(ctx, a, domain.Room{ID: attic.ID, Name: "Loft"}); err != nil || got != attic {
+			t.Errorf("Update(A, A's room) = %+v, %v; want %+v", got, err, attic)
 		}
-		_, err := rooms.Rename(ctx, a, sb.room.ID, "written by A")
-		notFound(t, "Rename", err)
+		_, err := rooms.Update(ctx, a, domain.Room{ID: sb.room.ID, Name: "written by A"})
+		notFound(t, "Update", err)
 	})
 	check("RoomRepo.Delete", func(t *testing.T) {
 		notFound(t, "Delete", rooms.Delete(ctx, a, sb.room.ID))
 		if err := rooms.Delete(ctx, a, attic.ID); err != nil {
 			t.Errorf("Delete(A, A's room): %v", err)
 		}
+	})
+
+	drafts := NewDraftRepo(pool)
+	begun := NewDraft{Now: invitedAt, Model: "m", Most: 1, Budget: 100, Counted: true, Limit: 1, Since: invitedAt.AddDate(0, 0, -1)}
+	var draftA, draftB uuid.UUID
+	for hh, id := range map[domain.HouseholdID]*uuid.UUID{a: &draftA, b: &draftB} {
+		var err error
+		if *id, err = drafts.Start(ctx, hh, begun); err != nil {
+			t.Fatalf("Start, though only the other household may have started one: %v", err)
+		}
+	}
+	bBefore = householdRows(t, all, b)
+	check("DraftRepo.Count", func(t *testing.T) {
+		if n, err := drafts.Count(ctx, a, begun.Since, invitedAt); err != nil || n != 1 {
+			t.Errorf("Count(A) = %d, %v; want A's one", n, err)
+		}
+	})
+	check("DraftRepo.Finish", func(t *testing.T) {
+		if err := drafts.Finish(ctx, a, draftA, DraftEnd{}); err != nil {
+			t.Errorf("Finish(A, A's draft): %v", err)
+		}
+		notFound(t, "Finish", drafts.Finish(ctx, a, draftB, DraftEnd{}))
 	})
 
 	check("HouseholdTokenRepo.List", func(t *testing.T) {

@@ -33,6 +33,17 @@ func (l *Loop) PlantEnv(ctx context.Context, hh domain.Household, p domain.Plant
 		return env
 	}
 
+	room, err := l.Rooms.Get(ctx, hh.ID, *p.RoomID)
+	if err != nil {
+		l.Log.Error("reading the room of a plant", "household_id", hh.ID.String(), "err", err)
+		env.IndoorDataStale = true
+		return env
+	}
+	if room.Preset != nil {
+		env.IndoorPreset = room.Preset
+		return env
+	}
+
 	means, err := l.Climate.DailyMeans(ctx, hh.ID, *p.RoomID, hh.Settings.Zone, from, to)
 	if err != nil {
 		l.Log.Error("reading indoor daily means", "household_id", hh.ID.String(), "err", err)

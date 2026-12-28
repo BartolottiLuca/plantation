@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BartolottiLuca/plantation/internal/catalog"
 	"github.com/BartolottiLuca/plantation/internal/domain"
+	"github.com/BartolottiLuca/plantation/internal/species"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -379,8 +381,7 @@ func applyMigrationsThrough(t *testing.T, pool *pgxpool.Pool, lastFile string) {
 	t.Fatalf("migration file %q not found", lastFile)
 }
 
-// Nothing is seeded any more: species are added in the app.
-func TestFreshDatabaseStartsWithAnEmptyCatalog(t *testing.T) {
+func TestFreshDatabaseStartsWithACuratedCatalogThatValidates(t *testing.T) {
 	pool := openFreshDB(t)
 	ctx := context.Background()
 	if err := Migrate(ctx, pool); err != nil {
@@ -390,8 +391,75 @@ func TestFreshDatabaseStartsWithAnEmptyCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	if len(list) != 0 {
-		t.Fatalf("fresh database has %d species, want none", len(list))
+	if len(list) < 30 {
+		t.Errorf("fresh database has %d species, want the curated thirty or so", len(list))
+	}
+	names := map[string]string{}
+	for _, s := range list {
+		for _, err := range catalog.Validate(s) {
+			t.Errorf("%s: %v", s.Slug, err)
+		}
+		if s.Origin != domain.OriginSeed || s.HouseholdID != nil || s.Retired {
+			t.Errorf("%s: origin %q, household %v, retired %v; want shared, seeded and offered", s.Slug, s.Origin, s.HouseholdID, s.Retired)
+		}
+		// A draft of the same plant must land on this slug, not beside it.
+		if got := species.Slugify(s.ScientificName); got != s.Slug {
+			t.Errorf("%s: %q makes the slug %s", s.Slug, s.ScientificName, got)
+		}
+		if s.Description == "" || s.CareAdvice == "" {
+			t.Errorf("%s has no description or no advice", s.Slug)
+		}
+		if other, taken := names[strings.ToLower(s.CommonName)]; taken {
+			t.Errorf("%s and %s are both called %s", other, s.Slug, s.CommonName)
+		}
+		names[strings.ToLower(s.CommonName)] = s.Slug
+	}
+}
+
+// An edited or retired species is somebody's decision, its missing tasks
+// included, and a private one is not the shared catalog's.
+func TestSeedMigrationLeavesEverySpeciesItFindsAsItIs(t *testing.T) {
+	pool := openFreshDB(t)
+	ctx := context.Background()
+	applyMigrationsThrough(t, pool, "0014_care_event_uid.sql")
+	all := raw(t, pool)
+	if _, err := all.Exec(ctx, `
+		INSERT INTO species (slug, common_name, scientific_name, kc, substrate, mad,
+			base_interval_days, min_interval_days, max_interval_days, min_temp_c, retired)
+		VALUES ('monstera-deliciosa', 'Our monstera', 'Monstera deliciosa', 0.9, 'coir', 0.4, 5, 2, 12, 14, true),
+			('hoya-carnosa', 'Wax plant', 'Hoya carnosa', 0.4, 'peat', 0.7, 14, 5, 40, 10, false);
+		INSERT INTO species_tasks (species_id, slug, kind, label, interval_days)
+			SELECT id, 'feed-monthly', 'fertilize', 'Feed monthly', 30 FROM species WHERE slug = 'monstera-deliciosa';
+		INSERT INTO species (household_id, slug, common_name, scientific_name, kc, substrate, mad,
+			base_interval_days, min_interval_days, max_interval_days, min_temp_c)
+		SELECT id, 'aloe-vera', 'My aloe', 'Aloe vera', 0.3, 'cactus', 0.8, 12, 5, 40, 5 FROM households;
+		INSERT INTO plants (household_id, name, species_id, location, pot_diameter_cm)
+			SELECT h.id, 'Hall', s.id, 'indoor', 18 FROM households h, species s WHERE s.slug = 'monstera-deliciosa'`); err != nil {
+		t.Fatal(err)
+	}
+	found := func() string {
+		t.Helper()
+		var rows string
+		if err := all.QueryRow(ctx, `SELECT concat(
+			(SELECT jsonb_agg(to_jsonb(s) ORDER BY s.id) FROM species s WHERE origin <> 'seed'),
+			(SELECT jsonb_agg(to_jsonb(t) ORDER BY t.species_id, t.slug) FROM species_tasks t JOIN species s ON s.id = t.species_id WHERE s.origin <> 'seed'),
+			(SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM plants p))`).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	before := found()
+	applyMigrationsThrough(t, pool, "0015_seed_catalog.sql")
+	if after := found(); after != before {
+		t.Errorf("0015 changed what was there\nbefore: %s\nafter:  %s", before, after)
+	}
+	var monsteras, aloes int
+	if err := all.QueryRow(ctx, `SELECT count(*) FILTER (WHERE slug = 'monstera-deliciosa'),
+		count(*) FILTER (WHERE slug = 'aloe-vera' AND origin = 'seed') FROM species`).Scan(&monsteras, &aloes); err != nil {
+		t.Fatal(err)
+	}
+	if monsteras != 1 || aloes != 1 {
+		t.Errorf("%d monsteras and %d curated aloes, want one of each", monsteras, aloes)
 	}
 }
 
@@ -847,7 +915,8 @@ func TestSpeciesScopeMigrationKeepsEveryPlantOnItsSpecies(t *testing.T) {
 
 // care_events is the table that cannot be rebuilt.
 func TestMigrationsThatHaveNoBusinessWithCareTablesNameNone(t *testing.T) {
-	for _, name := range []string{"0010_species_scope.sql", "0012_rooms.sql", "0013_household_tokens.sql"} {
+	for _, name := range []string{"0010_species_scope.sql", "0012_rooms.sql", "0013_household_tokens.sql",
+		"0015_seed_catalog.sql", "0016_room_presets.sql", "0017_species_drafts.sql"} {
 		body, err := migrationFS.ReadFile("migrations/" + name)
 		if err != nil {
 			t.Fatal(err)

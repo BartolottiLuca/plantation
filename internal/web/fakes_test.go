@@ -515,19 +515,19 @@ func (m *memRooms) Create(_ context.Context, hh domain.HouseholdID, r domain.Roo
 	return r, nil
 }
 
-func (m *memRooms) Rename(_ context.Context, hh domain.HouseholdID, id uuid.UUID, name string) (domain.Room, error) {
+func (m *memRooms) Update(_ context.Context, hh domain.HouseholdID, r domain.Room) (domain.Room, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	i := m.at(hh, id)
+	i := m.at(hh, r.ID)
 	if i < 0 {
 		return domain.Room{}, store.ErrNotFound
 	}
 	for _, old := range m.rooms[hh] {
-		if old.Name == name && old.ID != id {
+		if old.Name == r.Name && old.ID != r.ID {
 			return domain.Room{}, store.ErrConflict
 		}
 	}
-	m.rooms[hh][i].Name = name
+	m.rooms[hh][i].Name, m.rooms[hh][i].Preset = r.Name, r.Preset
 	return m.rooms[hh][i], nil
 }
 
@@ -639,3 +639,36 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	t.Cleanup(func() { slog.SetDefault(before) })
 	return &buf
 }
+
+// fakeDrafts keeps no limits of its own: a test says which one is reached.
+type fakeDrafts struct {
+	mu       sync.Mutex
+	used     int
+	spent    int64
+	err      error
+	started  []store.NewDraft
+	finished []store.DraftEnd
+}
+
+func (f *fakeDrafts) Start(_ context.Context, _ domain.HouseholdID, d store.NewDraft) (uuid.UUID, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return uuid.Nil, f.err
+	}
+	f.started = append(f.started, d)
+	return uuid.New(), nil
+}
+
+func (f *fakeDrafts) Finish(_ context.Context, _ domain.HouseholdID, _ uuid.UUID, end store.DraftEnd) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.finished = append(f.finished, end)
+	return nil
+}
+
+func (f *fakeDrafts) Count(context.Context, domain.HouseholdID, time.Time, time.Time) (int, error) {
+	return f.used, nil
+}
+
+func (f *fakeDrafts) Spent(context.Context, time.Time) (int64, error) { return f.spent, nil }
