@@ -15,7 +15,7 @@ image:
   repository: CHANGEME/plantation
   # Release rewrites this with yq on every push to main. Keep it a plain quoted
   # scalar. Never `latest`. Git tag vX.Y.Z is created by that same run.
-  tag: "0.5.2"
+  tag: "0.6.0"
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 config:
