@@ -90,6 +90,7 @@ type SpeciesOrigin string
 const (
 	OriginAI     SpeciesOrigin = "ai"     // drafted by a model, then reviewed and saved by the user
 	OriginManual SpeciesOrigin = "manual" // typed in by the user
+	OriginSeed   SpeciesOrigin = "seed"   // came with the app
 )
 
 type Species struct {

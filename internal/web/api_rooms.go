@@ -17,7 +17,8 @@ type apiRoom struct {
 	Name       string            `json:"name"`
 	Source     domain.RoomSource `json:"source"`
 	TadoRoomID *string           `json:"tado_room_id"`
-	Latest     *apiReading       `json:"latest" doc:"Null when it has had no reading."`
+	Preset     *presetInput      `json:"preset" doc:"What the room is like, when its source is preset."`
+	Latest     *apiReading       `json:"latest" doc:"Null when it has had no reading, as a preset room never has."`
 }
 
 type apiReading struct {
@@ -27,7 +28,11 @@ type apiReading struct {
 }
 
 func apiRoomFrom(r domain.Room) apiRoom {
-	return apiRoom{ID: r.ID, Name: r.Name, Source: r.Source, TadoRoomID: orNull(r.TadoRoomID)}
+	out := apiRoom{ID: r.ID, Name: r.Name, Source: r.Source, TadoRoomID: orNull(r.TadoRoomID)}
+	if r.Preset != nil {
+		out.Preset = &presetInput{TempC: r.Preset.TempC, HumidityPct: r.Preset.HumidityPct}
+	}
+	return out
 }
 
 func (s *Server) apiRooms(c *apiCall, _ nothing) (apiList[apiRoom], error) {
@@ -59,12 +64,12 @@ type apiName struct {
 	Name string `json:"name" doc:"Up to 100 characters."`
 }
 
-func (s *Server) apiRenameRoom(c *apiCall, in apiName) (apiRoom, error) {
+func (s *Server) apiChangeRoom(c *apiCall, in roomChange) (apiRoom, error) {
 	id, err := c.uuid("id")
 	if err != nil {
 		return apiRoom{}, err
 	}
-	if _, err := s.renameRoom(c.Context(), c.Household, id, in.Name); err != nil {
+	if _, err := s.changeRoom(c.Context(), c.Household, id, in); err != nil {
 		return apiRoom{}, err
 	}
 	rooms, err := s.apiRooms(c, nothing{})
@@ -176,8 +181,12 @@ func (s *Server) apiPostReadings(c *apiCall, in readingsInput) (apiReadingsKept,
 	if err != nil {
 		return apiReadingsKept{}, err
 	}
-	if room.Source != domain.RoomPosted {
+	switch room.Source {
+	case domain.RoomPosted:
+	case domain.RoomTado:
 		return apiReadingsKept{}, &refusal{Code: codeConflict, Message: "That room is read from Tado."}
+	default:
+		return apiReadingsKept{}, &refusal{Code: codeConflict, Message: "That room has a preset, and takes no readings."}
 	}
 	if n := len(in.Readings); n == 0 || n > maxReadings {
 		return apiReadingsKept{}, invalid("readings", fmt.Sprintf("Send from 1 to %d", maxReadings))

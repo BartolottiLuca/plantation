@@ -36,11 +36,16 @@ nothing is cached, so the number on the dashboard and the number in the digest c
 disagree, and the UI can always explain itself: *"deficit 14.2 mm of 13.0 mm allowed —
 due today; 8 mm rain forecast Thursday at 80 %, so deferred to Friday."*
 
-Species live in the database, and a fresh one starts empty. You add them in the app
+Species live in the database, and a fresh one starts with about thirty common houseplants
+and herbs. You add others in the app
 (**Add → Add a species**), either by hand or by describing the plant
 and letting an OpenAI model draft it, which saves it straight away unless the model is
 unsure which plant it is (check or edit it afterwards) — see
-[SPEC.md](SPEC.md) §16. Drafting is optional and off unless an API key is configured.
+[SPEC.md](SPEC.md) §16. Drafting is optional and off unless an API key is configured, and
+bounded for each household and for the month's bill.
+
+No thermostat is needed either. Say what a room is like, cool or dry or humid, and its
+plants are watered by that; a Tado thermostat or a script with a sensor makes it exact.
 
 ## Running locally
 

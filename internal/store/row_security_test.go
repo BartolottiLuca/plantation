@@ -115,6 +115,9 @@ func TestRowSecurityHoldsAStatementToItsHousehold(t *testing.T) {
 		if _, err := NewHouseholdTokenRepo(pool).Create(ctx, hh, "pi", []byte(name)); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := NewDraftRepo(pool).Start(ctx, hh, NewDraft{Now: invitedAt, Model: "m", Most: 1, Budget: 10}); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := NewNotificationRepo(pool).Claim(ctx, hh, "digest:2026-09-01", "digest"); err != nil {
 			t.Fatal(err)
 		}

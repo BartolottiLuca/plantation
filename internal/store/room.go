@@ -79,9 +79,11 @@ func (r *RoomRepo) Create(ctx context.Context, hh domain.HouseholdID, room domai
 		if have >= maxRooms {
 			return ErrTooMany
 		}
+		temp, humidity := presetColumns(room.Preset)
 		got, err := scanRoom(tx.QueryRow(ctx, `
-			INSERT INTO rooms AS r (household_id, name, source, tado_room_id) VALUES ($1, $2, $3, NULLIF($4, ''))
-			RETURNING `+roomColumns, uuid.UUID(hh), room.Name, string(room.Source), room.TadoRoomID))
+			INSERT INTO rooms AS r (household_id, name, source, tado_room_id, preset_temp_c, preset_humidity_pct)
+			VALUES ($1, $2, $3, NULLIF($4, ''), $5, $6)
+			RETURNING `+roomColumns, uuid.UUID(hh), room.Name, string(room.Source), room.TadoRoomID, temp, humidity))
 		if err != nil {
 			return fmt.Errorf("creating room: %w", mapUnique(err))
 		}
@@ -91,15 +93,18 @@ func (r *RoomRepo) Create(ctx context.Context, hh domain.HouseholdID, room domai
 	return out, err
 }
 
-// Rename is ErrConflict when hh has another room of that name.
-func (r *RoomRepo) Rename(ctx context.Context, hh domain.HouseholdID, id uuid.UUID, name string) (domain.Room, error) {
+// Update writes the room's name and preset; its source is for good. It is
+// ErrConflict when hh has another room of that name.
+func (r *RoomRepo) Update(ctx context.Context, hh domain.HouseholdID, room domain.Room) (domain.Room, error) {
 	var out domain.Room
+	temp, humidity := presetColumns(room.Preset)
 	err := asHousehold(ctx, r.pool, hh, func(tx pgx.Tx) error {
 		got, err := scanRoom(tx.QueryRow(ctx, `
-			UPDATE rooms r SET name = $3 WHERE r.id = $1 AND r.household_id = $2
-			RETURNING `+roomColumns, id, uuid.UUID(hh), name))
+			UPDATE rooms r SET name = $3, preset_temp_c = $4, preset_humidity_pct = $5
+			WHERE r.id = $1 AND r.household_id = $2
+			RETURNING `+roomColumns, room.ID, uuid.UUID(hh), room.Name, temp, humidity))
 		if err != nil {
-			return fmt.Errorf("renaming room: %w", mapUnique(mapNoRows(err)))
+			return fmt.Errorf("updating room: %w", mapUnique(mapNoRows(err)))
 		}
 		out = got
 		return nil
@@ -121,12 +126,23 @@ func (r *RoomRepo) Delete(ctx context.Context, hh domain.HouseholdID, id uuid.UU
 	})
 }
 
-const roomColumns = `r.id, r.name, r.source, COALESCE(r.tado_room_id, ''), r.created_at`
+const roomColumns = `r.id, r.name, r.source, COALESCE(r.tado_room_id, ''), r.preset_temp_c, r.preset_humidity_pct, r.created_at`
+
+func presetColumns(p *domain.Preset) (temp, humidity *float64) {
+	if p == nil {
+		return nil, nil
+	}
+	return &p.TempC, &p.HumidityPct
+}
 
 func scanRoom(row speciesScanner) (domain.Room, error) {
 	var out domain.Room
 	var source string
-	err := row.Scan(&out.ID, &out.Name, &source, &out.TadoRoomID, &out.CreatedAt)
+	var temp, humidity *float64
+	err := row.Scan(&out.ID, &out.Name, &source, &out.TadoRoomID, &temp, &humidity, &out.CreatedAt)
 	out.Source = domain.RoomSource(source)
+	if temp != nil && humidity != nil {
+		out.Preset = &domain.Preset{TempC: *temp, HumidityPct: *humidity}
+	}
 	return out, err
 }

@@ -126,16 +126,21 @@ type Result struct {
 	Problems []error
 	Model    string
 	Retried  bool
+	Usage    Usage
 }
 
 // Drafter turns a user's description of a plant into a proposed species record.
 type Drafter interface {
+	// Draft's result says what was used even when there is an error.
 	Draft(ctx context.Context, req Request) (Result, error)
+	Model() string
 }
 
 // NoopDrafter is wired when no API key is configured. Draft always returns
 // ErrDisabled, which the web layer renders as "add it manually instead".
 type NoopDrafter struct{}
+
+func (NoopDrafter) Model() string { return "" }
 
 func (NoopDrafter) Draft(context.Context, Request) (Result, error) {
 	return Result{}, ErrDisabled

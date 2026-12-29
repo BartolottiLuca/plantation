@@ -34,6 +34,9 @@ func (r *RetentionRepo) PurgeOlderThan(ctx context.Context, before time.Time) er
 		if _, err := tx.Exec(ctx, `DELETE FROM notifications WHERE claimed_at < $1`, before); err != nil {
 			return fmt.Errorf("purging notifications: %w", err)
 		}
+		if _, err := tx.Exec(ctx, `DELETE FROM species_drafts WHERE started_at < $1`, before); err != nil {
+			return fmt.Errorf("purging drafts: %w", err)
+		}
 		return nil
 	})
 }

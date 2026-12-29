@@ -57,7 +57,10 @@ func testUI(t *testing.T, extra func(*memDB, *Server)) (*Server, *memDB, *http.S
 		Rooms:   rooms,
 		Climate: rooms,
 		Tokens:  &memTokens{},
-		Targets: memTargets{hhA: secretWebhook, hhB: secretWebhook},
+		Drafts:  &fakeDrafts{},
+		// Room for a draft or two: fakeDrafts holds nobody to it.
+		DraftBudgetMicros: 1_000_000,
+		Targets:           memTargets{hhA: secretWebhook, hhB: secretWebhook},
 	})
 	if extra != nil {
 		extra(db, s)

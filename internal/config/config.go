@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -30,8 +31,10 @@ type Config struct {
 	OpenAIAPIKey string
 	// OpenAIModel overrides the drafter's default model; empty means the default.
 	OpenAIModel string
-	LogLevel    slog.Level
-	SignIn      SignIn
+	// DraftBudgetMicros is what drafting may cost in a month, in millionths of a dollar.
+	DraftBudgetMicros int64
+	LogLevel          slog.Level
+	SignIn            SignIn
 }
 
 // SignIn is SPEC §19. While it is not Enabled the rest may be incomplete.
@@ -66,6 +69,8 @@ type Seeds struct {
 	// Set names the variables that were given, for logging without their values.
 	Set []string
 }
+
+const maxDraftBudgetUSD = 10_000
 
 func Load() (Config, error) {
 	var cfg Config
@@ -102,6 +107,13 @@ func Load() (Config, error) {
 	if cfg.OpenAIModel != "" && !modelID.MatchString(cfg.OpenAIModel) {
 		return Config{}, fmt.Errorf("PLANTATION_OPENAI_MODEL %q is not a model id", cfg.OpenAIModel)
 	}
+
+	budget := envOr("PLANTATION_DRAFT_BUDGET_USD", "25")
+	dollars, err := strconv.ParseFloat(budget, 64)
+	if err != nil || !(dollars >= 0 && dollars <= maxDraftBudgetUSD) {
+		return Config{}, fmt.Errorf("PLANTATION_DRAFT_BUDGET_USD %q is not from 0 to %d", budget, maxDraftBudgetUSD)
+	}
+	cfg.DraftBudgetMicros = int64(math.Round(dollars * 1e6))
 
 	cfg.TadoEnabled, err = envBool("PLANTATION_TADO_ENABLED", true)
 	if err != nil {

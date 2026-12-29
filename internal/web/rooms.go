@@ -27,8 +27,34 @@ const (
 // roomInput is a room somebody adds.
 type roomInput struct {
 	Name       string            `json:"name" doc:"Up to 100 characters, and no other room of the household has it."`
-	Source     domain.RoomSource `json:"source" doc:"tado is read from the linked Tado home; posted takes readings from a script."`
+	Source     domain.RoomSource `json:"source" doc:"preset is what you say it is like; tado is read from the linked Tado home; posted takes readings from a script. It cannot be changed later."`
 	TadoRoomID *string           `json:"tado_room_id" doc:"Which of the Tado home's rooms this is, when source is tado."`
+	Preset     *presetInput      `json:"preset" doc:"What the room is usually like, when source is preset."`
+}
+
+type roomChange struct {
+	Name   string       `json:"name" doc:"Up to 100 characters, and no other room of the household has it."`
+	Preset *presetInput `json:"preset" doc:"What the room is usually like, when its source is preset. Changing it moves the schedule of the plants in it."`
+}
+
+type presetInput struct {
+	TempC       float64 `json:"temp_c" doc:"From 0 to 45."`
+	HumidityPct float64 `json:"humidity_pct" doc:"Relative, from 10 to 95."`
+}
+
+func (in *presetInput) check(source domain.RoomSource, errs fieldErrors) *domain.Preset {
+	switch {
+	case source != domain.RoomPreset && in != nil:
+		errs.set("preset", "Only for a room that nothing measures")
+	case source != domain.RoomPreset:
+	case in == nil:
+		errs.set("preset", "Say what the room is like")
+	case climate.SensorFault(in.TempC, in.HumidityPct):
+		errs.set("preset", "A room is from 0 to 45 °C, with from 10 to 95 % humidity")
+	default:
+		return &domain.Preset{TempC: in.TempC, HumidityPct: in.HumidityPct}
+	}
+	return nil
 }
 
 func checkName(name string, limit int, errs fieldErrors) string {
@@ -45,17 +71,18 @@ func (s *Server) addRoom(ctx context.Context, hh domain.Household, in roomInput)
 	if in.TadoRoomID != nil {
 		room.TadoRoomID = strings.TrimSpace(*in.TadoRoomID)
 	}
+	room.Preset = in.Preset.check(in.Source, errs)
 	switch in.Source {
 	case domain.RoomTado:
 		if n := len(room.TadoRoomID); n == 0 || n > maxTadoRoomID {
 			errs.set("tado_room_id", "Say which of Tado's rooms this is")
 		}
-	case domain.RoomPosted:
+	case domain.RoomPreset, domain.RoomPosted:
 		if room.TadoRoomID != "" {
 			errs.set("tado_room_id", "Only for a room read from Tado")
 		}
 	default:
-		errs.set("source", "Choose tado or posted")
+		errs.set("source", "Choose preset, tado or posted")
 	}
 	if err := errs.refusal(); err != nil {
 		return domain.Room{}, err
@@ -70,16 +97,18 @@ func (s *Server) addRoom(ctx context.Context, hh domain.Household, in roomInput)
 	return room, err
 }
 
-func (s *Server) renameRoom(ctx context.Context, hh domain.Household, id uuid.UUID, name string) (domain.Room, error) {
-	if _, err := s.Rooms.Get(ctx, hh.ID, id); err != nil {
+func (s *Server) changeRoom(ctx context.Context, hh domain.Household, id uuid.UUID, in roomChange) (domain.Room, error) {
+	room, err := s.Rooms.Get(ctx, hh.ID, id)
+	if err != nil {
 		return domain.Room{}, err
 	}
 	errs := fieldErrors{}
-	name = checkName(name, maxRoomName, errs)
+	room.Name = checkName(in.Name, maxRoomName, errs)
+	room.Preset = in.Preset.check(room.Source, errs)
 	if err := errs.refusal(); err != nil {
 		return domain.Room{}, err
 	}
-	room, err := s.Rooms.Rename(ctx, hh.ID, id, name)
+	room, err = s.Rooms.Update(ctx, hh.ID, room)
 	if errors.Is(err, store.ErrConflict) {
 		return domain.Room{}, &refusal{Code: codeConflict, Message: "There is already a room with that name."}
 	}
@@ -133,7 +162,7 @@ func (s *Server) tadoRooms(ctx context.Context, hh domain.Household) []climate.R
 func (s *Server) registerRooms(mux Mux) {
 	mux.HandleFunc("GET /settings/rooms", s.read(s.roomsGET))
 	mux.HandleFunc("POST /settings/rooms", s.write(s.addRoomPOST))
-	mux.HandleFunc("POST /settings/rooms/{id}", s.write(s.renameRoomPOST))
+	mux.HandleFunc("POST /settings/rooms/{id}", s.write(s.changeRoomPOST))
 	mux.HandleFunc("POST /settings/rooms/{id}/delete", s.write(s.deleteRoomPOST))
 	mux.HandleFunc("POST /settings/rooms/tokens", s.write(s.addTokenPOST))
 	mux.HandleFunc("POST /settings/rooms/tokens/{id}/delete", s.write(s.deleteTokenPOST))
@@ -143,6 +172,7 @@ type roomView struct {
 	ID      uuid.UUID
 	Name    string
 	Posted  bool
+	Preset  *domain.Preset
 	InTado  string // what Tado calls it, when that is known and is another name
 	Reading string
 	URL     string // where a script posts to
@@ -164,6 +194,24 @@ type roomsData struct {
 	NewToken  string
 	Error     string // about whichever form was sent
 	AnyPosted bool
+	Likes     []roomLike
+}
+
+// roomLike is an answer to "what is it like?", for somebody with no thermometer.
+type roomLike struct {
+	Label  string
+	Preset domain.Preset
+}
+
+func (l roomLike) Value() string {
+	return fmt.Sprintf("%g/%g", l.Preset.TempC, l.Preset.HumidityPct)
+}
+
+var roomLikes = []roomLike{
+	{"Like most rooms", domain.Preset{TempC: 21, HumidityPct: 50}},
+	{"Cool", domain.Preset{TempC: 17, HumidityPct: 55}},
+	{"Warm and dry, near a radiator", domain.Preset{TempC: 23, HumidityPct: 35}},
+	{"Humid, like a bathroom", domain.Preset{TempC: 22, HumidityPct: 65}},
 }
 
 func (s *Server) roomsGET(w http.ResponseWriter, r *http.Request, hh domain.Household) {
@@ -189,6 +237,7 @@ func (s *Server) renderRooms(w http.ResponseWriter, r *http.Request, hh domain.H
 	}
 	d.page = s.settingsPage(r, hh, "rooms")
 	d.TadoOff = s.TadoRooms == nil
+	d.Likes = roomLikes
 	fromTado := s.tadoRooms(ctx, hh)
 	nameInTado := map[string]string{}
 	for _, room := range fromTado {
@@ -196,11 +245,13 @@ func (s *Server) renderRooms(w http.ResponseWriter, r *http.Request, hh domain.H
 	}
 	have := map[string]bool{}
 	for _, room := range rooms {
-		v := roomView{ID: room.ID, Name: room.Name, Posted: room.Source == domain.RoomPosted}
-		if v.Posted {
+		v := roomView{ID: room.ID, Name: room.Name, Posted: room.Source == domain.RoomPosted, Preset: room.Preset}
+		switch room.Source {
+		case domain.RoomPreset:
+		case domain.RoomPosted:
 			d.AnyPosted = true
 			v.URL = strings.TrimRight(s.BaseURL, "/") + readingsPath(room.ID)
-		} else {
+		default:
 			have[room.TadoRoomID] = true
 			if name := nameInTado[room.TadoRoomID]; name != room.Name {
 				v.InTado = name
@@ -254,17 +305,28 @@ func (s *Server) addRoomPOST(w http.ResponseWriter, r *http.Request, hh domain.H
 	if id := r.PostFormValue("tado_room_id"); id != "" {
 		in.TadoRoomID = &id
 	}
+	if like := r.PostFormValue("like"); like != "" {
+		in.Preset = &presetInput{}
+		if _, err := fmt.Sscanf(like, "%g/%g", &in.Preset.TempC, &in.Preset.HumidityPct); err != nil {
+			in.Preset = nil
+		}
+	}
 	_, err := s.addRoom(r.Context(), hh, in)
 	s.roomsDone(w, r, hh, "adding a room", err)
 }
 
-func (s *Server) renameRoomPOST(w http.ResponseWriter, r *http.Request, hh domain.Household) {
+func (s *Server) changeRoomPOST(w http.ResponseWriter, r *http.Request, hh domain.Household) {
 	id, ok := parseID(w, r)
 	if !ok {
 		return
 	}
-	_, err := s.renameRoom(r.Context(), hh, id, r.PostFormValue("name"))
-	s.roomsDone(w, r, hh, "renaming a room", err)
+	in := roomChange{Name: r.PostFormValue("name")}
+	temp, humidity := r.PostFormValue("temp_c"), r.PostFormValue("humidity_pct")
+	if temp != "" || humidity != "" {
+		in.Preset = &presetInput{TempC: choice(temp), HumidityPct: choice(humidity)}
+	}
+	_, err := s.changeRoom(r.Context(), hh, id, in)
+	s.roomsDone(w, r, hh, "changing a room", err)
 }
 
 func (s *Server) deleteRoomPOST(w http.ResponseWriter, r *http.Request, hh domain.Household) {

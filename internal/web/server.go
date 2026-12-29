@@ -63,7 +63,7 @@ type RoomRepo interface {
 	List(ctx context.Context, hh domain.HouseholdID) ([]domain.Room, error)
 	Get(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) (domain.Room, error)
 	Create(ctx context.Context, hh domain.HouseholdID, r domain.Room) (domain.Room, error)
-	Rename(ctx context.Context, hh domain.HouseholdID, id uuid.UUID, name string) (domain.Room, error)
+	Update(ctx context.Context, hh domain.HouseholdID, r domain.Room) (domain.Room, error)
 	Delete(ctx context.Context, hh domain.HouseholdID, id uuid.UUID) error
 }
 
@@ -85,6 +85,15 @@ type HouseholdTokens interface {
 // TadoRooms is the rooms of a linked Tado home. climate.IndoorClimateProvider satisfies it.
 type TadoRooms interface {
 	Rooms(ctx context.Context, hh domain.HouseholdID) ([]climate.RoomClimate, error)
+}
+
+// DraftLedger is what drafting has cost, and who used it. *store.DraftRepo
+// satisfies it.
+type DraftLedger interface {
+	Start(ctx context.Context, hh domain.HouseholdID, d store.NewDraft) (uuid.UUID, error)
+	Finish(ctx context.Context, hh domain.HouseholdID, id uuid.UUID, end store.DraftEnd) error
+	Count(ctx context.Context, hh domain.HouseholdID, since, now time.Time) (int, error)
+	Spent(ctx context.Context, now time.Time) (int64, error)
 }
 
 // EnvFunc builds the environment series for a plant. Nil means empty EnvSeries.
@@ -149,6 +158,9 @@ type Server struct {
 	// Drafter drafts new species with a model. Nil, or a species.NoopDrafter,
 	// disables drafting and leaves the manual form as the only way in.
 	Drafter species.Drafter
+	// Drafts and DraftBudgetMicros bound what Drafter may cost (SPEC §16).
+	Drafts            DraftLedger
+	DraftBudgetMicros int64
 
 	Settings SettingsRepo
 	Targets  NotificationTargets

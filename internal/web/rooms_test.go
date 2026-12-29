@@ -130,3 +130,75 @@ func TestATokenIsShownOnceAndLoggedNever(t *testing.T) {
 	assertStatus(t, full, http.StatusConflict)
 	assertContains(t, full, "Delete one first")
 }
+
+func TestPresetRooms(t *testing.T) {
+	s, _, mux := testUI(t, nil)
+	rooms := func() []domain.Room {
+		got, _ := s.Rooms.List(context.Background(), hhA)
+		return got
+	}
+	assertContains(t, doGET(t, mux, "/settings/rooms"), "What is it like?", "Like most rooms", "Warm and dry, near a radiator (23 °C, 35 %)")
+	assertStatus(t, doPOST(t, mux, "/settings/rooms", url.Values{"name": {"Bath"}, "source": {"preset"}, "like": {"22/65"}}), http.StatusSeeOther)
+	got := rooms()
+	if len(got) != 1 || got[0].Source != domain.RoomPreset || got[0].Preset == nil || *got[0].Preset != (domain.Preset{TempC: 22, HumidityPct: 65}) {
+		t.Fatalf("rooms = %+v", got)
+	}
+	path := "/settings/rooms/" + got[0].ID.String()
+	page := doGET(t, mux, "/settings/rooms")
+	assertContains(t, page, "What you say it is like · 22 °C, 65 % humidity", `name="temp_c"`, "Save")
+	assertNotContains(t, page, "no reading yet", "Make a token", "Bath and its readings")
+
+	assertStatus(t, doPOST(t, mux, path, url.Values{"name": {"Bath"}, "temp_c": {"23.5"}, "humidity_pct": {"70"}}), http.StatusSeeOther)
+	if got := rooms()[0].Preset; *got != (domain.Preset{TempC: 23.5, HumidityPct: 70}) {
+		t.Errorf("preset = %+v", got)
+	}
+	for name, form := range map[string]url.Values{
+		"none":       {"name": {"Bath"}},
+		"half":       {"name": {"Bath"}, "temp_c": {"20"}},
+		"too hot":    {"name": {"Bath"}, "temp_c": {"60"}, "humidity_pct": {"50"}},
+		"not a one":  {"name": {"Bath"}, "temp_c": {"NaN"}, "humidity_pct": {"50"}},
+		"not number": {"name": {"Bath"}, "temp_c": {"warm"}, "humidity_pct": {"50"}},
+	} {
+		if rec := doPOST(t, mux, path, form); rec.Code != http.StatusBadRequest {
+			t.Errorf("changing it with %s = %d, want 400", name, rec.Code)
+		}
+	}
+	for _, like := range []string{"", "nice", "NaN/50", "21/0"} {
+		if rec := doPOST(t, mux, "/settings/rooms", url.Values{"name": {"X"}, "source": {"preset"}, "like": {like}}); rec.Code != http.StatusBadRequest {
+			t.Errorf("a room that is like %q = %d, want 400", like, rec.Code)
+		}
+	}
+
+	shed := s.Rooms.(*memRooms).add(hhA, "Shed", "")
+	assertStatus(t, doPOST(t, mux, "/settings/rooms/"+shed.ID.String(), url.Values{"name": {"Shed"}, "temp_c": {"20"}, "humidity_pct": {"50"}}), http.StatusBadRequest)
+}
+
+func TestAPIPresetRooms(t *testing.T) {
+	s, _, mux := testUI(t, nil)
+	room := callAPI(t, mux, nil, http.MethodPost, "/rooms", `{"name":"Bath","source":"preset","preset":{"temp_c":22,"humidity_pct":65}}`).want(t, http.StatusCreated, "")
+	preset, _ := room.body["preset"].(map[string]any)
+	if room.str("source") != "preset" || preset["temp_c"] != 22.0 || preset["humidity_pct"] != 65.0 || room.body["latest"] != nil {
+		t.Errorf("room = %v", room.body)
+	}
+	path := "/rooms/" + room.str("id")
+	changed := callAPI(t, mux, nil, http.MethodPut, path, `{"name":"Bath","preset":{"temp_c":24,"humidity_pct":70}}`).want(t, http.StatusOK, "")
+	if preset, _ := changed.body["preset"].(map[string]any); preset["temp_c"] != 24.0 {
+		t.Errorf("changed = %v", changed.body)
+	}
+	shed := s.Rooms.(*memRooms).add(hhA, "Shed", "")
+	for name, call := range map[string][3]string{
+		"preset without one":  {http.MethodPost, "/rooms", `{"name":"X","source":"preset"}`},
+		"posted with one":     {http.MethodPost, "/rooms", `{"name":"X","source":"posted","preset":{"temp_c":22,"humidity_pct":65}}`},
+		"impossible":          {http.MethodPost, "/rooms", `{"name":"X","source":"preset","preset":{"temp_c":22,"humidity_pct":5}}`},
+		"changed to none":     {http.MethodPut, path, `{"name":"Bath"}`},
+		"a posted one gained": {http.MethodPut, "/rooms/" + shed.ID.String(), `{"name":"Shed","preset":{"temp_c":22,"humidity_pct":65}}`},
+	} {
+		if got := callAPI(t, mux, nil, call[0], call[1], call[2]).want(t, http.StatusUnprocessableEntity, "invalid"); got.fields()["preset"] == nil {
+			t.Errorf("%s: fields = %v", name, got.fields())
+		}
+	}
+	missing := callAPI(t, mux, nil, http.MethodPost, "/rooms", `{"name":"X","source":"preset","preset":{"temp_c":22}}`).want(t, http.StatusUnprocessableEntity, "invalid")
+	if missing.fields()["preset.humidity_pct"] != "Required" {
+		t.Errorf("fields = %v", missing.fields())
+	}
+}

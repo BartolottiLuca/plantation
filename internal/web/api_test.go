@@ -132,7 +132,7 @@ func apiBodies() map[string]string {
 		"changeSpecies":  ghostOrchid,
 		"startDraft":     `{"name":"Hoya"}`,
 		"addRoom":        `{"name":"Shed","source":"posted"}`,
-		"renameRoom":     `{"name":"Loft"}`,
+		"changeRoom":     `{"name":"Loft"}`,
 		"postReadings":   `{"readings":[{"temp_c":21,"humidity_pct":50}]}`,
 		"addToken":       `{"name":"Pi"}`,
 		"changeSettings": `{"timezone":"Europe/Rome","digest_hour":8}`,

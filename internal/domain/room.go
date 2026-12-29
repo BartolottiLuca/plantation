@@ -10,6 +10,7 @@ import (
 type RoomSource string
 
 const (
+	RoomPreset RoomSource = "preset"
 	RoomTado   RoomSource = "tado"
 	RoomPosted RoomSource = "posted"
 )
@@ -21,5 +22,11 @@ type Room struct {
 	Source RoomSource
 	// TadoRoomID is Tado's own id for the room, set only when Source is RoomTado.
 	TadoRoomID string
+	Preset     *Preset // set only when Source is RoomPreset
 	CreatedAt  time.Time
+}
+
+// Preset is what a person says a room is like, when nothing measures it.
+type Preset struct {
+	TempC, HumidityPct float64
 }

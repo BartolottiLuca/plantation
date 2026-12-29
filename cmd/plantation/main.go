@@ -304,16 +304,13 @@ func newRuntime(pool *pgxpool.Pool, cfg config.Config, people *identity.Service,
 		Log:            log,
 	})
 
-	// Without a key the feature is off, not broken: the species screens fall
-	// back to the manual form.
-	var drafter species.Drafter = species.NoopDrafter{}
-	if cfg.OpenAIAPIKey != "" {
-		drafter = species.NewOpenAIDrafter(cfg.OpenAIAPIKey, cfg.OpenAIModel, clk, log)
-	}
-	log.Info("species drafting", "enabled", cfg.OpenAIAPIKey != "")
+	drafter := newDrafter(cfg, clk, log)
 
 	ui := web.Server{
-		Drafter:    drafter,
+		Drafter:           drafter,
+		Drafts:            store.NewDraftRepo(pool),
+		DraftBudgetMicros: cfg.DraftBudgetMicros,
+
 		Plants:     plantRepo,
 		Species:    store.NewSpeciesRepo(pool),
 		Events:     eventRepo,
@@ -340,6 +337,28 @@ func newRuntime(pool *pgxpool.Pool, cfg config.Config, people *identity.Service,
 		ui.Actor = web.WhoeverIsSignedIn(people, householdRepo, cfg.BaseURL)
 	}
 	return loop, web.NewServer(ui)
+}
+
+// newDrafter is a NoopDrafter without a key, or without the budget for one draft.
+// The feature is then off, not broken: the species screens fall back to the
+// manual form.
+func newDrafter(cfg config.Config, clk care.Clock, log *slog.Logger) species.Drafter {
+	budget := slog.Float64("monthly_budget_usd", float64(cfg.DraftBudgetMicros)/1e6)
+	if cfg.OpenAIAPIKey == "" {
+		log.Info("species drafting", "enabled", false)
+		return species.NoopDrafter{}
+	}
+	drafter := species.NewOpenAIDrafter(cfg.OpenAIAPIKey, cfg.OpenAIModel, clk, log)
+	model := drafter.Model()
+	if most := species.Most(model); most > cfg.DraftBudgetMicros {
+		log.Warn("species drafting is off: its budget is less than one draft can cost", budget, "one_draft_usd", float64(most)/1e6)
+		return species.NoopDrafter{}
+	}
+	if !species.Priced(model) {
+		log.Warn("no price is known for the drafting model, so its drafts are counted at the dearest known", "model", model)
+	}
+	log.Info("species drafting", "enabled", true, "model", model, budget)
+	return drafter
 }
 
 // prepareDatabase migrates, then gives the default household its first settings

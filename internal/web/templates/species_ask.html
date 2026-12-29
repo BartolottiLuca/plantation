@@ -1,7 +1,11 @@
 {{define "title"}}Add a species · Sillgrove{{end}}
 {{define "content"}}
 <h1>Add a species</h1>
+{{if .NoDrafts}}
+<p class="warn" role="status">{{.NoDrafts}}</p>
+{{else}}
 <p>Describe the plant and an AI model will draft its record — how thirsty it is, when it rests, what care it needs. It is saved straight away unless the AI is unsure which plant you mean, and you can edit it afterwards. Whether it lives indoors or out is set on each plant, so one species serves both.</p>
+{{end}}
 {{if .Error}}<p class="warn" role="alert">{{.Error}}</p>{{end}}
 {{if .Matches}}
 <section class="draft-note" aria-labelledby="matches-heading">
@@ -13,6 +17,7 @@
       {{if not .Retired}}<a href="/plants/new?species={{.ID}}">use it for a plant</a>{{else if or $.Operator .HouseholdID}}retired, so <a href="/species/{{.ID}}/edit">bring it back</a> to use it{{else}}retired, so it is not offered for new plants{{end}}</li>
     {{end}}
   </ul>
+  {{if not .NoDrafts}}
   <form method="post" action="/species/draft">
     {{template "household-field" .}}
     <input type="hidden" name="anyway" value="1">
@@ -21,8 +26,10 @@
     <input type="hidden" name="notes" value="{{.Notes}}">
     <button type="submit" class="link">None of these, draft {{.Name}} anyway</button>
   </form>
+  {{end}}
 </section>
 {{end}}
+{{if not .NoDrafts}}
 <form class="plant-form" method="post" action="/species/draft">
   {{template "household-field" .}}
   <label for="name">What is it called?
@@ -38,6 +45,8 @@
   </label>
 
   <button type="submit">Draft with AI</button>
+  {{with .Left}}<p class="meta">{{.}}</p>{{end}}
 </form>
-<p class="meta">Prefer to enter everything yourself? <a href="/species/new?manual=1">Fill it in by hand</a>.</p>
+{{end}}
+<p class="meta">{{if .NoDrafts}}<a href="/species/new?manual=1&amp;name={{.Name}}">Fill it in by hand</a>, or look through <a href="/species">the species there are</a>.{{else}}Prefer to enter everything yourself? <a href="/species/new?manual=1">Fill it in by hand</a>.{{end}}</p>
 {{end}}

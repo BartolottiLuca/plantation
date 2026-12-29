@@ -41,6 +41,8 @@ type askData struct {
 	Error     string
 	Matches   []domain.Species
 	Operator  bool
+	NoDrafts  string // why none can start now
+	Left      string // what is left of the household's allowance
 }
 
 // draftInfo is what the review screen shows above the form so the numbers are
@@ -145,6 +147,8 @@ func originLabel(o domain.SpeciesOrigin) string {
 	switch o {
 	case domain.OriginAI:
 		return "Drafted by AI"
+	case domain.OriginSeed:
+		return "Curated"
 	default:
 		return "Added by hand"
 	}
@@ -165,10 +169,25 @@ func (s *Server) newSpeciesGET(w http.ResponseWriter, r *http.Request, a Actor) 
 		})
 		return
 	}
-	s.render(w, http.StatusOK, "species_ask.html", askData{
-		page: s.page(r, hh, "add"),
-		Name: strings.TrimSpace(q.Get("name")),
-	})
+	s.renderAsk(w, r, a, http.StatusOK, askData{Name: strings.TrimSpace(q.Get("name"))})
+}
+
+func (s *Server) renderAsk(w http.ResponseWriter, r *http.Request, a Actor, status int, ask askData) {
+	hh := a.Household
+	left, err := s.draftsLeft(r.Context(), a)
+	if err != nil {
+		s.internal(w, hh, "reading what is left for drafts", err)
+		return
+	}
+	ask.page, ask.Operator = s.page(r, hh, "add"), a.Operator
+	switch {
+	case left.blocked():
+		ask.NoDrafts, ask.Error = a.whyNoDraft(left), ""
+	case left.Allowance != nil:
+		ask.Left = fmt.Sprintf("%d of %d drafts left until %s.", left.Left, left.Allowance.Limit,
+			left.Allowance.Until.In(hh.Settings.Zone).Format("2 January"))
+	}
+	s.render(w, status, "species_ask.html", ask)
 }
 
 func (s *Server) draftPOST(w http.ResponseWriter, r *http.Request, a Actor) {
@@ -182,11 +201,11 @@ func (s *Server) draftPOST(w http.ResponseWriter, r *http.Request, a Actor) {
 		LabelText: strings.TrimSpace(r.FormValue("label_text")),
 		Notes:     strings.TrimSpace(r.FormValue("notes")),
 	}
-	ask := askData{page: s.page(r, hh, "add"), Name: req.Name, LabelText: req.LabelText, Notes: req.Notes, Operator: a.Operator}
+	ask := askData{Name: req.Name, LabelText: req.LabelText, Notes: req.Notes}
 	id, matches, err := s.startDraft(r.Context(), a, req, r.FormValue("anyway") == "1")
 	if no := asRefusal(err); no != nil {
 		ask.Error = no.Message
-		s.render(w, no.pageStatus(), "species_ask.html", ask)
+		s.renderAsk(w, r, a, no.pageStatus(), ask)
 		return
 	}
 	if err != nil {
@@ -195,7 +214,7 @@ func (s *Server) draftPOST(w http.ResponseWriter, r *http.Request, a Actor) {
 	}
 	if len(matches) > 0 {
 		ask.Matches = matches
-		s.render(w, http.StatusOK, "species_ask.html", ask)
+		s.renderAsk(w, r, a, http.StatusOK, ask)
 		return
 	}
 	s.redirect(w, r, "/drafts/"+id)
@@ -228,7 +247,16 @@ func (s *Server) startDraft(ctx context.Context, a Actor, req species.Request, a
 			Code: codeRateLimited, Message: "That is a lot of drafts for one hour. Try again a little later, or fill the species in by hand.",
 		}
 	}
-	id, err = s.drafts.start(now, hh, req, s.draftAndSave(a, req))
+	reserved, err := s.reserveDraft(ctx, a, now)
+	if err != nil {
+		return "", nil, err
+	}
+	run := s.draftAndSave(a, req)
+	id, err = s.drafts.start(now, hh, req, func(ctx context.Context) draftOutcome {
+		out := run(ctx)
+		s.settleDraft(a, reserved, out)
+		return out
+	})
 	return id, nil, err
 }
 
@@ -268,7 +296,7 @@ func (s *Server) draftAndSave(a Actor, req species.Request) func(context.Context
 	return func(ctx context.Context) draftOutcome {
 		res, err := drafter.Draft(ctx, req)
 		if err != nil {
-			return draftOutcome{State: draftFailed, Err: err}
+			return draftOutcome{State: draftFailed, Result: res, Err: err}
 		}
 		if len(res.Problems) > 0 {
 			return draftOutcome{State: draftNeedsReview, Result: res}
@@ -303,7 +331,7 @@ func (s *Server) draftAndSave(a Actor, req species.Request) func(context.Context
 			err = gerr
 		}
 		slog.Error("saving drafted species", "household_id", hh.ID.String(), "slug", res.Species.Slug, "err", err)
-		return draftOutcome{State: draftFailed, Err: fmt.Errorf("%w: %w", errSaveFailed, err)}
+		return draftOutcome{State: draftFailed, Result: res, Err: fmt.Errorf("%w: %w", errSaveFailed, err)}
 	}
 }
 

@@ -56,7 +56,6 @@ builds one of these only when the card names it.
   client and must work at phone width.
 - Signing in without a browser (phase 7). The API takes the session cookie that §19's pages
   set, and has no endpoint that starts a session.
-- A room with a fixed climate and no sensor, as the default (phase 5).
 
 ## 2. Module, layout, package ownership
 
@@ -233,7 +232,10 @@ type SpeciesTask struct {
 }
 
 // RoomSource says where a room's readings come from (§20).
-type RoomSource string      // "tado" | "posted"
+type RoomSource string      // "preset" | "tado" | "posted"
+
+// Preset is what a person says a room is like, when nothing measures it.
+type Preset struct{ TempC, HumidityPct float64 }
 
 // Room is a place in a household whose temperature and humidity are known.
 type Room struct {
@@ -241,6 +243,7 @@ type Room struct {
     Name       string            // unique within the household
     Source     RoomSource
     TadoRoomID string            // Tado's own id for it; set only when Source is "tado"
+    Preset     *Preset           // set only when Source is "preset"
     CreatedAt  time.Time
 }
 
@@ -423,7 +426,7 @@ CREATE TABLE species (
   frost_tender        boolean NOT NULL DEFAULT false,
   care_advice         text NOT NULL DEFAULT '',
   retired             boolean NOT NULL DEFAULT false,
-  origin              text NOT NULL DEFAULT 'manual' CHECK (origin IN ('ai','manual')),
+  origin              text NOT NULL DEFAULT 'manual' CHECK (origin IN ('ai','manual','seed')),
   ai_model            text,
   ai_drafted_at       timestamptz,
   updated_at          timestamptz NOT NULL DEFAULT now(),
@@ -442,14 +445,30 @@ CREATE TABLE species_tasks (
   PRIMARY KEY (species_id, slug)
 );
 
+CREATE TABLE species_drafts (           -- one row per call for a draft (§16)
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  household_id  uuid NOT NULL REFERENCES households(id),
+  started_at    timestamptz NOT NULL,
+  counted       boolean NOT NULL,        -- against the household's allowance; the operator's are not
+  outcome       text CHECK (outcome IN ('drafted','failed')),   -- NULL while it runs
+  model         text NOT NULL,
+  input_tokens  bigint NOT NULL DEFAULT 0,
+  output_tokens bigint NOT NULL DEFAULT 0,
+  cost_micros   bigint NOT NULL          -- millionths of a dollar; the most it can be until it ends
+);
+
 CREATE TABLE rooms (
   id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   household_id uuid NOT NULL REFERENCES households(id),
   name         text NOT NULL,
-  source       text NOT NULL CHECK (source IN ('tado','posted')),
+  source       text NOT NULL CHECK (source IN ('preset','tado','posted')),
   tado_room_id text,                   -- unique within one Tado home, not across homes
+  preset_temp_c       double precision CHECK (preset_temp_c BETWEEN 0 AND 45),
+  preset_humidity_pct double precision CHECK (preset_humidity_pct BETWEEN 10 AND 95),
   created_at   timestamptz NOT NULL DEFAULT now(),
   CHECK ((source = 'tado') = (tado_room_id IS NOT NULL)),
+  CHECK ((source = 'preset') = (preset_temp_c IS NOT NULL)),
+  CHECK ((source = 'preset') = (preset_humidity_pct IS NOT NULL)),
   UNIQUE (household_id, id),
   UNIQUE (household_id, name),
   UNIQUE (household_id, tado_room_id)
@@ -631,9 +650,12 @@ Rules that the schema alone does not express:
 - `tado_token` holds at most one row per household. A household with no row is
   `unlinked`; the row is created the first time that household's link is written.
 - `species` is **the only copy of every species**: the shared catalog, and each household's
-  private ones (§17). Nothing is seeded: a fresh
-  database starts with an empty catalog, and every species is created and edited through
-  the UI. Nothing is loaded at boot and nothing rewrites a row behind a person's back.
+  private ones (§17). Migration `0015` puts a **curated catalog** of common houseplants and
+  herbs in the shared one, once per database, with `origin = 'seed'`. A slug the shared
+  catalog already holds is left as it is, its tasks included, whether or not somebody
+  edited it. From then on a curated species is a row like any other: the operator edits or
+  retires it, nothing is loaded at boot, and nothing rewrites a row behind a person's back.
+  A later correction is a new migration that has to skip the rows people have changed.
   `origin`, `ai_model` and `ai_drafted_at` record who wrote a row's numbers and are never
   changed by an edit; rows that predate them are `manual`. A
   species with plants referencing it is never deleted — set `retired = true`. Because git
@@ -672,7 +694,7 @@ Rules that the schema alone does not express:
   from the day the plant was added.
 - In `weather_daily`, a fresh forecast must never overwrite a stored `observed` row for a
   past date. Reads prefer `observed` when both exist.
-- `weather_daily`, `room_climate_samples`, and `notifications` older than **six
+- `weather_daily`, `room_climate_samples`, `species_drafts` and `notifications` older than **six
   months** are deleted by the scheduler. Thirty days would cover the 14-day ET0
   lookback, but the diagnostics page and Discord ops history are more useful with a
   season of cache; unbounded growth is the failure mode. Care events stay forever.
@@ -728,6 +750,7 @@ type EnvSeries struct {
     Indoor          []IndoorDay
     OutdoorStale    bool
     IndoorDataStale bool
+    IndoorPreset    *domain.Preset // what a person says the room is like; stands for every day without a reading
 }
 
 type Status string // "overdue" | "due_today" | "upcoming"
@@ -881,6 +904,9 @@ radiator in winter.
   Never schedule off a single spot reading taken while a window was open.
 - If the newest sample for the plant's room is older than 3 hours, or the plant has no
   room, use `f_dry = 1.0` and set `Explanation.IndoorDataStale`.
+- A preset room (§20) has no samples. Its stated temperature and humidity stand for every
+  day, past and to come, and are never stale. Changing them changes the days already
+  counted since the last watering too, because nothing derived is stored (§6).
 - The engine does not know where a sample came from: §20 has the sources.
 
 ### 7.4 Calibration scenarios — required tests
@@ -1172,7 +1198,7 @@ be usable at phone width.
 | `/events/{id}/void` | POST | undo a logged event |
 | `/species` | GET | every species the household can use, with where its numbers came from and which are its own |
 | `/species/new` | GET, POST | GET: describe a plant to draft (or the blank form when drafting is off, or `?manual=1`); POST: create a species from the form — re-validated, never trusted from a draft. The operator's goes into the shared catalog, anyone else's is private to their household (§17) |
-| `/species/draft` | POST | start a draft in the background and redirect to `/drafts/{id}`; rate limited. A name that matches the catalog is answered with those species first, and drafts only with `anyway=1`. A clean draft of high or medium confidence is saved by the job itself |
+| `/species/draft` | POST | start a draft in the background and redirect to `/drafts/{id}`, within §16's limits. A name that matches the catalog is answered with those species first, and drafts only with `anyway=1`. A clean draft of high or medium confidence is saved by the job itself |
 | `/drafts/{id}` | GET | the draft while it runs (polled by htmx); then a redirect to `/plants/new?species={id}&drafted=1` once saved, the form when problems survived or confidence was low, a note when the species already exists, or the reason it failed |
 | `/species/{id}/edit` | GET, POST | edit a species; its slug cannot change. For a shared species and anyone but the operator, GET shows the numbers read-only and POST answers 403 |
 | `/settings/household` | GET, POST | timezone, digest hour, and latitude and longitude (both or neither); says whether a Discord webhook is set |
@@ -1181,7 +1207,7 @@ be usable at phone width.
 | `/settings/tado` | GET, POST | start and complete the device flow |
 | `/settings/tado/status` | GET | the link status fragment of that page, polled by htmx while a flow is pending |
 | `/settings/rooms` | GET, POST | the household's rooms with their latest reading and, when it differs, the name Tado has for them, the Tado rooms not yet added, and its tokens; POST adds a room |
-| `/settings/rooms/{id}` | POST | rename a room |
+| `/settings/rooms/{id}` | POST | rename a room, and change what a preset one is like |
 | `/settings/rooms/{id}/delete` | POST | delete a room and its readings; its plants keep going without one |
 | `/settings/rooms/tokens` | POST | make a household token, and show it this once |
 | `/settings/rooms/tokens/{id}/delete` | POST | delete a token, which stops working at once |
@@ -1248,6 +1274,7 @@ the app boots against a database where it has none, and are not used again (§18
 | `PLANTATION_DISCORD_WEBHOOK_URL` | no | — | seed. Checked as §10.3 says; never logged |
 | `PLANTATION_WRITE_TOKEN` | no | — | optional bearer on every route that changes something |
 | `PLANTATION_OPENAI_API_KEY` | no | — | enables species drafting (§16); absent wires `NoopDrafter` and the species screens show the manual form. Never logged. |
+| `PLANTATION_DRAFT_BUDGET_USD` | no | `25` | what drafting may cost in a month across every household (§16). Less than one draft can cost, such as `0`, turns drafting off |
 | `PLANTATION_OPENAI_MODEL` | no | `gpt-6-astra` | model id for drafting; a malformed value is a fatal startup error |
 | `PLANTATION_LOG_LEVEL` | no | `info` | `debug\|info\|warn\|error` |
 | `PLANTATION_SIGN_IN_ENABLED` | no | `false` | true makes every page need a session (§19). It then requires the operator's address, at least one way to sign in, a base URL on https (or on localhost), and no write token |
@@ -1346,7 +1373,7 @@ overlay). Coordinates may live in the cluster Helm overlay.
 | web | a plant created through `/plants/new` has `acquired_at` from the server clock; "Last watered" rejects a future date, a date more than 365 days back and a malformed one, logs nothing when blank or today, and logs one `water` event for an earlier date; a low-confidence draft is not stored until its form is submitted; a name already in the catalog reaches the drafter only with `anyway=1` |
 | image | `/healthz` returns 200 with no database present while `/readyz` returns 503; the built image contains a non-empty `/etc/ssl/certs/ca-certificates.crt` |
 | species drafting | against `httptest`: a clean draft; a draft corrected on its one retry; a draft that fails twice, returned with its problems and never retried a third time; a 429; a refusal; a truncated response. The request carries no `tools`/`tool_choice`, and the output schema uses no keyword structured outputs reject. The API key never reaches a log line. Computing the interval fields from kc/mad/substrate yields a species `catalog.Validate` accepts across the whole parameter grid, except a modelled base interval of 1 day, which must surface as a `min_interval_days` error |
-| catalog | a freshly migrated database has an empty catalog; migration 0005 over a database that already holds species keeps every species, task, plant and care event, and drops only `species.placement` |
+| catalog | a freshly migrated database holds the curated catalog, and every species in it passes `catalog.Validate` and has the slug a draft of it would get; migration 0015 over a database with species changes none of them, their tasks or a plant; migration 0005 over a database that already holds species keeps every species, task, plant and care event, and drops only `species.placement` |
 | households | with two households holding the same plant name, Tado room id, species slug and dedupe key, every scoped store method returns and changes only its own household's rows; the scope guard fails when a store method is neither scoped nor on §17's shared list; migration 0006 over a seeded database keeps every plant, care event, care task, notification, climate sample and the Tado link, all under the default household; one household's failing scheduler run leaves the other's digest intact; a route given another household's id answers 404 |
 | household settings | the seeds are imported once: a second boot with different values changes nothing, and a removed webhook stays removed; migration 0008 changes no existing row; a timezone that Go or Postgres does not know is refused; no page contains a webhook URL; **phase 2's proof**, against Postgres: two households in Auckland and Los Angeles, each with its own location, hour and webhook, each receive their own correct digest once per local day |
 | row-level security | the store and `cmd` tests connect as an ordinary role that owns its tables, never as a superuser, which no policy binds; as that role a query with no `WHERE` returns only the household's rows, and none when no household was named; every table with a `household_id` or a `plant_id` has a forced policy; a dump made as the backup job makes it holds every row |
@@ -1357,6 +1384,9 @@ overlay). Coordinates may live in the cluster Helm overlay.
 | readings | a household token reaches the readings of its own household's rooms and nothing else; a deleted one is refused; the same reading twice is stored once; a sensor fault is counted and not stored; a reading for a Tado room is refused; the token never reaches a log line or a second page |
 | API | the served document names every route and no other, and a change to it shows as a change to `openapi.json`; a repeated care event with one id is stored once and answered the same; every id of another household answers 404; every error has the documented shape, the ones raised before a handler included |
 | phase 4 | **the proof**, against Postgres as an ordinary role and over HTTP alone: species, plant, care, task control, settings and room are each made, read, changed and undone through the API; a plant in a room with no readings is scheduled on stale indoor data, and after a script posts readings with a household token it is not |
+| presets | a plant in a preset room is scheduled by the preset, on data that is not stale, sooner in a dry room than in a humid one; the numbers of a preset room can be changed and those of another cannot; a reading posted to one is refused |
+| drafting limits | the 11th draft of a household's first 30 days and the 4th of a later month are refused before the model is called, and a failed one is not counted; months turn over in the household's timezone; the operator is not counted; no number of drafts started at once passes the budget; a draft that never ended keeps its worst case against the budget |
+| phase 5 | **the proof**, against Postgres as an ordinary role: with no Tado and no key, somebody who has just signed up picks a species from the list, says what their room is like, adds the plant, and it is scheduled by that room |
 | CI | a push to `main` publishes the next `X.Y.Z` (from the tagging strategy) and `sha-<short>`, writes `image.tag` once, pushes git tag `vX.Y.Z`, and that write-back does not retrigger the workflow |
 
 `go test ./... -race` is the gate. Integration tests that need Postgres read
@@ -1429,9 +1459,30 @@ request, so `POST /species/draft` returns at once and `/drafts/{id}` is polled. 
 memory (§14: one replica) and are dropped after 30 minutes; a restart loses only in-flight
 drafts. A job belongs to the household that started it (§17).
 
-**Cost control.** An in-process token bucket allows each household 10 drafts an hour. An
-exhausted account (OpenAI's `insufficient_quota`, which arrives as a 429) is reported as
-such rather than as a rate limit, because waiting does not fix it.
+**Cost control.** Three limits, each checked before the model is called:
+
+- **An allowance per household:** 10 drafts in its first 30 days, then 3 in a calendar month
+  of its own timezone. In the month its first 30 days end, only drafts after them count
+  against the 3. The operator has no allowance, because what they draft is for every
+  household and they pay for it.
+- **A budget for the deployment:** `PLANTATION_DRAFT_BUDGET_USD` in a calendar month, UTC. A
+  draft starts only if the month's spending, plus the most one draft can cost, stays within
+  it. The operator's drafts count here.
+- **A burst limit:** an in-process token bucket allows each household 10 drafts an hour, the
+  operator's included, so a page refreshed in a loop costs little.
+
+`species_drafts` has a row per draft, written before the model is called with the most the
+draft can cost, and settled when it ends with what the tokens cost at the model's list
+price. A draft that ended in an error, or could not be saved, uses up no allowance, but what
+it cost counts against the budget. When a call ends without saying what it used, as a
+timeout does, the most it can cost stands. So does it for a draft that a restart cut off,
+which stops counting against the allowance after 10 minutes. Prices are in
+`internal/species`, by model; a model that is not there is counted at the dearest price
+known, and startup logs that. When a limit is reached the page says so, and when drafting
+comes back, and offers the manual form.
+
+An exhausted account (OpenAI's `insufficient_quota`, which arrives as a 429) is reported
+as such rather than as a rate limit, because waiting does not fix it.
 
 **Request shape.** One call to the Responses API with the frozen prompt as `instructions`,
 the form's fields as the user input, and a strict `json_schema` text format. `store` is
@@ -1459,7 +1510,7 @@ deployment.
 
 | | Scoped | Shared |
 |---|---|---|
-| Tables | `household_settings`; `notification_targets`; `rooms`; `household_tokens`; `plants`, and through `plant_id` `care_tasks` and `care_events`; `tado_token`; `room_climate_samples`; `notifications`; `memberships`; `invitations`; `species` with a `household_id`, and through `species_id` their `species_tasks` | `households`; `species` with none, and their `species_tasks`; `weather_daily`; `users`, `sessions` and `sign_in_links`, which belong to a person |
+| Tables | `household_settings`; `notification_targets`; `rooms`; `household_tokens`; `species_drafts`; `plants`, and through `plant_id` `care_tasks` and `care_events`; `tado_token`; `room_climate_samples`; `notifications`; `memberships`; `invitations`; `species` with a `household_id`, and through `species_id` their `species_tasks` | `households`; `species` with none, and their `species_tasks`; `weather_daily`; `users`, `sessions` and `sign_in_links`, which belong to a person |
 | In-memory state | species draft jobs and the draft rate limit (§16); Tado device-flow state and the raw-response ring (§10.2); the scheduler's lost-token flag | the scheduler lock and last-tick time |
 | Configuration | timezone, digest hour, location and notification target (§18) | every variable in §12 |
 
@@ -1475,6 +1526,8 @@ scoped nor listed:
 - every method of `UserRepo` and `SessionRepo`, which answer for a person and are how a
   request's household is found (§19);
 - `HouseholdTokenRepo.Household`, which is how a script's household is found (§20);
+- `DraftRepo.Start` and `DraftRepo.Spent`, which hold every household's drafts to one budget
+  (§16);
 - `NotificationRepo.StaleClaims` and `RetentionRepo.PurgeOlderThan`, which are
   deployment-wide maintenance.
 
@@ -1671,7 +1724,22 @@ the samples come from is the room's **source**:
 | Source | Its samples |
 |---|---|
 | `tado` | read by the scheduler (§9) from the room of the linked Tado home whose id is `tado_room_id` |
+| `preset` | none: a person says what the room is usually like, and that stands for every day |
 | `posted` | sent by a script to `POST /api/v1/rooms/{id}/readings` |
+
+**A preset is the default.** It needs no thermostat, sensor or script, so it is what the
+rooms page offers first. The page asks what the room is like and turns the answer into
+numbers a person can change:
+
+| Answer | Temperature | Humidity |
+|---|---|---|
+| Like most rooms | 21 °C | 50 % |
+| Cool | 17 °C | 55 % |
+| Warm and dry, near a radiator | 23 °C | 35 % |
+| Humid, like a bathroom | 22 °C | 65 % |
+
+The answer itself is not stored, only its numbers, and the API takes nothing else. They are
+held to §7.3's limits for a believable reading. A room keeps its source for good.
 
 **A person adds rooms.** Linking Tado adds none: the rooms page offers the ones Tado
 reports and the household lacks, each with Tado's name for it, and one click adds one.
@@ -1736,7 +1804,7 @@ refused with 409, as a form is (§19).
 | 409 | `conflict`, `household_changed` | it already exists, or the thing is not in a state that allows it |
 | 415 | `not_json` | the body is not declared as JSON |
 | 422 | `invalid` | read and refused; `fields` says which and why. A property the route needs and the body lacks is `Required` |
-| 429 | `rate_limited` | the hourly drafts are spent (§16) |
+| 429 | `rate_limited` | no draft can start for now: one of §16's limits is reached, and `message` says which and until when |
 | 503 | `unavailable` | this deployment has the feature switched off, or Tado did not start a link when asked |
 | 500 | `internal` | ours; the cause is in the log and not in the answer |
 

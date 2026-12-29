@@ -38,6 +38,8 @@ func (f *fakeDrafter) Draft(_ context.Context, req species.Request) (species.Res
 	return f.res, f.err
 }
 
+func (f *fakeDrafter) Model() string { return "gpt-6.2-sol" }
+
 func (f *fakeDrafter) callCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()

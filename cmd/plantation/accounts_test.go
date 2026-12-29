@@ -335,8 +335,8 @@ func TestPhase3Proof(t *testing.T) {
 	if at := operator.signInByEmail(operatorEmail); at != "/" {
 		t.Fatalf("signing in led to %s", at)
 	}
-	monstera := operator.addSpecies("Swiss cheese plant", "Monstera deliciosa")
-	fig := operator.addPlant("Grandmother's Fig", monstera)
+	fern := operator.addSpecies("Staghorn fern", "Platycerium bifurcatum")
+	fig := operator.addPlant("Grandmother's Fig", fern)
 	operator.submit("/plants/"+fig.String()+"/care/water", url.Values{})
 	operator.submit("/settings/household", url.Values{
 		"timezone": {"Pacific/Auckland"}, "digest_hour": {"7"}, "latitude": {"-41.111"}, "longitude": {"172.222"},
@@ -367,7 +367,7 @@ func TestPhase3Proof(t *testing.T) {
 	stranger.page("/welcome", "Start a household")
 	stranger.submit("/welcome/household", url.Values{"name": {"Next door"}, "timezone": {"Europe/Rome"}})
 	stranger.page("/plants", "No plants yet")
-	stranger.page("/species", "Swiss cheese plant") // the shared catalog is everybody's
+	stranger.page("/species", "Staghorn fern") // the shared catalog is everybody's
 
 	// An invitation the stranger must not be able to answer or withdraw.
 	operator.submit("/settings/people/invite", url.Values{"email": {"cousin@example.com"}})
@@ -375,7 +375,7 @@ func TestPhase3Proof(t *testing.T) {
 	event := strs(t, pool, `SELECT id::text FROM care_events`)[0]
 	member := strs(t, pool, `SELECT id::text FROM users WHERE email = $1`, operatorEmail)[0]
 	secrets := []string{
-		"Grandmother", fig.String(), "Ghost", "orchid", orchid.String(), operatorEmail, partnerEmail, "cousin@example.com",
+		"Grandmother", fig.String(), "Ghost", "Dendrophylax", orchid.String(), operatorEmail, partnerEmail, "cousin@example.com",
 		"Pacific/Auckland", "-41.111", "172.222", "seed-token", domain.DefaultHouseholdID.String(),
 	}
 	before := rowsOf(t, pool, domain.DefaultHouseholdID)
@@ -423,7 +423,7 @@ func TestPhase3Proof(t *testing.T) {
 	if got := stranger.do(http.MethodPost, "/plants/new", plantForm("Sneaky", orchid)); got.status != http.StatusBadRequest {
 		t.Errorf("a plant of the default household's private species = %d, want 400", got.status)
 	}
-	if got := stranger.do(http.MethodPost, "/species/"+monstera.String()+"/edit", speciesForm("Renamed", "Monstera deliciosa")); got.status != http.StatusForbidden {
+	if got := stranger.do(http.MethodPost, "/species/"+fern.String()+"/edit", speciesForm("Renamed", "Platycerium bifurcatum")); got.status != http.StatusForbidden {
 		t.Errorf("changing the shared catalog = %d, want 403", got.status)
 	}
 	if after := rowsOf(t, pool, domain.DefaultHouseholdID); !maps.EqualFunc(before, after, slices.Equal[[]string]) {
@@ -436,7 +436,7 @@ func TestPhase3Proof(t *testing.T) {
 	stranger.page("/species", "Tiger aloe")
 	for who, b := range map[string]*browser{"operator": operator, "partner": partner} {
 		for _, path := range []string{"/", "/plants", "/plants/new", "/species"} {
-			if body := b.page(path); strings.Contains(body, "loe") {
+			if body := b.page(path); strings.Contains(body, "Windowsill Aloe") || strings.Contains(body, "Tiger") {
 				t.Errorf("%s of the %s shows the stranger's plant or species", path, who)
 			}
 		}
@@ -507,7 +507,7 @@ func TestUpgradeWithTodaysConfigurationThenSwitchSignInOn(t *testing.T) {
 			t.Errorf("GET %s = %d, want 404", path, got.status)
 		}
 	}
-	monstera := strs(t, pool, `SELECT id::text FROM species`)[0]
+	monstera := strs(t, pool, `SELECT id::text FROM species WHERE slug = 'monstera-deliciosa'`)[0]
 	edit := speciesForm("Swiss cheese", "Monstera deliciosa")
 	edit.Set("base_interval_days", "7")
 	edit.Set("min_interval_days", "3")

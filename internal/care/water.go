@@ -117,11 +117,18 @@ func buildSeries(p Params, env EnvSeries, start, today domain.Date) (map[string]
 }
 
 func buildIndoorSeries(env EnvSeries, start, today domain.Date, out map[string]envDay) (map[string]envDay, bool) {
+	typical := et0IndoorRef
+	preset := false
+	if at := env.IndoorPreset; at != nil {
+		if et0, ok := indoorET0(at.TempC, at.HumidityPct); ok {
+			typical, preset = et0, true
+		}
+	}
 	if env.IndoorDataStale && len(env.Indoor) == 0 && len(env.Days) == 0 {
 		// Stale with no samples: constant f_dry = 1.0 is still a usable series.
 		horizon := today.AddDays(projectionDays)
 		for d := start; !horizon.Before(d); d = d.AddDays(1) {
-			out[d.String()] = envDay{et0: et0IndoorRef, ok: true}
+			out[d.String()] = envDay{et0: typical, ok: true}
 		}
 		return out, true
 	}
@@ -133,23 +140,23 @@ func buildIndoorSeries(env EnvSeries, start, today domain.Date, out map[string]e
 			valid++
 		}
 	}
-	if !env.IndoorDataStale && valid == 0 && len(env.Indoor) == 0 {
+	if !env.IndoorDataStale && !preset && valid == 0 && len(env.Indoor) == 0 {
 		return out, false
 	}
 	horizon := today.AddDays(projectionDays)
 	for d := start; !horizon.Before(d); d = d.AddDays(1) {
 		if env.IndoorDataStale {
-			out[d.String()] = envDay{et0: et0IndoorRef, ok: true}
+			out[d.String()] = envDay{et0: typical, ok: true}
 			continue
 		}
 		in, have := byDate[d.String()]
 		if !have {
-			out[d.String()] = envDay{et0: et0IndoorRef, ok: true}
+			out[d.String()] = envDay{et0: typical, ok: true}
 			continue
 		}
 		et0, ok := indoorET0(in.TempC, in.HumidityPct)
 		if !ok {
-			out[d.String()] = envDay{et0: et0IndoorRef, ok: true}
+			out[d.String()] = envDay{et0: typical, ok: true}
 			continue
 		}
 		out[d.String()] = envDay{et0: et0, ok: true}

@@ -70,6 +70,9 @@ openai:
   existingSecretKey: "apiKey"
   # Optional model override (PLANTATION_OPENAI_MODEL). Empty uses the app's default.
   model: ""
+  # What drafting may cost in a month, in dollars, every household together
+  # (PLANTATION_DRAFT_BUDGET_USD). 0 turns it off. Empty uses the app's default, 25.
+  monthlyBudgetUSD: ""
 # Accounts (SPEC.md §19). Read "Turning sign-in on" in deploy/README.md first. While
 # enabled is false nothing else here reaches the app, so it can be filled in ahead.
 # Turned on, it needs operatorEmail and at least one of google and smtp.

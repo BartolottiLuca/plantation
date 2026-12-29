@@ -33,7 +33,7 @@ func TestRoomNamesAndTadoRoomsAreUniqueWithinAHousehold(t *testing.T) {
 			t.Errorf("creating a second room with one %s = %v, want ErrConflict", name, err)
 		}
 	}
-	if _, err := repo.Rename(ctx, home, attic.ID, "Hall"); !errors.Is(err, ErrConflict) {
+	if _, err := repo.Update(ctx, home, domain.Room{ID: attic.ID, Name: "Hall"}); !errors.Is(err, ErrConflict) {
 		t.Errorf("renaming to a name that is taken = %v, want ErrConflict", err)
 	}
 	got, err := repo.List(ctx, home)
@@ -43,6 +43,35 @@ func TestRoomNamesAndTadoRoomsAreUniqueWithinAHousehold(t *testing.T) {
 	// A second posted room must not collide on having no Tado id.
 	if _, err := repo.Create(ctx, home, domain.Room{Name: "Shed", Source: domain.RoomPosted}); err != nil {
 		t.Errorf("a second posted room: %v", err)
+	}
+}
+
+func TestARoomHasAPresetExactlyWhenNothingMeasuresIt(t *testing.T) {
+	pool := migratedPool(t)
+	ctx := context.Background()
+	repo := NewRoomRepo(pool)
+	bath, err := repo.Create(ctx, home, domain.Room{Name: "Bath", Source: domain.RoomPreset, Preset: &domain.Preset{TempC: 22, HumidityPct: 65}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bath.Name, bath.Preset = "Bathroom", &domain.Preset{TempC: 23.5, HumidityPct: 70}
+	if _, err := repo.Update(ctx, home, bath); err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.Get(ctx, home, bath.ID)
+	if err != nil || got.Name != "Bathroom" || got.Source != domain.RoomPreset || got.Preset == nil || *got.Preset != *bath.Preset {
+		t.Errorf("Get = %+v with %+v, %v; want what was written", got, got.Preset, err)
+	}
+
+	for name, r := range map[string]domain.Room{
+		"preset without one":     {Name: "X", Source: domain.RoomPreset},
+		"posted with one":        {Name: "X", Source: domain.RoomPosted, Preset: &domain.Preset{TempC: 21, HumidityPct: 50}},
+		"preset of a hot oven":   {Name: "X", Source: domain.RoomPreset, Preset: &domain.Preset{TempC: 180, HumidityPct: 50}},
+		"preset of a dead probe": {Name: "X", Source: domain.RoomPreset, Preset: &domain.Preset{TempC: 21, HumidityPct: 0}},
+	} {
+		if _, err := repo.Create(ctx, home, r); err == nil {
+			t.Errorf("a %s was stored", name)
+		}
 	}
 }
 
